@@ -266,9 +266,16 @@ pub trait ScanSink {
     }
 
     /// Whether final aggregates may arrive when a subtree closes, before the root finishes.
-    /// The subtree and its parent must have finished enumeration. Consumers opting in must
-    /// not require marker observations from other directories; aggregate ordering may change.
+    /// Marker-dependent consumers wait for parent enumeration. Consumers streaming independent
+    /// coverage may close earlier; aggregate ordering may change.
     fn accepts_closed_subtrees(&self) -> bool {
+        self.streams_directory_coverage()
+    }
+
+    /// Accepts terminal subtrees independently of parent/sibling marker enumeration, including
+    /// incomplete subtrees. File-only analyses may release these states after their bytes and
+    /// gaps have reached every ancestor; classifiers requiring sibling markers must not opt in.
+    fn streams_directory_coverage(&self) -> bool {
         false
     }
 
@@ -464,6 +471,15 @@ pub trait ClassifiedScanObserver {
         true
     }
 
+    /// Opts an ordinary file-only observer into streaming directory coverage. Closed states
+    /// can be discarded before siblings finish, including incomplete subtrees. Retained rows
+    /// and aggregates remain bounded detail; directory unique/allocation totals stay unknown
+    /// rather than retaining an unbounded hard-link index. Native file observations are intact.
+    /// Classified scans ignore this option because their marker dependencies are different.
+    fn streams_directory_coverage(&self) -> bool {
+        false
+    }
+
     /// Reports progress even when the retained progress log is full.
     fn on_progress(&mut self, _root: &Path, _event: &ProgressEvent) {}
 
@@ -553,6 +569,10 @@ struct CollectingScanSink<'a> {
     /// Ordinary detail rows share a byte allowance because native ancestor recipes make a
     /// deep entry much larger than a shallow one. Counts alone do not bound that storage.
     retained_entry_bytes: usize,
+    // File-only observers consume native coverage before bounded aggregate detail is dropped.
+    // A prefix of root aggregates survives child-detail eviction whenever the cap permits it.
+    streaming_file_analysis: bool,
+    retained_root_aggregates: usize,
     /// When present, the sink runs in junk mode: non-directory rows feed only the marker index,
     /// and directory rows are classified when their aggregate is pushed.
     classifier: Option<&'a dyn JunkClassifier>,
@@ -615,6 +635,8 @@ impl<'a> CollectingScanSink<'a> {
             detail_overflow_count: 0,
             retained_directories: 0,
             retained_entry_bytes: 0,
+            streaming_file_analysis: false,
+            retained_root_aggregates: 0,
             classifier: None,
             observer: None,
             pending_directories: BTreeMap::new(),
@@ -1170,6 +1192,30 @@ impl ScanSink for CollectingScanSink<'_> {
             self.summary.aggregates.push(aggregate);
             return Ok(());
         }
+        if self.streaming_file_analysis {
+            let is_root = self
+                .summary
+                .roots
+                .last()
+                .and_then(|row| row.identity.as_ref())
+                .is_some_and(|id| id.entry_id.as_str() == aggregate.directory_identity);
+            if self.summary.aggregates.len() >= self.limits.max_retained_aggregates {
+                self.mark_detail_overflow(root, root, "retained aggregate detail cap exceeded");
+                if !is_root || self.retained_root_aggregates == self.summary.aggregates.len() {
+                    return Ok(());
+                }
+                self.summary.aggregates.pop();
+            }
+            self.summary.aggregates.push(aggregate);
+            if is_root {
+                let last = self.summary.aggregates.len() - 1;
+                self.summary
+                    .aggregates
+                    .swap(self.retained_root_aggregates, last);
+                self.retained_root_aggregates += 1;
+            }
+            return Ok(());
+        }
         if self.summary.aggregates.len() >= self.limits.max_retained_aggregates {
             self.mark_overflow(
                 root,
@@ -1211,8 +1257,14 @@ impl ScanSink for CollectingScanSink<'_> {
     }
 
     fn accepts_closed_subtrees(&self) -> bool {
-        self.classifier
-            .is_some_and(JunkClassifier::uses_only_local_markers)
+        self.streaming_file_analysis
+            || self
+                .classifier
+                .is_some_and(JunkClassifier::uses_only_local_markers)
+    }
+
+    fn streams_directory_coverage(&self) -> bool {
+        self.streaming_file_analysis
     }
 
     fn note_directory_enumerated(&mut self, id: &ScanEntryId) {
@@ -1792,6 +1844,8 @@ where
     /// Runs the ordinary metadata walk with borrowed observations before row retention.
     /// Independent analyses can consume every current file without buffering the full listing.
     /// Cancellation and filesystem/resource boundaries use the same traversal as `scan`.
+    /// File-only observers can opt into streaming coverage so retained aggregate detail no
+    /// longer consumes the active-directory allowance or truncates subsequent traversal.
     pub fn scan_with_observer(
         &self,
         roots: &[ScanRoot],
@@ -1799,6 +1853,7 @@ where
         observer: &mut dyn ClassifiedScanObserver,
     ) -> Result<ScanSummary, ScanError> {
         let mut sink = CollectingScanSink::new(self.options.resource_limits);
+        sink.streaming_file_analysis = observer.streams_directory_coverage();
         sink.observer = Some(observer);
         self.scan_with_sink(roots, cancel, None, &mut sink)?;
         Ok(sink.summary)
@@ -2033,9 +2088,14 @@ where
                 )?;
                 break;
             }
-            if sink.retained_aggregate_count()
-                >= self.options.resource_limits.max_retained_aggregates
-            {
+            // File-only streaming keeps bounded summaries separately from active traversal
+            // states. Retained detail must not consume the next root's working allowance.
+            let retained_aggregate_count = if sink.streams_directory_coverage() {
+                0
+            } else {
+                sink.retained_aggregate_count()
+            };
+            if retained_aggregate_count >= self.options.resource_limits.max_retained_aggregates {
                 sink.push_progress(
                     root.path(),
                     ProgressEvent::ResourceLimit {
@@ -2565,8 +2625,20 @@ where
                                 &boundary.path,
                                 boundary.reason.clone(),
                             );
-                            sink.push_progress(&root_path, ProgressEvent::ResourceLimit { path })?;
+                            sink.push_progress(
+                                &root_path,
+                                ProgressEvent::ResourceLimit { path: path.clone() },
+                            )?;
                             sink.push_boundary(&root_path, boundary)?;
+                            if sink.streams_directory_coverage() {
+                                finish_subtree_batch(
+                                    &root_path,
+                                    &path,
+                                    &self.options.scan_id,
+                                    &mut directory_states,
+                                    sink,
+                                )?;
+                            }
                             continue;
                         }
                         DirectoryTaskOutcome::Cancelled { path } => {
@@ -2586,10 +2658,19 @@ where
                             sink.push_progress(
                                 &root_path,
                                 ProgressEvent::Error {
-                                    path,
+                                    path: path.clone(),
                                     reason: ReasonCode::IncompleteStreamCoverage,
                                 },
                             )?;
+                            if sink.streams_directory_coverage() {
+                                finish_subtree_batch(
+                                    &root_path,
+                                    &path,
+                                    &self.options.scan_id,
+                                    &mut directory_states,
+                                    sink,
+                                )?;
+                            }
                             continue;
                         }
                         DirectoryTaskOutcome::EnumerationResourceLimit { path, detail } => {
@@ -2601,12 +2682,21 @@ where
                             sink.push_boundary(
                                 &root_path,
                                 BoundaryRecord {
-                                    path,
+                                    path: path.clone(),
                                     kind: BoundaryKind::ResourceLimit,
                                     reason: ReasonCode::ResourceLimit,
                                     detail,
                                 },
                             )?;
+                            if sink.streams_directory_coverage() {
+                                finish_subtree_batch(
+                                    &root_path,
+                                    &path,
+                                    &self.options.scan_id,
+                                    &mut directory_states,
+                                    sink,
+                                )?;
+                            }
                             continue;
                         }
                         DirectoryTaskOutcome::Fatal(error) => return Err(error.into()),
@@ -2697,9 +2787,14 @@ where
                                 let descend = !alias
                                     && subtree_scope
                                         .is_none_or(|scope| scope.related(&metadata.path));
+                                let retained_aggregate_count = if sink.streams_directory_coverage()
+                                {
+                                    0
+                                } else {
+                                    sink.retained_aggregate_count()
+                                };
                                 if descend
-                                    && sink
-                                        .retained_aggregate_count()
+                                    && retained_aggregate_count
                                         .checked_add(directory_states.len())
                                         .is_none_or(|count| {
                                             count
@@ -2857,11 +2952,22 @@ where
                                         kind: ObjectType::File,
                                     },
                                 )?;
-                                propagate_file_entry(
-                                    &mut directory_states,
-                                    &metadata.path,
-                                    &metadata,
-                                );
+                                if sink.streams_directory_coverage() {
+                                    // The ranking keeps only bounded native file rows. Directory
+                                    // totals need logical lengths, not a whole-tree hard-link set;
+                                    // unique/allocation totals stay unknown in this projection.
+                                    propagate_cached_file(
+                                        &mut directory_states,
+                                        &metadata.path,
+                                        extract_known_u128(&metadata.logical_bytes).unwrap_or(0),
+                                    );
+                                } else {
+                                    propagate_file_entry(
+                                        &mut directory_states,
+                                        &metadata.path,
+                                        &metadata,
+                                    );
+                                }
                                 sink.push_entry(&root_path, scanned)?;
                             }
                             WalkEntry::Link(metadata) => {
@@ -3043,16 +3149,18 @@ where
                     }
                     if sink.accepts_closed_subtrees()
                         && !continuation_reserved
-                        && end_of_directory
-                        && !directory_limit_blocks_continuation
+                        && ((end_of_directory && !directory_limit_blocks_continuation)
+                            || sink.streams_directory_coverage())
                         && !cancel.is_cancelled()
                     {
-                        sink.note_directory_enumerated(
-                            &directory_states
-                                .get(&path)
-                                .expect("enumerated state retained")
-                                .entry_id,
-                        );
+                        if end_of_directory && !directory_limit_blocks_continuation {
+                            sink.note_directory_enumerated(
+                                &directory_states
+                                    .get(&path)
+                                    .expect("enumerated state retained")
+                                    .entry_id,
+                            );
+                        }
                         finish_subtree_batch(
                             &root_path,
                             &path,
@@ -3116,9 +3224,9 @@ where
 
 /// Closes admitted subtrees on the sequencer after their final committed batch. File bytes
 /// have already been folded into every open ancestor, so removing a closed state loses no
-/// accounting. A finished child waits if its parent still has unconsumed markers. Errors and
-/// cancelled streams never set enumeration_finished; their ancestors fall back to root-end
-/// lower bounds. The short-lived waiting-path list is bounded by the admitted state count.
+/// accounting. Marker-dependent consumers wait for parent markers and keep failed streams
+/// until root-end lower bounds. Independent file consumers can close terminal gaps immediately.
+/// The short-lived waiting-path list is bounded by the admitted state count.
 fn finish_subtree_batch(
     root: &Path,
     path: &Path,
@@ -3126,6 +3234,9 @@ fn finish_subtree_batch(
     states: &mut BTreeMap<PathBuf, DirectoryState>,
     sink: &mut dyn ScanSink,
 ) -> Result<(), ScanError> {
+    if sink.streams_directory_coverage() {
+        return finish_independent_subtree(root, path, scan_id, states, sink);
+    }
     states
         .get_mut(path)
         .expect("enumerated state retained")
@@ -3169,6 +3280,43 @@ fn finish_subtree_batch(
         let Some(parent) = parent else {
             break;
         };
+        current = parent;
+    }
+    Ok(())
+}
+
+// File-only consumers do not depend on a parent's complete sibling-marker set. Release each
+// terminal subtree, even one with a gap, after all admitted children finish. Its observations
+// and failure reasons already reached every ancestor. Keeping failed or sibling-waiting states
+// would turn a wide directory into another unbounded retained inventory.
+fn finish_independent_subtree(
+    root: &Path,
+    path: &Path,
+    scan_id: &ScanId,
+    states: &mut BTreeMap<PathBuf, DirectoryState>,
+    sink: &mut dyn ScanSink,
+) -> Result<(), ScanError> {
+    states
+        .get_mut(path)
+        .expect("terminal state retained")
+        .enumeration_finished = true;
+    let mut current = path.to_path_buf();
+    while let Some(state) = states.get(&current) {
+        if !state.enumeration_finished || state.open_subtrees != 0 {
+            break;
+        }
+        let parent = current
+            .parent()
+            .filter(|parent| states.contains_key(*parent))
+            .map(Path::to_path_buf);
+        emit_closed_subtree(root, &current, scan_id, states, sink)?;
+        let Some(parent) = parent else {
+            break;
+        };
+        let state = states.get_mut(&parent).expect("parent state retained");
+        state.open_subtrees = state.open_subtrees.checked_sub(1).ok_or_else(|| {
+            PlatformError::Unsupported("closed subtree accounting underflow".into())
+        })?;
         current = parent;
     }
     Ok(())
@@ -3760,6 +3908,7 @@ fn native_basename_marker(name: &NativeName) -> Option<String> {
 #[cfg(test)]
 mod tests {
     mod early_candidates;
+    mod file_analysis;
     #[path = "volume_scope.rs"]
     mod volume_scope_tests;
     use std::collections::BTreeMap;

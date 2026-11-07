@@ -187,6 +187,8 @@ enum Commands {
         #[arg(long)]
         tui: bool,
         /// Rank ordinary files by size; report-only unless explicitly selected in --tui.
+        /// Continue beyond retained directory-detail caps with bounded batches, handles and top-K.
+        /// Directory totals report logical bytes; aggregate uniqueness and allocation stay unknown.
         #[arg(long)]
         large_files: bool,
         /// Read local content for SHA-256 groups; --tui requires choosing a keeper before Trash.

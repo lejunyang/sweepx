@@ -120,8 +120,21 @@ fn deferred_native_batch_returns_partial_results_at_a_real_directory_limit() {
             .incomplete_reasons
             .contains(&sweepx_model::ReasonCode::ResourceLimit)
     );
+    let observed_bytes: u128 = summary
+        .entries
+        .iter()
+        .filter(|entry| entry.object_type == sweepx_model::ObjectType::File)
+        .map(|entry| {
+            u128::from(
+                std::fs::symlink_metadata(&entry.display_path)
+                    .unwrap()
+                    .len(),
+            )
+        })
+        .sum();
+    assert!(observed_bytes > 0);
     assert!(
-        matches!(aggregate.apparent_logical_bytes, ByteValue::LowerBound { value, .. } if value.0 >= 8 * 8)
+        matches!(aggregate.apparent_logical_bytes, ByteValue::LowerBound { value, .. } if value.0 == observed_bytes)
     );
 }
 
