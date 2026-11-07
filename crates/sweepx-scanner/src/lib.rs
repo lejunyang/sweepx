@@ -1544,8 +1544,13 @@ fn prepare_directory_task<P: PlatformScanner + ?Sized>(
             .estimated_retained_bytes()
             .and_then(|bytes| total.checked_add(bytes))
     });
-    if batch_entries > requested_batch_limits.max_batch_entries
-        || batch_bytes.is_none_or(|bytes| bytes > requested_batch_limits.max_batch_bytes)
+    // Deferred children are a subset of a previously validated and charged batch. The
+    // remaining cumulative allowance may now be smaller than that subset; checking it
+    // again would mistake a valid replay for a backend contract violation. Only fresh
+    // enumeration consumes the requested allowance; replay stays bounded by its old batch.
+    if !replaying_backlog
+        && (batch_entries > requested_batch_limits.max_batch_entries
+            || batch_bytes.is_none_or(|bytes| bytes > requested_batch_limits.max_batch_bytes))
     {
         return DirectoryTaskResult {
             ticket,
@@ -6977,6 +6982,107 @@ mod tests {
                 .incomplete_reasons
                 .contains(&ReasonCode::ResourceLimit)
         );
+    }
+
+    #[test]
+    fn deferred_batch_keeps_its_byte_reservation_near_the_directory_limit() {
+        let root = test_path("root");
+        let entries: Vec<_> = (0..6)
+            .map(|index| test_entry(&root, &format!("branch-{index}")))
+            .collect();
+        let entry_bytes = entries[0].estimated_retained_bytes().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.estimated_retained_bytes() == Some(entry_bytes))
+        );
+        let children = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut metadata = test_metadata(
+                    entry.path.clone(),
+                    &format!("branch-{index}"),
+                    EntryKind::Directory,
+                    Some(1),
+                );
+                metadata.identity = Some(EntryIdentity::from_unix(1, index as u64 + 2));
+                (
+                    entry.path.clone(),
+                    WalkEntry::Directory(sweepx_platform::OpenedDirectory {
+                        metadata,
+                        handle: FakeDirectoryHandle {
+                            path: entry.path.clone(),
+                            capability_id: index as u64 + 2,
+                            cursor: 0,
+                        },
+                    }),
+                )
+            })
+            .collect();
+        let summary = Scanner::new(
+            FakePlatform::new(root.clone(), entries, children).with_batch_size(6),
+            ScannerOptions {
+                resource_limits: ScanResourceLimits {
+                    // The batch is valid and terminal; the handle pool defers four children.
+                    // Only two records' bytes remain, but replay must not charge them again.
+                    max_frontier_entries: 3,
+                    max_directory_bytes: entry_bytes * 8,
+                    ..Default::default()
+                },
+                ..fixture_scanner_options()
+            },
+        )
+        .scan(
+            &[ScanRoot::new(root.clone()).unwrap()],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert!(summary.progress_retention.finished);
+        assert!(summary.boundaries.is_empty(), "{:?}", summary.boundaries);
+        assert_eq!(summary.entries.len(), 6);
+        assert_eq!(
+            aggregate_for_path(&summary, &root).recursive_entry_count,
+            known_count(6)
+        );
+        assert!(
+            summary
+                .aggregates
+                .iter()
+                .all(|aggregate| aggregate.coverage.complete)
+        );
+    }
+
+    #[test]
+    fn fresh_backend_batches_still_must_fit_the_requested_limits() {
+        let root = test_path("root");
+        let entries: Vec<_> = (0..6)
+            .map(|index| test_entry(&root, &format!("file-{index}")))
+            .collect();
+        let entry_bytes = entries[0].estimated_retained_bytes().unwrap();
+        for (max_entries, max_bytes) in [(2, usize::MAX), (6, entry_bytes * 2)] {
+            // With no batch size the fake deliberately violates the caller's requested bound.
+            let error = Scanner::new(
+                FakePlatform::new(root.clone(), entries.clone(), BTreeMap::new()),
+                ScannerOptions {
+                    resource_limits: ScanResourceLimits {
+                        max_directory_batch_entries: max_entries,
+                        max_directory_batch_bytes: max_bytes,
+                        ..Default::default()
+                    },
+                    ..fixture_scanner_options()
+                },
+            )
+            .scan(
+                &[ScanRoot::new(root.clone()).unwrap()],
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ScanError::Platform(PlatformError::InvalidDirectoryEntry { detail, .. }) if detail == "backend exceeded the requested directory batch limit")
+            );
+        }
     }
 
     #[test]
