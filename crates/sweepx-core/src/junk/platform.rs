@@ -19,6 +19,10 @@ pub use sweepx_catalog::junk::platform::{
 };
 use sweepx_model::ScanEntryId;
 
+#[cfg(test)]
+#[path = "coverage_tests.rs"]
+mod coverage_tests;
+
 /// Expensive, rule-derived evidence computed once and shared by every classification.
 ///
 /// Tool discovery shells out to the developer tool — for npm it additionally enumerates
@@ -821,6 +825,10 @@ fn known_roots_with_base(
         for component in &known.components {
             path.push(component);
         }
+        // GetTempPath and configured cache anchors can retain a trailing separator. Captured
+        // native recipes rebuild components without it. Normalize syntax before observation;
+        // do not canonicalize or follow aliases, and still require the complete native identity.
+        let path: PathBuf = path.components().collect();
         discovery.push_root(&path, &mut roots);
     }
     roots
@@ -855,8 +863,32 @@ fn browser_base_dir(base: &str) -> Option<PathBuf> {
         "local_app_data" => std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute()),
+        "temp" => Some(std::env::temp_dir()).filter(|path| path.is_absolute()),
+        "hf_hub_cache" => resolve_hf_hub_cache(|name| std::env::var_os(name), user_home_dir()),
         _ => None,
     }
+}
+
+// An explicitly configured relative path is an unavailable anchor, not permission to silently
+// classify another default cache. Tokens outside hub and the separate Xet cache stay excluded.
+fn resolve_hf_hub_cache(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let path = if let Some(path) = var("HF_HUB_CACHE").or_else(|| var("HUGGINGFACE_HUB_CACHE")) {
+        PathBuf::from(path)
+    } else {
+        let hf_home = if let Some(path) = var("HF_HOME") {
+            PathBuf::from(path)
+        } else {
+            let cache = var("XDG_CACHE_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.map(|path| path.join(".cache")))?;
+            cache.join("huggingface")
+        };
+        hf_home.join("hub")
+    };
+    path.is_absolute().then_some(path)
 }
 
 /// Every derived cache directory a rule's browser specs expand to.
@@ -2537,7 +2569,7 @@ mod tests {
     #[test]
     fn embedded_platform_junk_rules_are_narrow_and_evidence_bearing() {
         let rules = load_platform_junk_rules().unwrap();
-        assert_eq!(rules.len(), 30);
+        assert_eq!(rules.len(), 35);
         let osdk = rules
             .iter()
             .find(|rule| rule.id == "tool.osdk-data")
@@ -2591,7 +2623,7 @@ mod tests {
             assert!(rules.iter().any(|rule| rule.id == id), "missing {id}");
         }
         // Location knowledge must live in the rule data, not in code matched on rule id. Every
-        // verified_known_root rule therefore declares at least one home-relative root, and no
+        // verified_known_root rule therefore declares at least one supported anchored root, and no
         // other kind does.
         for rule in &rules {
             if rule.match_kind == "verified_known_root" {
@@ -2601,9 +2633,12 @@ mod tests {
                     rule.id
                 );
                 assert!(
-                    rule.known_roots
-                        .iter()
-                        .all(|known| known.base == "home" && !known.components.is_empty()),
+                    rule.known_roots.iter().all(|known| known.base == "home"
+                        || (rule.platform == "windows"
+                            && matches!(
+                                known.base.as_str(),
+                                "local_app_data" | "temp" | "hf_hub_cache"
+                            ))),
                     "rule {} uses an unsupported known-root anchor",
                     rule.id
                 );
@@ -3259,8 +3294,8 @@ mod tests {
             }
         );
 
-        // Neither exact: keep the allocation evidence, whose reason explains the absence. Swapping
-        // in an equally inexact logical value would discard that explanation for nothing.
+        // Ordinary blobs remain a useful logical lower bound despite skipped links. Preserve
+        // the uncertainty reason and logical marker instead of turning observed bytes unknown.
         let neither = junk_size_for(Some(&aggregate_with(
             ByteValue::Unknown {
                 reason: ReasonCode::IncompleteStreamCoverage,
@@ -3270,8 +3305,33 @@ mod tests {
                 reason: ReasonCode::IncompleteStreamCoverage,
             },
         )));
-        assert!(!neither.is_logical_fallback);
-        assert!(matches!(neither.value, ByteValue::Unknown { .. }));
+        assert!(neither.is_logical_fallback);
+        assert_eq!(
+            neither.value,
+            ByteValue::LowerBound {
+                value: sweepx_model::DecimalU128::new(5),
+                reason: ReasonCode::IncompleteStreamCoverage,
+            }
+        );
+
+        let allocated_lower = junk_size_for(Some(&aggregate_with(
+            ByteValue::LowerBound {
+                value: sweepx_model::DecimalU128::new(3),
+                reason: ReasonCode::IncompleteStreamCoverage,
+            },
+            ByteValue::LowerBound {
+                value: sweepx_model::DecimalU128::new(99),
+                reason: ReasonCode::IncompleteStreamCoverage,
+            },
+        )));
+        assert!(!allocated_lower.is_logical_fallback);
+        assert_eq!(
+            allocated_lower.value,
+            ByteValue::LowerBound {
+                value: sweepx_model::DecimalU128::new(3),
+                reason: ReasonCode::IncompleteStreamCoverage,
+            }
+        );
 
         // No aggregate at all is not a size of zero.
         let missing = junk_size_for(None);

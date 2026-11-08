@@ -303,5 +303,21 @@
     "references": [
       "https://vite.dev/guide/dep-pre-bundling.html"
     ]
+  },
+  {
+    "id": "rust.custom-build-cache",
+    "names": [],
+    "namePattern": "cargo_cache_directory",
+    "requiredParentMarkers": [],
+    "requiredOwnMarkers": ["CACHEDIR.TAG", ".rustc_info.json"],
+    "contentFormat": "cargo_build_cache",
+    "executionPolicy": "report_only",
+    "risk": "R2",
+    "evidence": "Cargo permits custom target/build directory names. Ordinary own CACHEDIR.TAG and .rustc_info.json files identify a possible Cargo output root without requiring a sibling manifest or the name target. Bounded current content checks report the cache tag and compiler metadata separately; self-declared markers never prove exclusive ownership or inactivity. This custom-output rule is always report-only.",
+    "sourceReviewedAt": "2026-11-08",
+    "references": [
+      "https://doc.rust-lang.org/cargo/reference/build-cache.html",
+      "https://bford.info/cachedir/"
+    ]
   }
 ]

@@ -277,16 +277,30 @@ impl JunkService {
             .get(&name)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        // Pattern rules are few, admitted and bounded. Merge in catalog order so a pattern cannot
-        // change precedence for exact rules. Ordinary non-target names avoid an allocation.
+        // Pattern rules are few, admitted and bounded. Merge in catalog order; only directories
+        // with the relevant identity-bound markers pay for pattern matching/allocation.
         let observed_parent = parent.and_then(|id| markers.get(id));
+        let observed_own = own.and_then(|id| markers.get(id));
         let mut indices = std::borrow::Cow::Borrowed(exact);
-        if observed_parent.is_some_and(|markers| markers.contains(".rustc_info.json"))
-            && cargo_target_name(&name)
-            && !self.pattern_rules.is_empty()
-        {
-            let owned = indices.to_mut();
-            owned.extend(&self.pattern_rules);
+        for &index in &self.pattern_rules {
+            let matches = match self.rules[index].name_pattern {
+                Some(sweepx_catalog::junk::ProjectNamePattern::CargoTargetName) => {
+                    observed_parent.is_some_and(|markers| markers.contains(".rustc_info.json"))
+                        && cargo_target_name(&name)
+                }
+                Some(sweepx_catalog::junk::ProjectNamePattern::CargoCacheDirectory) => observed_own
+                    .is_some_and(|markers| {
+                        self.own_markers[index]
+                            .iter()
+                            .all(|marker| markers.contains(marker))
+                    }),
+                None => false,
+            };
+            if matches {
+                indices.to_mut().push(index);
+            }
+        }
+        if let std::borrow::Cow::Owned(owned) = &mut indices {
             owned.sort_unstable();
             owned.dedup();
         }

@@ -319,6 +319,8 @@ sweepx junk --system --clean-temp
 
 ### 浏览器渲染缓存
 
+Windows 的常规与深扫还报告 NVIDIA DXCache／GLCache／NV_Cache、DirectX D3DSCache、当前临时目录、WSL／WER 诊断和 Hugging Face Hub 缓存。临时目录、诊断、模型数据需单独审阅，不能整根通用回收；模型缓存遵循绝对 `HF_HUB_CACHE`、旧 `HUGGINGFACE_HUB_CACHE`、`HF_HOME`、`XDG_CACHE_HOME` 配置顺序。自定义名称的 Cargo 输出根需自身普通 `CACHEDIR.TAG`、`.rustc_info.json`，并报告当前内容核验；始终只报告，不按体积、名称或年龄推断可删。父子候选汇总只计外层，链接和权限缺口保留不完整状态。详见[识别约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md)。
+
 `--system` 会报告所发现的每一个 Chromium 系安装中可重建的缓存：HTTP 缓存、已编译的 JavaScript 与
 WebAssembly 缓存，以及 GPU 和着色器缓存。发现阶段从磁盘枚举 profile，而不是假定只有 `Default`；同时也
 覆盖位于 profile **之外**、与其并列的着色器缓存。

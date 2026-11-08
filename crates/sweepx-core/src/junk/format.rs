@@ -5,8 +5,10 @@
 //! self-declared generator cannot prove exclusive directory ownership or inactivity.
 
 mod artifacts;
+mod cargo_cache;
 mod sveltekit;
 pub use artifacts::{inspect_python_venv_config, inspect_vite_dependency_metadata};
+pub use cargo_cache::inspect_cargo_build_cache;
 pub use sveltekit::inspect_sveltekit_sync;
 
 use super::candidate::JunkCandidate;
@@ -189,6 +191,7 @@ impl<P: PlatformScanner> ProjectFormatSession<P> {
         let reads = match profile {
             ProjectContentFormat::DartPubPackageConfigV2 => 1,
             ProjectContentFormat::SvelteKitLegacySync => 4,
+            ProjectContentFormat::CargoBuildCache => 2,
             ProjectContentFormat::PythonVenvConfig
             | ProjectContentFormat::ViteDependencyMetadata => 1,
         };
@@ -355,6 +358,12 @@ impl<P: PlatformScanner> ProjectFormatSession<P> {
             ProjectContentFormat::ViteDependencyMetadata => self
                 .read_file(entry, "_metadata.json")
                 .map(|read| inspect_vite_dependency_metadata(&read.bytes)),
+            ProjectContentFormat::CargoBuildCache => {
+                self.read_file(entry, "CACHEDIR.TAG").and_then(|tag| {
+                    self.read_file(entry, ".rustc_info.json")
+                        .map(|info| inspect_cargo_build_cache(&tag.bytes, &info.bytes))
+                })
+            }
         }
         .unwrap_or_else(|reason| outcome(profile, ProjectFormatStatus::Unknown, reason));
         if self.cancel.is_cancelled() {

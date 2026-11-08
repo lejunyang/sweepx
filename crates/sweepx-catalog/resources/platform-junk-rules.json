@@ -907,6 +907,90 @@
     "evidence": "Other directories under a native npm cache context can include legacy layouts, third-party binary downloads and unexplained user data. They are displayed for separate review, never inferred to be unused and never admitted to automatic directory Trash. Recognized download caches, logs and npx slots have independent rules.",
     "sourceReviewedAt": "2026-10-21",
     "references": ["https://docs.npmjs.com/cli/v11/commands/npm-cache/"]
+  },
+  {
+    "id": "windows.nvidia-shader-cache",
+    "platform": "windows",
+    "rootKind": "windows_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "local_app_data", "components": ["NVIDIA", "DXCache"] },
+      { "base": "local_app_data", "components": ["NVIDIA", "GLCache"] },
+      { "base": "local_app_data", "components": ["NVIDIA Corporation", "NV_Cache"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "NVIDIA documents these exact per-user shader-cache locations as regenerable. Rebuilding can cost time and disk space; close applications and follow NVIDIA's cache-reset guidance before cleanup. Other NVIDIA data is excluded. Native identity and complete coverage still require revalidation.",
+    "sourceReviewedAt": "2026-11-08",
+    "references": ["https://nvidia.custhelp.com/app/answers/detail/a_id/5735/~/deleting-nvidia-shader-cache-files"]
+  },
+  {
+    "id": "windows.directx-shader-cache",
+    "platform": "windows",
+    "rootKind": "windows_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [{ "base": "local_app_data", "components": ["D3DSCache"] }],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Microsoft identifies D3DSCache as transient DirectX shader/compiler cache integrated with disk cleanup. This rule selects only the exact per-user cache, not game assets or arbitrary directories with a cache-like name; current native identity and coverage remain required.",
+    "sourceReviewedAt": "2026-11-08",
+    "references": ["https://microsoft.github.io/DirectX-Specs/d3d/ShaderCache.html"]
+  },
+  {
+    "id": "windows.crash-diagnostics",
+    "platform": "windows",
+    "rootKind": "windows_diagnostics",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "temp", "components": ["wsl-crashes"] },
+      { "base": "local_app_data", "components": ["CrashDumps"] },
+      { "base": "local_app_data", "components": ["Microsoft", "Windows", "WER", "ReportArchive"] },
+      { "base": "local_app_data", "components": ["Microsoft", "Windows", "WER", "ReportQueue"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "WSL crash captures, local application dumps and Windows Error Reporting archives/queues are diagnostic cleanup candidates. They may still be needed for troubleshooting or pending reports. Always report them, require explicit user-data review, and never admit the whole root to generic junk Trash.",
+    "sourceReviewedAt": "2026-11-08",
+    "references": [
+      "https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps",
+      "https://learn.microsoft.com/en-us/windows/wsl/troubleshooting"
+    ]
+  },
+  {
+    "id": "windows.user-temp",
+    "platform": "windows",
+    "rootKind": "windows_temp",
+    "matchKind": "verified_known_root",
+    "knownRoots": [{ "base": "temp", "components": [] }],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "The current Windows temporary directory is reported as a cleanup review container, including files and nested workspaces. Applications may keep active work, source, installers or diagnostics here; location, age and size do not prove inactivity or disposability. Generic junk Trash refuses the root and requires explicit user-data selection. Nested cache/build rules retain their own evidence; totals must not double-count them.",
+    "sourceReviewedAt": "2026-11-08",
+    "references": ["https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppath2w"]
+  },
+  {
+    "id": "windows.huggingface-cache",
+    "platform": "windows",
+    "rootKind": "windows_model_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [{ "base": "hf_hub_cache", "components": [] }],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Hugging Face Hub stores downloaded models/datasets and shared blobs in this cache. Absolute HF_HUB_CACHE, legacy HUGGINGFACE_HUB_CACHE and HF_HOME overrides are respected; credentials outside hub are excluded. Report size even for large active caches, but require repository/revision selection through cache-aware tooling. Links are not followed and shared references do not authorize blanket junk Trash.",
+    "sourceReviewedAt": "2026-11-08",
+    "references": [
+      "https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache",
+      "https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables"
+    ]
   }
-
 ]

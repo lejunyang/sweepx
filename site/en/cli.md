@@ -319,6 +319,8 @@ field: an exactly known file size carries more information. When neither is exac
 allocation-derived evidence is kept, because its reason code explains why the size is missing.
 ### Browser render caches
 
+Windows regular/deep scans also report NVIDIA DXCache/GLCache/NV_Cache, DirectX D3DSCache, the current temporary directory, WSL/WER diagnostics and Hugging Face Hub cache. Temporary, diagnostic and model roots require separate review and cannot enter generic whole-root Trash. Hub discovery respects absolute `HF_HUB_CACHE`, legacy `HUGGINGFACE_HUB_CACHE`, `HF_HOME` and `XDG_CACHE_HOME` configuration in that order. Custom-named Cargo output roots require their own ordinary `CACHEDIR.TAG` and `.rustc_info.json`, with current bounded content evidence; they remain report-only. Size, age and names do not establish disposability. Parent/child totals count only outer candidates, and link/permission gaps remain incomplete. See the [classification contract](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md).
+
 `--system` reports the rebuildable caches of every Chromium-family installation it finds: the HTTP
 cache, the compiled JavaScript and WebAssembly cache, and the GPU and shader caches. Discovery
 enumerates profiles from disk rather than assuming `Default`, and also covers the shader caches that

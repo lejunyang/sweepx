@@ -17,7 +17,8 @@ pub const PLATFORM_JUNK_RULES_JSON: &str = include_str!("../../resources/platfor
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KnownRoot {
     /// Anchor the components are joined onto. `home` resolves to the current user's home
-    /// directory and must be absolute; unknown bases are rejected.
+    /// directory. Windows rules also admit `local_app_data`, `temp` and `hf_hub_cache`.
+    /// Resolved anchors must be absolute; unknown bases are rejected.
     pub base: String,
     /// Path components appended to `base`, in order. Every component must be a single non-empty
     /// name with no separators or parent traversal.
@@ -205,6 +206,10 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 // browser-level shader caches sit directly below the user-data root. Discovery
                 // yields both as scan roots, so the rule matches the root itself.
                 "chromium_render_cache" => ("chromium_render_cache", "verified_cache_root", 0),
+                "windows_cache"
+                | "windows_diagnostics"
+                | "windows_temp"
+                | "windows_model_cache" => (rule.root_kind.as_str(), "verified_known_root", 0),
                 _ => return Err(format!("invalid platform junk rule: {}", rule.id)),
             },
             // A tool-reported root is the scan root itself, so its depth is 0 and its
@@ -254,6 +259,7 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 rule.depth,
             ) != expected
             || !matches!(rule.risk.as_str(), "R1" | "R2" | "R3")
+            || (matches!(rule.root_kind.as_str(), "windows_diagnostics" | "windows_temp" | "windows_model_cache") && rule.risk != "R3")
             || rule.item_inventory.as_deref().is_some_and(|kind| !matches!((kind,rule.root_kind.as_str()),("pnpm","pnpm_reported_store")|("osdk","osdk_reported_data")|("npx","npm_npx")))
             || rule.evidence.trim().is_empty()
             || !valid_verification_date(&rule.source_reviewed_at)
@@ -299,8 +305,11 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 .known_roots
                 .iter()
                 .all(|known| {
-                    known.base == "home"
-                        && !known.components.is_empty()
+                    (known.base == "home"
+                        || (rule.platform == "windows" && matches!(known.base.as_str(), "local_app_data" | "temp" | "hf_hub_cache")))
+                        && (!known.components.is_empty()
+                            || (known.base == "temp" && rule.root_kind == "windows_temp")
+                            || (known.base == "hf_hub_cache" && rule.root_kind == "windows_model_cache"))
                         && known
                             .components
                             .iter()
@@ -366,6 +375,41 @@ fn valid_verification_date(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_roots_cannot_downgrade_risk_or_admit_unbounded_anchors() {
+        let original: serde_json::Value = serde_json::from_str(PLATFORM_JUNK_RULES_JSON).unwrap();
+        for id in [
+            "windows.user-temp",
+            "windows.crash-diagnostics",
+            "windows.huggingface-cache",
+        ] {
+            let index = original
+                .as_array()
+                .unwrap()
+                .iter()
+                .position(|rule| rule["id"] == id)
+                .unwrap();
+            let mut edited = original.clone();
+            edited[index]["risk"] = serde_json::json!("R2");
+            assert!(load_platform_rule_bytes(&serde_json::to_vec(&edited).unwrap()).is_err());
+        }
+        let index = original
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|rule| rule["id"] == "windows.nvidia-shader-cache")
+            .unwrap();
+        for known in [
+            serde_json::json!({"base":"local_app_data","components":[]}),
+            serde_json::json!({"base":"temp","components":[]}),
+            serde_json::json!({"base":"home","components":["..","secrets"]}),
+        ] {
+            let mut edited = original.clone();
+            edited[index]["knownRoots"] = serde_json::json!([known]);
+            assert!(load_platform_rule_bytes(&serde_json::to_vec(&edited).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn edited_platform_rules_use_strict_bounded_admission() {

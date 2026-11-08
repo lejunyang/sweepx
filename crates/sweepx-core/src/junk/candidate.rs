@@ -368,7 +368,9 @@ pub fn assemble_platform_candidate(
         git: None,
         classification: None,
         confidence: None,
-        blockers: if rule.root_kind == "macos_browser_state" {
+        blockers: if platform_execution_policy(rule)
+            == JunkExecutionPolicy::RequireUserDataSelection
+        {
             vec!["user_data_requires_explicit_selection".into()]
         } else {
             Vec::new()
@@ -386,8 +388,10 @@ fn platform_execution_policy(rule: &PlatformJunkRule) -> JunkExecutionPolicy {
     if matches!(rule.root_kind.as_str(), "npm_logs" | "npm_other") {
         return JunkExecutionPolicy::ReportOnly;
     }
-    if rule.root_kind == "macos_browser_state"
-        || rule.root_kind == "pnpm_reported_store"
+    if matches!(
+        rule.root_kind.as_str(),
+        "macos_browser_state" | "windows_diagnostics" | "windows_temp" | "windows_model_cache"
+    ) || rule.root_kind == "pnpm_reported_store"
         || rule.root_kind == "osdk_reported_data"
         || rule.item_inventory.is_some()
     {
@@ -540,9 +544,21 @@ pub fn junk_size_for(aggregate: Option<&sweepx_model::DirectoryAggregate>) -> Ju
             value: known.clone(),
             is_logical_fallback: true,
         },
-        // Neither is exact: keep the allocation-derived evidence, because its reason code explains
-        // why the size is missing. Substituting an equally inexact logical value would discard that
-        // explanation without adding anything.
+        // Linked snapshots or unreadable children must not erase observed ordinary blobs when
+        // allocation has no numeric evidence. Retain the logical lower-bound reason and marker;
+        // this never claims allocation or exact coverage.
+        lower @ ByteValue::LowerBound { .. }
+            if !matches!(
+                aggregate.potentially_reclaimable_bytes,
+                ByteValue::LowerBound { .. }
+            ) =>
+        {
+            JunkSize {
+                value: lower.clone(),
+                is_logical_fallback: true,
+            }
+        }
+        // An allocation lower bound remains the preferred inexact allocation evidence.
         _ => JunkSize {
             value: aggregate.potentially_reclaimable_bytes.clone(),
             is_logical_fallback: false,

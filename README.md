@@ -328,6 +328,8 @@ scan -> explain -> immutable plan -> explicit authorization -> live revalidation
 
 ## 已知缺口
 
+Windows 常规与深扫也识别 NVIDIA／DirectX 着色器缓存、当前临时目录、WSL／WER 崩溃诊断及 Hugging Face Hub 缓存。临时目录、诊断和模型缓存是需单独审阅的清理候选，禁止整根通用回收；大型文件不会仅因体积进入垃圾规则。任意名称的 Cargo 输出根通过自身标记及有界内容观察报告，保留普通 `target` 的清单上下文。父子候选汇总不重复计数，链接和权限缺口继续标为不完整。详见[缓存与临时数据识别约定](docs/architecture/cache-and-temp-classification.md)。
+
 - Linux scan 的性能预算、复杂文件系统语义和故障注入仍需更完整、可复现的验证。
 - macOS handle-bound 与 Windows handle-relative 的 degraded live scanner 均已存在，但其资格、覆盖与跨平台一致性仍未完成；Trash preview 的逐平台发布资格、可信本地审批 broker 与完整 preflight/reconciliation 尚未实现。
 - Cleaner 签名、更新、撤销、沙箱和外部 query/mutation adapter 尚未达到发布状态。

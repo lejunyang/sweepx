@@ -247,6 +247,9 @@ enum Commands {
     /// Discover known rebuildable or disposable artifacts. Defaults to regular cleanup.
     /// --regular/--system discovers known cache roots; --deep scans the system disk.
     /// Explicit roots retain project-only analysis.
+    /// Windows regular/deep scans also report shader caches, temporary data, crash diagnostics
+    /// and the configured Hugging Face Hub cache. Temporary/diagnostic/model roots require
+    /// separate user-data review; size alone never establishes disposability.
     /// Reports partial results when discovery or scan evidence is incomplete.
     /// macOS / includes verified System and Data volumes, sharing the ordinary scan's alias deduplication.
     /// Cargo target candidates report current manifests and bounded workspace/default output for a parent-cwd/no-CLI model; ownership and activity remain unverified.
