@@ -1251,6 +1251,7 @@ dependencies = [
  "tempfile",
  "time",
  "trash",
+ "windows",
  "windows-sys 0.61.2",
 ]
 

@@ -11,6 +11,10 @@ use sweepx_i18n::Locale;
 use sweepx_model::IdentityEvidence;
 use sweepx_model::{NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
 
+pub(crate) mod reviewed;
+#[cfg(windows)]
+mod windows_recycle;
+
 pub(crate) fn run_cli_trash(
     raw_path: &OsStr,
     format: OutputFormat,
@@ -467,6 +471,20 @@ impl TrashCandidate {
     }
 
     pub(crate) fn submit(self) -> Result<(), TrashError> {
+        self.submit_with(|path| {
+            move_to_system_trash(path).map_err(|error| TrashError::Backend {
+                detail: error.to_string(),
+                cross_filesystem_linux: linux_cross_filesystem_trash(path),
+            })
+        })
+    }
+
+    // Keep final native checks and outcome reconciliation around the single OS adapter seam.
+    // Tests substitute a recoverable fixture move, never a permanent-delete implementation.
+    fn submit_with(
+        self,
+        move_to_trash: impl FnOnce(&Path) -> Result<(), TrashError>,
+    ) -> Result<(), TrashError> {
         let current = std::fs::symlink_metadata(&self.path).map_err(TrashError::Inspect)?;
         if !same_file(&self.metadata, &current) {
             return Err(TrashError::Changed);
@@ -477,10 +495,7 @@ impl TrashCandidate {
         if !same_object(self.identity.as_ref(), &self.path) {
             return Err(TrashError::Changed);
         }
-        move_to_system_trash(&self.path).map_err(|error| TrashError::Backend {
-            detail: error.to_string(),
-            cross_filesystem_linux: linux_cross_filesystem_trash(&self.path),
-        })?;
+        move_to_trash(&self.path)?;
         match std::fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             _ => Err(TrashError::OutcomeUnknown),
@@ -494,6 +509,10 @@ impl TrashCandidate {
 /// hard-cancelled; callers must not claim cancellation proves that a move did not happen.
 /// Some macOS versions omit Finder's Put Back action; recovery by moving out of Trash remains.
 fn move_to_system_trash(path: &Path) -> Result<(), trash::Error> {
+    #[cfg(windows)]
+    {
+        windows_recycle::recycle(path)
+    }
     #[cfg(target_os = "macos")]
     {
         use trash::macos::{DeleteMethod, TrashContextExtMacos};
@@ -501,7 +520,7 @@ fn move_to_system_trash(path: &Path) -> Result<(), trash::Error> {
         context.set_delete_method(DeleteMethod::NsFileManager);
         context.delete(path)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         trash::delete(path)
     }

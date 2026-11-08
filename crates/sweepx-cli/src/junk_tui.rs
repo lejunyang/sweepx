@@ -20,6 +20,7 @@ use sweepx_tui::junk::{
 mod items;
 #[cfg(target_os = "linux")]
 mod quarantine;
+mod review;
 
 /// Scan scope selected by the CLI before any worker starts.
 pub(crate) enum ScanScope {
@@ -172,10 +173,17 @@ impl JunkRow for Row {
                 "Waiting for the current check before selection.",
             )
         } else if !self.row.complete() {
-            (
-                "部分内容未能读取，按 e 查看位置和原因。",
-                "Some contents could not be read; press e for locations and reasons.",
-            )
+            if self.allows_reviewed_trash() {
+                (
+                    "部分内容未读完，按 e 查看原因；v 可审阅整个目录后回收。",
+                    "Some contents were not read; e shows reasons, v reviews whole-directory Trash.",
+                )
+            } else {
+                (
+                    "部分内容未能读取，按 e 查看位置和原因。",
+                    "Some contents could not be read; press e for locations and reasons.",
+                )
+            }
         } else if matches!(
             candidate.rule_id.as_str(),
             "tool.npm-npx" | "tool.pnpm-store"
@@ -199,17 +207,25 @@ impl JunkRow for Row {
         } else {
             match candidate.execution_policy {
                 Policy::NativeRevalidationRequired => (
-                    "可选择清理；清理后应用可能重新下载或生成这些内容。",
-                    "Can be selected for cleanup; the application may download or rebuild these contents.",
+                    "完整检查后可选择清理；v 可审阅当前目录后回收，应用可能重新生成这些内容。",
+                    "Select for cleanup after a complete check, or v to review directory Trash; applications may rebuild these contents.",
                 ),
                 Policy::NotChecked => ("尚未检查，请刷新。", "Not checked yet; refresh this item."),
                 Policy::RequireUserDataSelection => (
-                    "包含应用或用户数据，需单独查看和选择。",
-                    "Contains application or user data requiring separate review and selection.",
+                    if self.allows_reviewed_trash() {
+                        "包含应用或用户数据；i 查看文件，v 审阅整个目录后回收。"
+                    } else {
+                        "包含应用或用户数据，需单独查看和选择。"
+                    },
+                    if self.allows_reviewed_trash() {
+                        "Contains application/user data; i opens files, v reviews whole-directory Trash."
+                    } else {
+                        "Contains application or user data requiring separate review and selection."
+                    },
                 ),
                 Policy::ReportOnly | Policy::RequireProjectOwnershipAndActivity => (
-                    "暂时保留：尚未确认项目是否仍需要这些内容。按 Enter 查看文件。",
-                    "Retained: the project may still need these contents. Press Enter to inspect files.",
+                    "项目可能仍需要这些内容；i 查看文件，v 审阅整个目录后回收。",
+                    "The project may still need these contents; i opens files, v reviews whole-directory Trash.",
                 ),
             }
         };
@@ -223,6 +239,19 @@ impl JunkRow for Row {
     }
     fn report_allows_trash(&self) -> bool {
         self.row.candidate.project_execution_blocker().is_none()
+    }
+    fn allows_reviewed_trash(&self) -> bool {
+        crate::trash_command::reviewed::can_review(&self.row.candidate)
+            && self
+                .row
+                .candidate
+                .source_entry
+                .as_ref()
+                .is_some_and(|entry| {
+                    entry.object_type == sweepx_model::ObjectType::Directory
+                        && entry.coverage.complete
+                        && !entry.coverage.details_lost
+                })
     }
     fn retained_bytes(&self) -> usize {
         self.row.estimated_retained_bytes().saturating_add(2048)
@@ -264,6 +293,11 @@ struct Provider {
     revision: u64,
     busy: bool,
     complete: bool,
+    // Explicit review may use current bindings from a partial terminal revision, never a
+    // cancelled/failed scan or a registry overflow. Automatic junk selection remains stricter.
+    review_ready: bool,
+    review_preview: Option<review::PendingReview>,
+    review_operation: u64,
     limits: RetentionLimits,
     // Kept across revisions: cancelled Base rows still occupy this private registry.
     retained: usize,
@@ -353,6 +387,9 @@ impl Provider {
             revision: 0,
             busy: true,
             complete: false,
+            review_ready: false,
+            review_preview: None,
+            review_operation: 0,
             limits: RetentionLimits::default(),
             retained: 0,
             rejected: false,
@@ -391,7 +428,7 @@ impl Provider {
         if self.quarantine.is_some() {
             return true;
         }
-        self.trash.is_some() || self.pending_item_refresh.is_some()
+        self.trash.is_some() || self.pending_item_refresh.is_some() || self.review_preview.is_some()
     }
 
     fn remove_row(&mut self, key: &str) {
@@ -494,6 +531,8 @@ impl Provider {
     fn translate_event(&mut self, revision: u64, kind: JunkSessionEventKind) -> Option<JunkEvent> {
         match kind {
             JunkSessionEventKind::Started { scope } => {
+                self.review_preview = None;
+                self.review_ready = false;
                 self.revision = revision;
                 self.busy = true;
                 self.complete = false;
@@ -702,7 +741,12 @@ impl Provider {
                 }
                 self.busy = false;
                 self.complete = outcome == JunkSessionOutcome::Complete && replaced;
-                if !self.complete {
+                self.review_ready = !self.rejected
+                    && matches!(
+                        outcome,
+                        JunkSessionOutcome::Complete | JunkSessionOutcome::Partial
+                    );
+                if !self.review_ready {
                     self.historical.extend(
                         self.rows
                             .values()
@@ -752,6 +796,27 @@ impl Provider {
 }
 
 impl JunkProvider for Provider {
+    fn preview_reviewed_trash(
+        &mut self,
+        key: &str,
+    ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
+        self.prepare_review(key)
+    }
+    fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
+        self.confirm_review_with(
+            operation,
+            crate::trash_command::reviewed::trash_reviewed_candidate,
+        )
+    }
+    fn dismiss_reviewed_trash(&mut self, operation: u64) {
+        if self
+            .review_preview
+            .as_ref()
+            .is_some_and(|preview| preview.operation == operation)
+        {
+            self.review_preview = None;
+        }
+    }
     fn grouped(&self) -> bool {
         true
     }
@@ -945,6 +1010,8 @@ impl JunkProvider for Provider {
     }
 
     fn cancel(&mut self) {
+        self.review_preview = None;
+        self.review_ready = false;
         self.session.cancel();
         self.trash_cancel.cancel();
         #[cfg(target_os = "linux")]
@@ -1058,6 +1125,7 @@ impl JunkProvider for Provider {
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;
+            self.review_preview = None;
             self.session.close();
             self.trash_cancel.cancel();
             self.trash = None;

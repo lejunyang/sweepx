@@ -24,8 +24,9 @@ component reconstruction before observation, without canonicalization or followi
 Temporary roots include potentially valuable work. Diagnostic files may be needed for a bug
 report. Model caches may be actively used and can contain shared blobs and linked snapshots.
 All three remain visible with `user_data_requires_explicit_selection`; generic junk Trash
-refuses them, including after historical candidate interpretation is refreshed. This change
-does not implement a dedicated cleanup action for these roots. It does not label arbitrary
+refuses them, including after historical candidate interpretation is refreshed. The interactive
+`v` action separately reviews one specific native directory and confirms whole-directory
+Trash; it does not change these classification policies. It does not label arbitrary
 downloads, virtual disks, chat history or game assets disposable.
 
 Hub discovery follows `HF_HUB_CACHE`, legacy `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`.
@@ -42,6 +43,42 @@ the existing per-invocation byte, attempt and deadline budgets and never execute
 The two files are not an atomic generation; self-declared signatures cannot prove exclusive
 ownership or inactivity. Invalid, unsupported or unreadable evidence remains explicitly
 unknown and report-only, and is re-observed after filesystem-cache reuse.
+
+## Explicit directory review in junk TUI
+
+On a specific temporary, diagnostic, Hub or project candidate, `v` opens an independent
+whole-directory review. Categories and application groups cannot use it. The preview shows
+the lossless native path, logical size and missing coverage, and states that all contents,
+including source/models/unclassified or unread descendants, are included. `Enter` confirms;
+`Esc` cancels. Ordinary group selection, select-all and `junk --trash` retain their existing
+rule restrictions. npx/pnpm/OSDK/browser site-state inventories keep their dedicated workflows.
+This action selects the entire Hub cache, not individual shared blobs or revisions; granular
+model/version cleanup still requires cache-aware tooling.
+
+The CLI bridge retains one immutable native row and an auto-refresh pause behind an opaque,
+one-shot invocation ID. Paths are display-only. Refined/replaced rows, stale revisions,
+invalidations, cancellation, failure and retained-row overflow refuse confirmation. A partial
+terminal revision may supply a fully bound current directory, without claiming complete
+descendant accounting. Missing native root coverage/identity still refuses the action.
+Current native bindings from a partial scope can use this explicit single-directory decision,
+including ordinary caches; automatic/group cleanup keeps its existing completion restrictions.
+Tool cache revalidation still runs for ordinary cache policies. A partial result does not complete
+missing evidence or prove that an unclassified descendant is disposable.
+
+Confirmation starts one bounded worker using the existing process-wide mutation slot,
+one-result queue, current no-follow directory/ancestor/filesystem/mount validation and OS Trash
+adapter. It rechecks identity before moving and never falls back to permanent deletion.
+Moving the selected directory does not follow its descendant links. Protected/common roots
+retain the independent `trash` command's stronger restrictions. The existing pathname race
+between final validation and the OS call remains; this is not a new atomic mutation adapter.
+On Windows the existing submission seam now configures `IFileOperation` with explicit
+`FOFX_RECYCLEONDELETE`, no UI, early failure and no connected-element expansion. It does not
+rely on `FOF_ALLOWUNDO`'s best-effort undo contract or fall back to a second operation. COM
+initialization, Shell setup, operation and aborted-state errors propagate. Junction traversal
+and elevation prompts are not enabled. See Microsoft's [operation flag contract](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags).
+Closing or cancelling an unconfirmed preview releases its pause without starting a worker;
+an executing worker retains its own pause/slot until exit. Results remove confirmed moved
+rows, invalidate ancestor totals and retain failures for refresh.
 
 Parent/child candidates overlap. Summaries count outer candidates once; nested rules retain
 their evidence in details/TUI. Traversal errors, reparse boundaries and resource limits remain

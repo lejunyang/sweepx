@@ -50,6 +50,11 @@ pub(super) struct GroupedView {
 }
 
 impl GroupedView {
+    pub(super) fn focused_candidate(&self) -> Option<String> {
+        self.nodes
+            .get(self.cursor)
+            .and_then(|node| node.candidate.clone())
+    }
     pub(super) fn focused_keys(&self) -> Vec<String> {
         self.nodes
             .get(self.cursor)
@@ -699,7 +704,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         Constraint::Length(5),
         Constraint::Min(3),
         Constraint::Length(5),
-        Constraint::Length(3),
+        Constraint::Length(5),
     ])
     .areas(frame.area());
     let mode = match model.scan_mode {
@@ -850,7 +855,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         .block(Block::default().borders(Borders::ALL)),
         detail,
     );
-    frame.render_widget(Paragraph::new(model.text("↑↓ 移动 · Enter 展开 · Esc 返回 · Space 选组/项 · a 选当前层 · u 清空 · d 清理预览 · i 文件详情 · e 扫描范围 · f 更新变化 · r/R 刷新 · c 暂停 · q 返回/退出", "↑↓ Move · Enter Open · Esc Back · Space Select group/item · a Select level · u Clear · d Preview Trash · i Files · e Coverage · f Update changes · r/R Refresh · c Pause · q Back/quit")).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL)), help);
+    frame.render_widget(Paragraph::new(model.text("Enter 展开 · Space 选择 · d 清理预览 · v 审阅整个目录 · i 文件详情\n↑↓ 移动 · Esc 返回 · a 选当前层 · u 清空 · e 范围 · f 更新 · r/R 刷新 · c 暂停 · q 退出", "Enter Open · Space Select · d Preview Trash · v Review directory · i Files\n↑↓ Move · Esc Back · a Select level · u Clear · e Coverage · f Update · r/R Refresh · c Pause · q Quit")).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL)), help);
     if let Some((_, keys)) = &view.preview {
         let size =
             crate::byte_value_label_with_unit(&total(model, keys, &view.parents), model.unit);

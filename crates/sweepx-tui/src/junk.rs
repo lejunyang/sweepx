@@ -39,6 +39,8 @@ pub use issues::JunkIssueKind;
 mod inspection;
 pub use grouped::JunkGrouping;
 pub use inspection::JunkInspection;
+mod review;
+pub use review::JunkTrashReview;
 
 /// Shared presentation data; no display field can authorize filesystem operations.
 pub trait JunkRow: Send + Sync {
@@ -64,6 +66,11 @@ pub trait JunkRow: Send + Sync {
     /// filter: the provider and native worker must independently enforce execution guards.
     fn report_allows_trash(&self) -> bool {
         true
+    }
+    /// Whether a separate single-directory review may be offered. Never used by group selection
+    /// or automatic junk Trash; the provider retains and revalidates the actual native object.
+    fn allows_reviewed_trash(&self) -> bool {
+        false
     }
     /// Enter opens a specialized item inventory before raw directory descendants.
     fn opens_items(&self) -> bool {
@@ -215,6 +222,16 @@ pub trait JunkProvider {
     fn prioritize(&mut self, key: &str);
     /// Begin a bounded, explicitly selected Trash batch on a worker.
     fn trash(&mut self, keys: &[String]) -> Result<(), String>;
+    /// Capture one explicit review target without filesystem work on the UI thread.
+    fn preview_reviewed_trash(&mut self, _key: &str) -> Result<JunkTrashReview, String> {
+        Err("reviewed Trash is unavailable for this item".into())
+    }
+    /// Confirm the provider's retained native target, not a display path or a new key lookup.
+    fn confirm_reviewed_trash(&mut self, _operation: u64) -> Result<(), String> {
+        Err("reviewed Trash preview is unavailable".into())
+    }
+    /// Release an unconfirmed review and its scan pause; never starts a move.
+    fn dismiss_reviewed_trash(&mut self, _operation: u64) {}
     /// Prepare an identity-bound directory inspection without filesystem work on this thread.
     /// The returned provider owns any scan-admission lease needed while the modal is open.
     fn inspect(&mut self, _key: &str) -> Result<JunkInspection, String> {
@@ -298,6 +315,7 @@ pub struct JunkModel {
     inspection_text: Option<(String, u16)>,
     trash_preview: Option<Vec<String>>,
     trash_preview_offset: u16,
+    review: Option<review::ReviewView>,
     locations: BTreeMap<String, coverage::Location>,
     coverage_cursor: Option<usize>,
 }
@@ -339,6 +357,7 @@ impl JunkModel {
             inspection_text: None,
             trash_preview: None,
             trash_preview_offset: 0,
+            review: None,
             locations: BTreeMap::new(),
             coverage_cursor: None,
         }
@@ -783,6 +802,10 @@ impl JunkModel {
 
 /// Renders only bounded presentation data; logical size is never labeled reclaimable.
 pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
+    if model.review.is_some() {
+        review::render(frame, model);
+        return;
+    }
     if model.coverage_cursor.is_some() {
         coverage::render(frame, model);
         return;
@@ -1082,6 +1105,9 @@ pub fn run_junk_loop<
                 break;
             };
             received_event = true;
+            if review::invalidates(&event) {
+                model.dismiss_review(provider);
+            }
             if matches!(event, JunkEvent::Started { .. })
                 && let Some(view) = model.quarantine.take()
             {
@@ -1115,6 +1141,9 @@ pub fn run_junk_loop<
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(130);
+        }
+        if model.review.is_some() && model.review_key(key, provider) {
+            continue;
         }
         if model.coverage_key(key, provider) {
             continue;
@@ -1173,6 +1202,9 @@ pub fn run_junk_loop<
             continue;
         }
         let inspect_files = key.code == KeyCode::Char('i');
+        if model.review_key(key, provider) {
+            continue;
+        }
         if model.grouped_key(&mut key, provider) {
             continue;
         }

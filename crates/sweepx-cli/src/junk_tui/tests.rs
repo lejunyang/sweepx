@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 // consume the production four-session allowance or inherit a closing worker from another test.
 static SESSION_FIXTURE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[path = "review_tests.rs"]
+mod review_tests;
+
 #[test]
 fn directory_inspection_drills_native_children_without_promoting_project_trash() {
     use sweepx_tui::{
