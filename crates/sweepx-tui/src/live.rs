@@ -4276,9 +4276,21 @@ fn inspection_state_label(model: &BrowserModel) -> &'static str {
             failure: DetailRescanFailure::AccessDenied,
             ..
         }) => ("没有权限读取", "Permission denied"),
-        Some(DetailRescanState::Stale { .. }) => {
-            ("读取失败，r 重试", "Could not read files; r retries")
-        }
+        Some(DetailRescanState::Stale { failure, .. }) => match failure {
+            DetailRescanFailure::ResourceLimit => (
+                "文件列表达到容量上限",
+                "File listing reached its capacity limit",
+            ),
+            DetailRescanFailure::IdentityMismatch => (
+                "目录已变化，请返回后刷新",
+                "Directory changed; go back and refresh",
+            ),
+            DetailRescanFailure::TimedOut => ("读取超时，r 重试", "Reading timed out; r retries"),
+            DetailRescanFailure::Cancelled => {
+                ("读取已取消，r 重试", "Reading cancelled; r retries")
+            }
+            _ => ("读取失败，r 重试", "Could not read files; r retries"),
+        },
         Some(DetailRescanState::Pending { .. }) => ("正在读取", "Loading"),
         _ if model.current_size_scanning() => ("正在统计大小", "Calculating sizes"),
         _ => ("文件列表", "File list"),
@@ -4948,6 +4960,48 @@ mod tests {
             BrowserControl::Quit
         );
         reducer.cancel_background();
+    }
+
+    #[test]
+    fn inspection_distinguishes_capacity_permissions_changes_and_timeout() {
+        for (failure, zh, en) in [
+            (
+                DetailRescanFailure::ResourceLimit,
+                "文件列表达到容量上限",
+                "File listing reached its capacity limit",
+            ),
+            (
+                DetailRescanFailure::AccessDenied,
+                "没有权限读取",
+                "Permission denied",
+            ),
+            (
+                DetailRescanFailure::IdentityMismatch,
+                "目录已变化，请返回后刷新",
+                "Directory changed; go back and refresh",
+            ),
+            (
+                DetailRescanFailure::TimedOut,
+                "读取超时，r 重试",
+                "Reading timed out; r retries",
+            ),
+        ] {
+            for (locale, expected) in [(Locale::ZhCn, zh), (Locale::EnUs, en)] {
+                let mut model = BrowserModel::from_progressive_inspection(
+                    locale,
+                    rescan_model(coverage()).nodes[0].entry.clone(),
+                    HumanSizeUnit::Bytes,
+                    ScanSort::Path,
+                )
+                .unwrap();
+                model.enter_selected();
+                model.nodes[0].detail_rescan_state = DetailRescanState::Stale {
+                    revision: DecimalU128::new(2),
+                    failure,
+                };
+                assert_eq!(inspection_state_label(&model), expected);
+            }
+        }
     }
 
     #[test]

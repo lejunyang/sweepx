@@ -154,6 +154,16 @@ fn review_from_partial_scope_keeps_unknown_descendants_and_ignores_forged_displa
     let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
     for (rule, policy, incomplete) in [
         (
+            "windows.user-temp",
+            JunkExecutionPolicy::RequireUserDataSelection,
+            true,
+        ),
+        (
+            "windows.user-temp",
+            JunkExecutionPolicy::RequireUserDataSelection,
+            false,
+        ),
+        (
             "windows.huggingface-cache",
             JunkExecutionPolicy::RequireUserDataSelection,
             true,

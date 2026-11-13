@@ -165,3 +165,13 @@ Trash preflight uses the same bounded streaming identity lookup as junk scanning
 lookup retains batch/handle bounds without the old cumulative 131,072-entry / 16 MiB cutoff.
 The captured native identities are still revalidated twice; this does not relax identity,
 mount, no-follow, confirmation or OS submission guards.
+
+Read-only junk file inspection uses the ordinary browser's streaming logical-size mode too.
+Its ancestor lookup and descendant traversal keep batch/handle/visible-row bounds without
+the full-fact inventory's cumulative work caps. No unbounded hard-link ledger is retained;
+allocation, uniqueness and reclaimability remain unknown when only lengths were observed.
+The separate full-fact scanner mode retains its work cap and accounting contract. Inspection
+does not provide classification or execution authority, and its failure labels distinguish
+capacity, permission denial, changed identity and timeout. Review-only directory selection
+points to the existing single-directory `v` confirmation rather than suggesting that all
+descendant bytes must first become exact. Group/all selection still cannot opt into that path.

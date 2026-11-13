@@ -734,6 +734,15 @@ impl JunkModel {
                 "Scanning; select items when finished. Enter opens files",
             )
         } else if keys.iter().any(|key| {
+            self.rows.get(key).is_some_and(|row| {
+                row.row.allows_reviewed_trash() && !row.row.report_allows_trash()
+            })
+        }) {
+            self.text(
+                "这些目录需要逐项确认；展开到具体目录，按 v 审阅回收",
+                "Review these directories individually; focus a directory and press v to review Trash",
+            )
+        } else if keys.iter().any(|key| {
             self.rows
                 .get(key)
                 .is_some_and(|row| !row.row.report_allows_trash())

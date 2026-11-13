@@ -335,6 +335,8 @@ mod tests {
         }
         assert!(model.marked.is_empty());
         assert_eq!(provider.prepared, 0);
+        assert!(model.diagnostic.contains("v to review"));
+        assert!(!model.diagnostic.contains("not been fully checked"));
         model.review_key(key(KeyCode::Char('v')), &mut provider);
         assert_eq!(provider.prepared, 1);
         assert!(!model.eligible("review-target"));

@@ -252,6 +252,7 @@ enum Commands {
     /// separate user-data review; size alone never establishes disposability.
     /// In the junk TUI, v reviews one specific temporary/diagnostic/model/project directory;
     /// Enter confirms whole-directory Trash and Esc cancels. Group/all selection cannot opt in.
+    /// File inspection streams logical sizes; allocation and hard-link uniqueness may be unknown.
     /// Reports partial results when discovery or scan evidence is incomplete.
     /// macOS / includes verified System and Data volumes, sharing the ordinary scan's alias deduplication.
     /// Cargo target candidates report current manifests and bounded workspace/default output for a parent-cwd/no-CLI model; ownership and activity remain unverified.
