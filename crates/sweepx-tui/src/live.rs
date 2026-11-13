@@ -4456,10 +4456,10 @@ fn inspection_label(locale: Locale) -> &'static str {
 fn inspection_help(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => {
-            "↑/↓ 选择  Enter/→ 进入  Esc/← 返回  Space 标记(≤32)  p 完整路径  q 返回列表"
+            "q 返回列表  ↑/↓ 选择  Enter/→ 进入  Esc/← 上级  Space 标记(≤32)  p 完整路径"
         }
         Locale::EnUs => {
-            "↑/↓ select  Enter/→ open  Esc/← back  Space mark (≤32)  p full path  q back to results"
+            "q back to results  ↑/↓ select  Enter/→ open  Esc/← parent  Space mark (≤32)  p full path"
         }
     }
 }
@@ -4889,7 +4889,7 @@ mod tests {
         )
         .unwrap();
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| render_live_browser(frame, frame.area(), &model))
             .unwrap();
@@ -4901,6 +4901,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.replace(' ', "").contains("文件详情"));
+        assert!(screen.replace(' ', "").contains("q返回列表"));
         assert!(
             !screen.contains("scan-live")
                 && !screen.contains("partial")

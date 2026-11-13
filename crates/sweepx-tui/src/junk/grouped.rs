@@ -1163,7 +1163,7 @@ mod tests {
         assert!(model.marked.is_empty());
     }
     #[test]
-    fn fresh_partial_amounts_are_lower_bounds_without_cleanup_authority() {
+    fn closed_current_candidate_stays_exact_and_selectable_in_a_partial_scope() {
         let mut model = model();
         add(&mut model, "a", &[], "a", known(10), true);
         model.apply(JunkEvent::Completed {
@@ -1172,10 +1172,8 @@ mod tests {
             replaced: false,
         });
         model.reorder();
-        assert!(
-            matches!(model.grouped.as_ref().unwrap().nodes[0].bytes, EvidenceValue::LowerBound { value, .. } if value.0 == 10)
-        );
-        assert!(!model.eligible("a"));
+        assert_eq!(model.grouped.as_ref().unwrap().nodes[0].bytes, known(10));
+        assert!(model.eligible("a"));
         model.apply(JunkEvent::TrashResult {
             key: "a".into(),
             error: Some("uncertain outcome".into()),
@@ -1353,8 +1351,14 @@ mod tests {
     }
 
     #[test]
-    fn selecting_a_fresh_partial_item_checks_it_before_marking_and_never_cleans_it() {
-        for checked_outcome in [JunkOutcome::Complete, JunkOutcome::Partial] {
+    fn recheck_selects_only_closed_current_candidates_in_usable_terminal_scopes() {
+        for (checked_outcome, own_complete, selectable) in [
+            (JunkOutcome::Complete, true, true),
+            (JunkOutcome::Partial, true, true),
+            (JunkOutcome::Partial, false, false),
+            (JunkOutcome::Cancelled, true, false),
+            (JunkOutcome::Failed, true, false),
+        ] {
             let mut model = model();
             add(&mut model, "safe", &[], "app", known(10), true);
             model.apply(JunkEvent::Completed {
@@ -1362,6 +1366,8 @@ mod tests {
                 outcome: JunkOutcome::Partial,
                 replaced: false,
             });
+            // Retained native bindings need rechecking after invalidation.
+            model.rows.get_mut("safe").unwrap().historical = true;
             model.reorder();
             let mut provider = Provider::default();
             press(&mut model, &mut provider, KeyCode::Char(' '));
@@ -1382,7 +1388,7 @@ mod tests {
                     path: "/app/target".into(),
                     bytes: known(10),
                     allowed: true,
-                    complete: true,
+                    complete: own_complete,
                 }),
             });
             model.apply(JunkEvent::Completed {
@@ -1391,7 +1397,7 @@ mod tests {
                 replaced: checked_outcome == JunkOutcome::Complete,
             });
             model.reorder();
-            if checked_outcome == JunkOutcome::Complete {
+            if selectable {
                 assert_eq!(model.marked, BTreeSet::from(["safe".into()]));
             } else {
                 assert!(model.marked.is_empty() && model.pending_selection.is_none());

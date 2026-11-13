@@ -596,17 +596,6 @@ impl JunkModel {
                 outcome, replaced, ..
             } => {
                 self.busy = false;
-                if (outcome != JunkOutcome::Complete || !replaced || self.rejected)
-                    && self.pending_selection.take().is_some()
-                {
-                    self.diagnostic(
-                        self.text(
-                            "所选项目未能完成检查，按 e 查看原因",
-                            "Selected items could not be checked; press e for details",
-                        )
-                        .into(),
-                    );
-                }
                 self.outcome = Some(if self.rejected {
                     JunkOutcome::Partial
                 } else {
@@ -617,12 +606,39 @@ impl JunkModel {
                         if row.revision == revision
                             || self.affected.as_ref().is_none_or(|keys| keys.contains(key))
                         {
+                            // Global omissions prevent replacing unseen history, not using a
+                            // fresh, closed candidate. Base/cached rows and a candidate with
+                            // incomplete own coverage remain historical; cancellation/failure
+                            // never promotes observations into cleanup authority.
+                            if !self.rejected
+                                && outcome == JunkOutcome::Partial
+                                && row.revision == revision
+                                && row.current
+                                && !row.historical
+                                && row.row.complete()
+                            {
+                                continue;
+                            }
                             row.observed_partial = row.revision == revision
                                 && (!row.historical || row.observed_partial)
                                 && matches!(outcome, JunkOutcome::Partial | JunkOutcome::Cancelled);
                             row.historical = true;
                         }
                     }
+                }
+                if self
+                    .pending_selection
+                    .as_ref()
+                    .is_some_and(|keys| keys.iter().any(|key| !self.eligible(key)))
+                {
+                    self.pending_selection = None;
+                    self.diagnostic(
+                        self.text(
+                            "所选项目自身检查未完成，按 e 查看原因",
+                            "Selected items have incomplete checks; press e for details",
+                        )
+                        .into(),
+                    );
                 }
             }
             JunkEvent::TrashResult { .. } => unreachable!(),

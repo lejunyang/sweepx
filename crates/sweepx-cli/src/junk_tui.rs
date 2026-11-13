@@ -207,8 +207,8 @@ impl JunkRow for Row {
         } else {
             match candidate.execution_policy {
                 Policy::NativeRevalidationRequired => (
-                    "完整检查后可选择清理；v 可审阅当前目录后回收，应用可能重新生成这些内容。",
-                    "Select for cleanup after a complete check, or v to review directory Trash; applications may rebuild these contents.",
+                    "本目录检查完整后可选择清理；v 可审阅当前目录后回收，应用可能重新生成这些内容。",
+                    "Select after this directory's check completes, or v to review directory Trash; applications may rebuild these contents.",
                 ),
                 Policy::NotChecked => ("尚未检查，请刷新。", "Not checked yet; refresh this item."),
                 Policy::RequireUserDataSelection => (
@@ -421,6 +421,50 @@ impl Provider {
                     .ok_or_else(|| "unknown candidate key".into())
             })
             .collect()
+    }
+
+    fn checked_trash_rows(&self, keys: &[String]) -> Result<Vec<Arc<Row>>, String> {
+        if self.busy || !self.review_ready || self.mutation_busy() || !self.pending.is_empty() {
+            return Err("complete the scan or refresh first".into());
+        }
+        let rows = self.selected(keys)?;
+        if rows
+            .iter()
+            .any(|row| row.row.candidate.project_execution_blocker().is_some())
+        {
+            return Err(
+                "project rule is report-only or exclusive ownership/activity is unverified".into(),
+            );
+        }
+        if rows
+            .iter()
+            .any(|row| row.row.directory_aggregate().is_none())
+        {
+            return Err("Linux temporary objects require x to preview quarantine and type the full plan confirmation".into());
+        }
+        if rows
+            .iter()
+            .any(|row| !row.current || self.historical.contains(&row.key) || !row.complete())
+        {
+            return Err("refresh selected candidates first".into());
+        }
+        let paths: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                row.row
+                    .observed_native_path()
+                    .ok_or_else(|| "native path unavailable".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        if paths.iter().enumerate().any(|(index, path)| {
+            paths
+                .iter()
+                .enumerate()
+                .any(|(other, parent)| other != index && path.starts_with(parent))
+        }) {
+            return Err("selection overlaps; select the ancestor or its descendants".into());
+        }
+        Ok(rows)
     }
 
     fn mutation_busy(&self) -> bool {
@@ -741,11 +785,10 @@ impl Provider {
                 }
                 self.busy = false;
                 self.complete = outcome == JunkSessionOutcome::Complete && replaced;
-                self.review_ready = !self.rejected
-                    && matches!(
-                        outcome,
-                        JunkSessionOutcome::Complete | JunkSessionOutcome::Partial
-                    );
+                // A partial scope cannot prove absence of old rows, but a freshly closed
+                // candidate still carries its own native and recursive coverage evidence.
+                self.review_ready =
+                    !self.rejected && (self.complete || outcome == JunkSessionOutcome::Partial);
                 if !self.review_ready {
                     self.historical.extend(
                         self.rows
@@ -1053,46 +1096,7 @@ impl JunkProvider for Provider {
         let _ = self.session.set_visible_directory(path);
     }
     fn trash(&mut self, keys: &[String]) -> Result<(), String> {
-        if self.busy || !self.complete || self.mutation_busy() || !self.pending.is_empty() {
-            return Err("complete the scan or refresh first".into());
-        }
-        let rows = self.selected(keys)?;
-        if rows
-            .iter()
-            .any(|row| row.row.candidate.project_execution_blocker().is_some())
-        {
-            return Err(
-                "project rule is report-only or exclusive ownership/activity is unverified".into(),
-            );
-        }
-        if rows
-            .iter()
-            .any(|row| row.row.directory_aggregate().is_none())
-        {
-            return Err("Linux temporary objects require x to preview quarantine and type the full plan confirmation".into());
-        }
-        if rows
-            .iter()
-            .any(|row| !row.current || self.historical.contains(&row.key) || !row.complete())
-        {
-            return Err("refresh selected candidates first".into());
-        }
-        let paths: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                row.row
-                    .observed_native_path()
-                    .ok_or_else(|| "native path unavailable".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        if paths.iter().enumerate().any(|(index, path)| {
-            paths
-                .iter()
-                .enumerate()
-                .any(|(other, parent)| other != index && path.starts_with(parent))
-        }) {
-            return Err("selection overlaps; select the ancestor or its descendants".into());
-        }
+        let rows = self.checked_trash_rows(keys)?;
         let pause = self
             .session
             .suspend_auto_refresh()

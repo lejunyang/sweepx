@@ -61,7 +61,8 @@ invalidations, cancellation, failure and retained-row overflow refuse confirmati
 terminal revision may supply a fully bound current directory, without claiming complete
 descendant accounting. Missing native root coverage/identity still refuses the action.
 Current native bindings from a partial scope can use this explicit single-directory decision,
-including ordinary caches; automatic/group cleanup keeps its existing completion restrictions.
+including ordinary caches. Ordinary/group cleanup uses the candidate's complete current native
+root and recursive coverage, rather than requiring unrelated scan locations to succeed.
 Tool cache revalidation still runs for ordinary cache policies. A partial result does not complete
 missing evidence or prove that an unclassified descendant is disposable.
 
@@ -99,3 +100,23 @@ over a logical lower bound. Neither form grants cleanup eligibility or an exact 
 - [Hugging Face environment variables](https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables)
 - [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html)
 - [Cache directory tag specification](https://bford.info/cachedir/)
+
+## Streaming work and candidate completion
+
+Cumulative enumeration bytes describe work already consumed, not retained memory. Junk entry
+points therefore do not impose cumulative directory-count, per-directory entry-count or byte
+cutoffs. Native enumeration remains bounded to 4,096 records / 1 MiB per batch and a 128-slot
+retained directory frontier. Closed non-candidate directories release transient classification
+state. Rebuildable indexes are evicted before required rule facts; the existing 256 MiB classified
+metadata allowance, candidate and event budgets remain enforced. Required evidence loss is
+reported as partial; this change does not add disk spilling or silently claim complete results.
+
+A partial terminal scope cannot remove unseen prior rows or certify a reusable complete cache.
+It can contain a Current row whose own root and recursive coverage are both complete. Such a
+row retains its ordinary rule eligibility and still undergoes existing native revalidation in
+the mutation worker. Base, historical, invalidated and individually incomplete observations
+remain unavailable to ordinary Trash; cancellation, failure and consumer overflow refuse it.
+A selected recheck can mark fully checked rows even if unrelated scope omissions remain.
+Other analyses such as large-file and duplicate reports retain their own completion contracts.
+Read-only detail navigation owns a separate browser; closing it does not replace or refresh
+the parent session, its revision, or its candidate registry.

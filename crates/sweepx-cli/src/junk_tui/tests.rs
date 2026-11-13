@@ -68,6 +68,8 @@ fn directory_inspection_drills_native_children_without_promoting_project_trash()
         .find(|row| row.row.candidate.rule_id == "rust.target")
         .unwrap()
         .clone();
+    let parent_revision = provider.revision;
+    let parent_keys = provider.rows.keys().cloned().collect::<Vec<_>>();
     assert!(!row.report_allows_trash());
     let inspection = provider.inspect(&row.key).unwrap();
     assert_eq!(
@@ -139,6 +141,16 @@ fn directory_inspection_drills_native_children_without_promoting_project_trash()
         Some(root.join("target").join("debug").to_str().unwrap())
     );
     drop(reducer);
+    assert_eq!(provider.revision, parent_revision);
+    assert_eq!(
+        provider.rows.keys().cloned().collect::<Vec<_>>(),
+        parent_keys
+    );
+    assert!(Arc::ptr_eq(&provider.rows[&row.key], &row));
+    assert!(
+        provider.poll().is_none(),
+        "read-only navigation must not refresh the parent scan"
+    );
     assert!(
         provider
             .trash(std::slice::from_ref(&row.key))
@@ -369,6 +381,87 @@ fn terminal_event(outcome: JunkSessionOutcome, replaced: bool) -> JunkSessionEve
         candidate_count: 1,
         error_count: 0,
     }
+}
+
+#[test]
+fn partial_scope_admits_only_closed_current_native_cache_rows_for_trash() {
+    use sweepx_core::junk::candidate::JunkExecutionPolicy;
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, rows) = adapter_fixture();
+    provider.translate_event(
+        2,
+        JunkSessionEventKind::Started {
+            scope: JunkSessionScope::All,
+        },
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let mut facts = (*row.row).clone();
+        // Exercise the adapter admission boundary with native fixture bindings;
+        // no mutation worker or OS Trash adapter is invoked by this test.
+        facts.candidate.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+        facts.candidate.project_context = None;
+        facts.candidate.project_format = None;
+        if index == 1 {
+            facts
+                .candidate
+                .source_entry
+                .as_mut()
+                .unwrap()
+                .coverage
+                .complete = false;
+        }
+        provider.translate_event(
+            2,
+            JunkSessionEventKind::Candidate {
+                key: row.native_key,
+                state: if index == 2 {
+                    JunkSessionCandidateState::Base
+                } else {
+                    JunkSessionCandidateState::Current
+                },
+                rules_digest: [0; 32],
+                row: Arc::new(facts),
+            },
+        );
+    }
+    provider.translate_event(2, terminal_event(JunkSessionOutcome::Partial, false));
+    assert!(!provider.complete);
+    assert_eq!(
+        provider
+            .checked_trash_rows(&[rows[0].key.clone()])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(provider.checked_trash_rows(&[rows[1].key.clone()]).is_err());
+    assert!(provider.checked_trash_rows(&[rows[2].key.clone()]).is_err());
+    for (revision, outcome) in [
+        (3, JunkSessionOutcome::Cancelled),
+        (4, JunkSessionOutcome::Failed),
+    ] {
+        provider.translate_event(
+            revision,
+            JunkSessionEventKind::Started {
+                scope: JunkSessionScope::All,
+            },
+        );
+        let mut facts = (*rows[0].row).clone();
+        facts.candidate.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+        facts.candidate.project_context = None;
+        facts.candidate.project_format = None;
+        provider.translate_event(
+            revision,
+            JunkSessionEventKind::Candidate {
+                key: rows[0].native_key,
+                state: JunkSessionCandidateState::Current,
+                rules_digest: [0; 32],
+                row: Arc::new(facts),
+            },
+        );
+        provider.translate_event(revision, terminal_event(outcome, false));
+        assert!(provider.checked_trash_rows(&[rows[0].key.clone()]).is_err());
+    }
+    stop_adapter_fixture(&mut provider, &rows);
 }
 
 fn stop_adapter_fixture(provider: &mut Provider, rows: &[Arc<Row>]) {

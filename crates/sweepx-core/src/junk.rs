@@ -438,7 +438,13 @@ fn cargo_profile_artifact(entry: &ScannedEntry) -> bool {
 /// must not share the small ordinary detail scan's cumulative directory allowance.
 pub fn scan_limits() -> sweepx_platform::ScanResourceLimits {
     sweepx_platform::ScanResourceLimits {
-        max_visited_entries: 4_194_304,
+        // Traversal work is streamed in bounded batches. Cumulative counts/bytes are not
+        // retained memory: a wide Temp directory must not stop at the old 131,072-child
+        // or 16 MiB enumeration allowance. Metadata, candidate, queue and handle limits
+        // remain independent; cancellation and real permission/identity failures still apply.
+        max_directory_entries: usize::MAX,
+        max_directory_bytes: usize::MAX,
+        max_visited_entries: usize::MAX,
         // A disk-wide request is one root. Let it use the existing global allowance
         // rather than stopping classification at half that budget; total retention
         // remains bounded by the same 256 MiB shared limit.

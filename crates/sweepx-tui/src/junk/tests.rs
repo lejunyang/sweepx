@@ -375,8 +375,8 @@ fn selection_and_cursor_survive_reordering_and_incomplete_replacement() {
         outcome: JunkOutcome::Partial,
         replaced: false,
     });
-    assert!(model.rows["a"].historical);
-    assert!(!model.eligible("a"));
+    assert!(!model.rows["a"].historical);
+    assert!(model.eligible("a"));
     assert!(model.eligible("b"));
     model.apply(JunkEvent::Removed {
         revision: 1,
