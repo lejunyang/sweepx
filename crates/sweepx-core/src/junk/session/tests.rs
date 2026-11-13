@@ -162,6 +162,239 @@ fn controlled_revision(
     controlled_scope_revision(worker, revision, selected, None)
 }
 
+#[test]
+fn regular_temp_workspaces_coalesce_before_retention_and_leave_native_caches_current() {
+    for with_gap in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture_root(&fixture);
+        let temp = root.join("Temp");
+        let local = root.join("Local");
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        let workspace = temp.join("old-ci");
+        fs::create_dir(&workspace).unwrap();
+        let mut expected_bytes = 0u128;
+        for index in 0..40 {
+            let payload = vec![b'x'; 512 * 1024 + index];
+            project(&workspace, &format!("project-{index}"), &payload);
+            fs::create_dir(workspace.join(format!("project-{index}/.git"))).unwrap();
+        }
+        let gapped = workspace.join("gapped");
+        if with_gap {
+            fs::create_dir(&gapped).unwrap();
+            for index in 0..65 {
+                fs::write(gapped.join(format!("file-{index}")), b"gap payload").unwrap();
+            }
+        }
+        // The ordinary recursive walk is independent of classifier counts and policy.
+        fn bytes(path: &Path) -> u128 {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let meta = fs::symlink_metadata(entry.path()).unwrap();
+                    if meta.is_dir() {
+                        bytes(&entry.path())
+                    } else {
+                        u128::from(meta.len())
+                    }
+                })
+                .sum()
+        }
+        expected_bytes += bytes(&workspace);
+        fs::create_dir(temp.join("empty")).unwrap();
+        fs::create_dir(temp.join("zero-file")).unwrap();
+        fs::write(temp.join("zero-file/zero"), b"").unwrap();
+        fs::create_dir(temp.join("wsl-crashes")).unwrap();
+        fs::write(temp.join("wsl-crashes/report.dmp"), b"diagnostic").unwrap();
+        for name in ["NVIDIA/DXCache", "NVIDIA/GLCache", "D3DSCache"] {
+            fs::create_dir_all(local.join(name)).unwrap();
+            fs::write(local.join(name).join("payload"), b"cache").unwrap();
+        }
+        let outside = project(&root, "outside-temp", b"keep project evidence");
+        let rules = super::super::platform::load_platform_junk_rules()
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.id.as_str(),
+                    "windows.user-temp"
+                        | "windows.crash-diagnostics"
+                        | "windows.nvidia-shader-cache"
+                        | "windows.directx-shader-cache"
+                        | "windows.huggingface-cache"
+                )
+            })
+            .map(|mut rule| {
+                rule.platform = "any".into();
+                rule
+            })
+            .collect::<Vec<_>>();
+        let setup = PlatformJunkSetup {
+            evidence: super::super::platform::PlatformJunkEvidence::precompute_with_layout(
+                &rules,
+                |_| None,
+                Vec::new(),
+                super::super::layout::LayoutDiscoveryLimits::default(),
+                CancellationToken::new(),
+                |anchor| match anchor {
+                    "temp" => Some(temp.clone()),
+                    "local_app_data" => Some(local.clone()),
+                    _ => None,
+                },
+            ),
+            rules,
+        };
+        assert!(
+            setup.evidence.layout_failure().is_some(),
+            "missing unrelated model anchor makes the scope partial"
+        );
+        // Active Temp contents can change after discovery. Stable scope identity still holds;
+        // this does not validate contents or permit reuse of an old filesystem cache.
+        fs::write(temp.join("late-root-file"), b"new").unwrap();
+        let mut worker = controlled_worker(&root);
+        worker.request.include_platform_rules = true;
+        worker.request.limits.max_candidates = 16;
+        worker.request.limits.scan.max_directory_batch_entries = 2;
+        worker.request.limits.scan.max_frontier_entries = 16;
+        worker.request.limits.scan.max_retained_aggregates = 32;
+        worker.request.limits.scan.max_directory_entries = 64;
+        worker.request.limits.scan.max_classified_metadata_bytes = 256 * 1024;
+        worker
+            .request
+            .limits
+            .scan
+            .max_classified_root_metadata_bytes = 256 * 1024;
+        let shared = Arc::new(Shared::new(worker.request.limits));
+        let job = Job {
+            revision: JunkSessionRevision(1),
+            selected: None,
+            paths: None,
+            cancel: shared.cancel_token(),
+        };
+        let session = JunkSession {
+            shared: Arc::clone(&shared),
+        };
+        let events = std::thread::scope(|scope| {
+            let task = scope.spawn(|| {
+                let mut writer = Writer::new(Arc::clone(&shared), job.revision, job.cancel.clone());
+                worker
+                    .run_with_discovery(&job, &mut writer, |_| Ok((setup, Vec::new())))
+                    .unwrap();
+            });
+            let events = drain(&session, job.revision);
+            task.join().unwrap();
+            events
+        });
+        session.close();
+        assert!(matches!(
+            events.last().unwrap().kind,
+            JunkSessionEventKind::Completed {
+                outcome: JunkSessionOutcome::Partial,
+                replaced: false,
+                ..
+            }
+        ));
+        assert!(!events.iter().any(
+            |e| matches!(&e.kind, JunkSessionEventKind::Error(f) if f.code == "resource_limit")
+        ));
+        let rows = current(&events);
+        assert!(!events.iter().any(|e| matches!(&e.kind, JunkSessionEventKind::Boundary(b) if b.kind == sweepx_platform::BoundaryKind::ResourceLimit && (!with_gap || b.path != gapped))));
+        let at = |path: &Path| {
+            rows.values()
+                .find(|row| row.observed_native_path().as_deref() == Some(path))
+                .unwrap()
+        };
+        let ci = at(&workspace);
+        assert_eq!(ci.candidate.rule_id, "windows.user-temp");
+        assert_eq!(
+            ci.candidate.execution_policy,
+            super::super::candidate::JunkExecutionPolicy::RequireUserDataSelection
+        );
+        if with_gap {
+            assert!(
+                matches!(ci.logical_bytes(), sweepx_model::EvidenceValue::LowerBound {value, ..} if value.0 > 1024 * 1024 && value.0 <= expected_bytes)
+            );
+        } else {
+            assert_eq!(
+                ci.logical_bytes(),
+                &sweepx_platform::known_u128(expected_bytes)
+            );
+        }
+        assert_eq!(ci.complete(), !with_gap);
+        assert!(rows.values().all(|row| {
+            row.observed_native_path()
+                .is_none_or(|path| path == workspace || !path.starts_with(&workspace))
+        }));
+        assert!(
+            rows.values()
+                .all(|row| row.observed_native_path().as_deref()
+                    != Some(temp.join("empty").as_path()))
+        );
+        assert!(
+            rows.values()
+                .all(|row| row.observed_native_path().as_deref()
+                    != Some(temp.join("zero-file").as_path()))
+        );
+        if with_gap {
+            assert!(
+                matches!(at(&temp).logical_bytes(), sweepx_model::EvidenceValue::LowerBound {value, ..} if value.0 > 1024 * 1024 && value.0 <= bytes(&temp))
+            );
+        } else {
+            assert_eq!(
+                at(&temp).logical_bytes(),
+                &sweepx_platform::known_u128(bytes(&temp))
+            );
+        }
+        assert_eq!(
+            at(&temp.join("wsl-crashes")).candidate.rule_id,
+            "windows.crash-diagnostics"
+        );
+        assert_eq!(at(&outside).candidate.rule_id, "rust.target");
+        for name in ["NVIDIA/DXCache", "NVIDIA/GLCache", "D3DSCache"] {
+            assert!(at(&local.join(name)).complete());
+            assert!(
+                at(&local.join(name))
+                    .candidate
+                    .project_execution_blocker()
+                    .is_none()
+            );
+        }
+        let mut discovery = super::super::layout::LayoutDiscovery::new(
+            super::super::layout::LayoutDiscoveryLimits::default(),
+            CancellationToken::new(),
+        );
+        let bound_temp = discovery.directory(&temp).unwrap();
+        let mut presentation_only = ci.candidate.source_entry.as_ref().unwrap().clone();
+        presentation_only.display_path = "/forged/display/path".into();
+        assert_eq!(bound_temp.scope_depth(&presentation_only), Some(1));
+        fs::rename(&temp, root.join("retained-old-temp")).unwrap();
+        fs::create_dir_all(temp.join("old-ci")).unwrap();
+        let fresh = Scanner::new(
+            HostPlatformScanner::new(),
+            ScannerOptions {
+                accelerated_preview: false,
+                ..Default::default()
+            },
+        )
+        .scan(
+            &[ScanRoot::new(temp.clone()).unwrap()],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let replacement = fresh
+            .entries
+            .iter()
+            .find(|entry| entry.object_type == sweepx_model::ObjectType::Directory)
+            .unwrap();
+        assert_eq!(
+            bound_temp.scope_depth(replacement),
+            None,
+            "a replacement at the same Temp path cannot inherit the old scope identity"
+        );
+    }
+}
+
 fn controlled_scope_revision(
     worker: &mut Worker,
     revision: u64,
@@ -339,8 +572,14 @@ fn cancelled_published_base_is_removed_by_a_complete_native_refresh() {
     worker.presentations.after_base_sent = None;
     assert!(worker.presentations.contains(&key));
     assert!(
-        !worker.current.contains_key(&key),
-        "Base is not a current binding"
+        worker.current.contains_key(&key),
+        "closed Base retains only a binding for a future fresh recheck"
+    );
+    assert!(
+        worker.current[&key]
+            .candidate
+            .project_execution_blocker()
+            .is_some()
     );
 
     // Losing the marker changes classification, while the native directory and user payload

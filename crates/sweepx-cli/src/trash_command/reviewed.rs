@@ -59,7 +59,9 @@ pub(crate) fn trash_reviewed_with(
     {
         return Err("refresh the native directory observation first".into());
     }
-    row.revalidate_native_binding(cancel, Default::default())
+    // Identity lookup streams parent batches too. Its cumulative work is not retained memory;
+    // a selected child of a very wide Temp parent must remain reachable for revalidation.
+    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
         .map_err(|error| format!("{}: {}", error.code, error.detail))?;
     if row.candidate.execution_policy == JunkExecutionPolicy::NativeRevalidationRequired {
         sweepx_core::junk::tool_cache::revalidate_for_trash(&row.candidate.rule_id, entry, cancel)?;
@@ -69,7 +71,7 @@ pub(crate) fn trash_reviewed_with(
         // Protected/common roots keep the independent terminal command's stronger confirmation.
         return Err(TrashError::ConfirmationRequired.to_string());
     }
-    row.revalidate_native_binding(cancel, Default::default())
+    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
         .map_err(|error| format!("{}: {}", error.code, error.detail))?;
     if cancel.is_cancelled() {
         return Err("cancelled".into());

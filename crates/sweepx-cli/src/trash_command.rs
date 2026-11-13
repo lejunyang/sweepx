@@ -90,7 +90,7 @@ pub(crate) fn trash_session_candidate(
     {
         return Err("candidate coverage incomplete".into());
     }
-    row.revalidate_native_binding(cancel, sweepx_platform::ScanResourceLimits::default())
+    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
         .map_err(|failure| format!("{}: {}", failure.code, failure.detail))?;
     sweepx_core::junk::tool_cache::revalidate_for_trash(&row.candidate.rule_id, entry, cancel)?;
     let candidate = TrashCandidate::from_scanned_entry(entry).map_err(|error| error.to_string())?;
@@ -116,7 +116,7 @@ pub(crate) fn trash_session_candidate(
             return Err(TrashError::Changed.to_string());
         }
     }
-    row.revalidate_native_binding(cancel, sweepx_platform::ScanResourceLimits::default())
+    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
         .map_err(|failure| format!("{}: {}", failure.code, failure.detail))?;
     if cancel.is_cancelled() {
         return Err("cancelled".into());

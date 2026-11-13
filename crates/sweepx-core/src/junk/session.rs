@@ -423,6 +423,12 @@ impl JunkSessionRequest {
         Self {
             system: true,
             include_platform_rules: true,
+            // Native lineage is retained independently by worker and presentation contracts.
+            // Large regular scopes such as Temp need the same bounded allowance as disk mode.
+            limits: JunkSessionLimits {
+                max_candidate_bytes: 256 * 1024 * 1024,
+                ..Default::default()
+            },
             ..Self::new(Vec::new())
         }
     }
@@ -743,6 +749,8 @@ type Rows = BTreeMap<JunkCandidateKey, Arc<JunkSessionCandidate>>;
 struct Worker {
     request: JunkSessionRequest,
     session_id: String,
+    // Native bindings for future rechecks, including closed Base rows after cancellation.
+    // Map membership is not execution authority; only published Current consumer state is.
     current: Rows,
     // Display-only native paths survive cancellation independently of current binding authority.
     // This separately bounded index covers every reliably published candidate state.
@@ -908,7 +916,10 @@ impl Worker {
         if let Some(reason) = platform.evidence.layout_failure() {
             writer.failure(JunkSessionFailure::new(
                 "layout_discovery_incomplete",
-                reason.code(),
+                platform
+                    .evidence
+                    .layout_failure_detail()
+                    .unwrap_or(reason.code()),
             ));
         }
         self.send_tool_warnings(&platform, writer)?;
@@ -1114,17 +1125,27 @@ impl Worker {
         // A retained boundary/coverage log may be empty precisely because its budget was lost.
         // The observer sees failures before those caps and remains the conservative oracle.
         partial |= writer.coverage_incomplete;
+        if job.cancel.is_cancelled() {
+            let count = pending.len();
+            // Preserve closed native bindings for a later selected *read-only recheck*.
+            // They remain Base in the consumer and cannot authorize a mutation.
+            self.current.extend(pending);
+            if let Some(failure) = writer.fault.take() {
+                return Err(failure);
+            }
+            writer.finish(JunkSessionOutcome::Cancelled, false, count);
+            return Ok(());
+        }
         if let Some(failure) = writer.fault.take() {
             return Err(failure);
-        }
-        if job.cancel.is_cancelled() {
-            writer.finish(JunkSessionOutcome::Cancelled, false, pending.len());
-            return Ok(());
         }
         if let Some(rows) = &selected {
             validate_selected(rows, &job.cancel, self.request.limits.scan)?;
         }
-        writer.phase(JunkSessionPhase::Formats)?;
+        if let Err(error) = writer.phase(JunkSessionPhase::Formats) {
+            self.current.extend(pending);
+            return Err(error);
+        }
         let mut formats = super::format::ProjectFormatSession::new(
             self.request.limits.formats,
             job.cancel.clone(),
@@ -1135,11 +1156,16 @@ impl Worker {
             formats.refresh(candidate);
             tool_layouts.refresh(candidate, &platform.rules);
             if job.cancel.is_cancelled() {
-                writer.finish(JunkSessionOutcome::Cancelled, false, pending.len());
+                let count = pending.len();
+                self.current.extend(pending);
+                writer.finish(JunkSessionOutcome::Cancelled, false, count);
                 return Ok(());
             }
         }
-        writer.phase(JunkSessionPhase::Git)?;
+        if let Err(error) = writer.phase(JunkSessionPhase::Git) {
+            self.current.extend(pending);
+            return Err(error);
+        }
         let mut git = GitEvidenceSession::new(self.request.limits.git, job.cancel.clone());
         git.capture_scan_facts(
             &scanned.summary,
@@ -1173,7 +1199,9 @@ impl Worker {
                 return Err(failure);
             }
             if job.cancel.is_cancelled() {
-                writer.finish(JunkSessionOutcome::Cancelled, false, pending.len());
+                let count = pending.len();
+                self.current.extend(pending);
+                writer.finish(JunkSessionOutcome::Cancelled, false, count);
                 return Ok(());
             }
             self.presentations.send_candidate(

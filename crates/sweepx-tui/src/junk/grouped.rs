@@ -390,7 +390,9 @@ impl JunkModel {
                 .iter()
                 .filter(|key| {
                     self.rows.get(*key).is_some_and(|row| {
-                        row.current && row.row.complete() && row.row.report_allows_trash()
+                        (row.current || row.observed_partial)
+                            && row.row.complete()
+                            && row.row.report_allows_trash()
                     })
                 })
                 .cloned()
@@ -1367,7 +1369,10 @@ mod tests {
                 replaced: false,
             });
             // Retained native bindings need rechecking after invalidation.
-            model.rows.get_mut("safe").unwrap().historical = true;
+            let pending_base = model.rows.get_mut("safe").unwrap();
+            pending_base.historical = true;
+            pending_base.current = false;
+            pending_base.observed_partial = true;
             model.reorder();
             let mut provider = Provider::default();
             press(&mut model, &mut provider, KeyCode::Char(' '));

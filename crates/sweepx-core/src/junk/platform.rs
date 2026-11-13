@@ -49,6 +49,7 @@ pub struct PlatformJunkEvidence {
     layout_roots: BTreeMap<String, Vec<Arc<LayoutRoot>>>,
     tool_snapshots: BTreeMap<String, Vec<ToolRootSnapshot>>,
     layout_failure: Option<LayoutDiscoveryFailure>,
+    layout_failure_detail: Option<String>,
     tool_discovery_failure: Option<tool_installations::ToolDiscoveryFailure>,
     tool_discovery_detail: Option<String>,
     query_failures: BTreeMap<String, String>,
@@ -183,7 +184,7 @@ impl PlatformJunkEvidence {
         )
     }
 
-    fn precompute_with_layout(
+    pub(super) fn precompute_with_layout(
         rules: &[PlatformJunkRule],
         mut resolve: impl FnMut(&PlatformJunkRule) -> Option<PathBuf>,
         npm_installations: Vec<tool_installations::ToolInstallation>,
@@ -313,6 +314,7 @@ impl PlatformJunkEvidence {
             layout_roots,
             tool_snapshots,
             layout_failure: discovery.failure,
+            layout_failure_detail: discovery.failure_detail,
             tool_discovery_failure: None,
             tool_discovery_detail: None,
             query_failures: BTreeMap::new(),
@@ -322,6 +324,11 @@ impl PlatformJunkEvidence {
     /// A missing layout observation means partial discovery, not proof of an empty scope.
     pub fn layout_failure(&self) -> Option<LayoutDiscoveryFailure> {
         self.layout_failure
+    }
+
+    /// Bounded rule/native observation context for the first incomplete layout discovery.
+    pub fn layout_failure_detail(&self) -> Option<&str> {
+        self.layout_failure_detail.as_deref()
     }
 
     /// Why bounded npm discovery could not establish complete inventory/cache coverage.
@@ -363,6 +370,18 @@ impl PlatformJunkEvidence {
             return false;
         };
         roots.iter().any(|root| root.matches_entry(entry))
+    }
+
+    pub(super) fn temporary_scope_depth(
+        &self,
+        rule: &PlatformJunkRule,
+        entry: &sweepx_model::ScannedEntry,
+    ) -> Option<usize> {
+        (rule.root_kind == "windows_temp").then_some(())?;
+        self.layout_roots
+            .get(&rule.id)?
+            .iter()
+            .find_map(|root| root.scope_depth(entry))
     }
 
     /// Generic depth rules are relative to a natively observed cache anchor, not the arbitrary
@@ -503,6 +522,74 @@ impl CombinedJunkClassifier<'_> {
 }
 
 impl JunkClassifier for CombinedJunkClassifier<'_> {
+    fn can_classify_without_parent_markers(&self, entry: &sweepx_model::ScannedEntry) -> bool {
+        self.platform_rules
+            .iter()
+            .filter(|rule| rule_applies_to_host(rule))
+            .any(|rule| self.evidence.temporary_scope_depth(rule, entry).is_some())
+    }
+    fn needs_repository_evidence(&self, entry: &sweepx_model::ScannedEntry) -> bool {
+        !self
+            .platform_rules
+            .iter()
+            .filter(|rule| rule_applies_to_host(rule))
+            .any(|rule| self.evidence.temporary_scope_depth(rule, entry).is_some())
+    }
+    fn classify_closed_directory(
+        &self,
+        entry: &sweepx_model::ScannedEntry,
+        aggregate: &sweepx_model::DirectoryAggregate,
+        files: &BTreeMap<ScanEntryId, BTreeSet<String>>,
+        directories: &BTreeMap<ScanEntryId, BTreeMap<String, ScanEntryId>>,
+    ) -> Option<String> {
+        for rule in self
+            .platform_rules
+            .iter()
+            .filter(|rule| rule_applies_to_host(rule))
+        {
+            let Some(depth) = self.evidence.temporary_scope_depth(rule, entry) else {
+                continue;
+            };
+            // Keep specific diagnostic/tool rules, but represent nested project outputs by
+            // their Temp workspace. Do not retain thousands of duplicate native ancestry
+            // chains just to discover that none of those project rows permits ordinary Trash.
+            if let Some(specific) = self
+                .platform_rules
+                .iter()
+                .filter(|specific| {
+                    rule_applies_to_host(specific) && specific.root_kind != "windows_temp"
+                })
+                .filter(|specific| {
+                    matches!(
+                        specific.match_kind.as_str(),
+                        "verified_known_root"
+                            | "verified_browser_cache"
+                            | "verified_cache_root"
+                            | "verified_tool_root"
+                    )
+                })
+                .filter(|specific| platform_rule_classifies(specific, entry, self.evidence))
+                .min_by_key(|specific| platform_rule_specificity(specific))
+            {
+                return Some(format!("platform:{}", specific.id));
+            }
+            if depth > 1
+                || (depth == 1
+                    && !matches!(aggregate.apparent_logical_bytes,
+                sweepx_model::EvidenceValue::Known {value} | sweepx_model::EvidenceValue::LowerBound {value, ..}
+                    if value.0 >= 16 * 1024 * 1024))
+            {
+                // Reporting granularity, not a disposal predicate: expand workspaces with at
+                // least 16 MiB actually observed. Other children remain in the parent's exact/
+                // lower-bound totals and entry counts; missing evidence never becomes zero.
+                // Keeping every tiny test repository would exhaust both row and native-lineage
+                // budgets before the large workspaces can be reported.
+                return None;
+            }
+            return Some(format!("platform:{}", rule.id));
+        }
+        self.classify_with_directory_markers(entry, files, directories)
+    }
     fn uses_only_local_markers(&self) -> bool {
         // Project precedence uses only own and parent file markers. Platform matches use captured native
         // locators and this invocation's immutable discovery snapshot, never other markers.
@@ -623,6 +710,9 @@ fn platform_rule_classifies(
         "verified_tool_root" => tool_reported_root_matches(rule, entry, evidence),
         "verified_cache_root" => evidence.matches_layout_root(rule, entry),
         "verified_browser_cache" => evidence.matches_layout_root(rule, entry),
+        "verified_known_root" if rule.root_kind == "windows_temp" => evidence
+            .temporary_scope_depth(rule, entry)
+            .is_some_and(|depth| depth <= 1),
         "verified_known_root" => evidence.matches_layout_root(rule, entry),
         "verified_tool_layout" if rule.root_kind == "npm_logs" => {
             evidence.matches_layout_root(rule, entry)
@@ -1522,7 +1612,7 @@ fn tool_cache_candidates_with_root(
                 .sources
                 .relative_defaults
                 .iter()
-                .map(move |relative| base.join(relative))
+                .map(move |relative| join_relative(&base, relative))
         })
         .collect()
     };
@@ -2302,6 +2392,50 @@ mod tests {
                     || !matches!(index, 4 | 7) && byte.is_ascii_digit()
             })
     }
+    #[test]
+    fn default_pip_layout_uses_native_components_before_root_admission() {
+        let owner = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let base = owner.path().canonicalize().unwrap();
+        #[cfg(windows)]
+        let base = owner.path().to_path_buf();
+        let cache = base.join("pip").join("Cache");
+        std::fs::create_dir_all(cache.join("wheels")).unwrap();
+        std::fs::create_dir_all(cache.join("http-v2")).unwrap();
+        let rules = load_platform_junk_rules()
+            .unwrap()
+            .into_iter()
+            .filter(|rule| rule.id == "tool.pip-cache")
+            .map(|mut rule| {
+                rule.platform = "any".into();
+                rule
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rules.len(), 1);
+        let setup = PlatformJunkSetup {
+            evidence: PlatformJunkEvidence::precompute_with_layout(
+                &rules,
+                |_| None,
+                Vec::new(),
+                LayoutDiscoveryLimits::default(),
+                CancellationToken::new(),
+                |_| Some(base.clone()),
+            ),
+            rules,
+        };
+        assert!(
+            default_platform_junk_roots(&setup).contains(&cache),
+            "native fallback was not admitted: {:?}",
+            setup.evidence.layout_failure_detail()
+        );
+        #[cfg(windows)]
+        assert!(
+            !default_platform_junk_roots(&setup)
+                .iter()
+                .any(|path| path.as_os_str().to_string_lossy().contains('/'))
+        );
+    }
+
     #[test]
     fn npm_default_discovery_reports_only_verified_content_child_without_tool_answer() {
         let owner = tempfile::tempdir().unwrap();

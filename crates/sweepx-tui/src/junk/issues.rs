@@ -10,6 +10,8 @@ pub enum JunkIssueKind {
     OtherVolume,
     /// A special file (for example an application IPC socket) is outside cleanup traversal.
     SkippedEntry,
+    /// A native link/reparse boundary was recorded without following its target.
+    LinkedEntry,
     /// A directory or result exceeded the bounded scan capacity.
     Capacity,
     /// npm installation discovery could not observe all locations.
@@ -32,6 +34,7 @@ impl JunkIssueKind {
             Self::NpmDiscovery | Self::AppDiscovery => 1,
             Self::OtherVolume
             | Self::SkippedEntry
+            | Self::LinkedEntry
             | Self::Watch
             | Self::Cache
             | Self::ToolQuery => 2,
@@ -51,6 +54,10 @@ impl JunkIssueKind {
             Self::SkippedEntry => (
                 "已跳过特殊文件（例如应用通信文件）",
                 "Special files such as application sockets were skipped",
+            ),
+            Self::LinkedEntry => (
+                "已跳过链接或重解析目录，未跟随其目标",
+                "Links or reparse directories were recorded without following their targets",
             ),
             Self::Capacity => (
                 "部分目录或扫描结果过大，未全部检查",

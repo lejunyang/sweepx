@@ -972,7 +972,7 @@
     "requiredMarkers": [],
     "depth": 0,
     "risk": "R3",
-    "evidence": "The current Windows temporary directory is reported as a cleanup review container, including files and nested workspaces. Applications may keep active work, source, installers or diagnostics here; location, age and size do not prove inactivity or disposability. Generic junk Trash refuses the root and requires explicit user-data selection. Nested cache/build rules retain their own evidence; totals must not double-count them.",
+    "evidence": "The current Windows temporary directory is a cleanup review container. Direct child workspaces with at least 16 MiB of observed logical data are expanded; other children and unread coverage remain represented by the parent totals and coverage, not as zero. Nested project outputs are coalesced into their workspace; specific diagnostic and tool-cache rules retain attribution. Applications may keep active work, source, installers or diagnostics here; location, age and size do not prove inactivity or disposability. Every container requires explicit whole-directory selection. Overlapping totals must not be double-counted.",
     "sourceReviewedAt": "2026-11-08",
     "references": ["https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-gettemppath2w"]
   },

@@ -507,9 +507,14 @@ impl Provider {
                 return None;
             }
             self.rejected = true;
-            return Some(JunkEvent::Error {
+            return Some(JunkEvent::Issue {
                 revision: self.revision,
-                message: "junk view retention limit; results incomplete".into(),
+                kind: JunkIssueKind::Capacity,
+                detail: format!(
+                    "Candidate view reached its {} MiB / {} item limit; final checks did not finish",
+                    self.limits.bytes / (1024 * 1024),
+                    self.limits.rows
+                ),
             });
         }
         self.retained = retained;
@@ -716,6 +721,9 @@ impl Provider {
                                 sweepx_platform::BoundaryKind::ResourceLimit => {
                                     JunkIssueKind::Capacity
                                 }
+                                sweepx_platform::BoundaryKind::ReparsePoint => {
+                                    JunkIssueKind::LinkedEntry
+                                }
                                 _ => JunkIssueKind::Unavailable,
                             },
                             detail: message,
@@ -777,9 +785,10 @@ impl Provider {
                     if outcome != JunkSessionOutcome::Failed {
                         outcome = JunkSessionOutcome::Partial;
                     }
-                    self.pending.push_back(JunkEvent::Error {
+                    self.pending.push_back(JunkEvent::Issue {
                         revision,
-                        message: "Candidate retention limit reached; scan incomplete. Narrow the scan scope.".into(),
+                        kind: JunkIssueKind::Capacity,
+                        detail: "Candidate retention limit reached; scan incomplete. Narrow the scan scope.".into(),
                     });
                     replaced = false;
                 }
@@ -1072,12 +1081,15 @@ impl JunkProvider for Provider {
             self.selected(keys)?
         };
         if keys.is_empty()
-            || rows
-                .iter()
-                .any(|row| !row.current || row.preview || row.row.directory_aggregate().is_none())
+            || rows.iter().any(|row| {
+                row.preview
+                    || (!row.current && !row.complete())
+                    || row.row.directory_aggregate().is_none()
+            })
         {
-            // Historical previews and cancelled Base keys are only display observations.
-            // Refresh all original roots so replacement needs fresh complete observations.
+            // Historical cache previews and incomplete observations need a full refresh.
+            // A closed Base binding can instead request a fresh scoped recheck, without
+            // becoming current or gaining Trash authority before that recheck completes.
             self.session.refresh_all()
         } else {
             self.session

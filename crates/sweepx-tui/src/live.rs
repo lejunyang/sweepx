@@ -1210,6 +1210,10 @@ impl BrowserModel {
         self.levels.is_empty()
     }
 
+    pub(crate) fn at_inspection_root(&self) -> bool {
+        self.inspection.is_some() && self.levels.len() <= 1
+    }
+
     pub fn breadcrumbs(&self) -> Vec<String> {
         std::iter::once(virtual_roots_label(self.locale).to_string())
             .chain(
@@ -2868,6 +2872,11 @@ impl BrowserReducer for ReadOnlyBrowserReducer {
             BrowserAction::MoveUp => model.move_up(),
             BrowserAction::MoveDown => model.move_down(),
             BrowserAction::EnterDirectory => model.enter_selected(),
+            // Inspection is a layer over an existing junk result. At its root, Back closes
+            // that layer; it must never manufacture a new scan scope or silently do nothing.
+            BrowserAction::ReturnToParent if model.at_inspection_root() => {
+                return BrowserControl::Quit;
+            }
             BrowserAction::ReturnToParent => model.return_to_parent(),
             BrowserAction::TogglePathDetail => model.toggle_path_detail(),
             BrowserAction::ToggleReviewPath => model.toggle_review_path(),
@@ -4876,6 +4885,69 @@ mod tests {
             vec![aggregate],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn inspection_back_leaves_children_then_exits_to_the_parent_result_at_its_root() {
+        for code in [KeyCode::Left, KeyCode::Esc, KeyCode::Backspace] {
+            let root = rescan_model(coverage()).nodes[0].entry.clone();
+            let inspection = BrowserModel::from_progressive_inspection(
+                Locale::EnUs,
+                root.clone(),
+                HumanSizeUnit::Bytes,
+                ScanSort::Path,
+            )
+            .unwrap();
+            let mut model = BrowserModel::from_parts_with_inspection(
+                Locale::EnUs,
+                OutputStatus::Partial,
+                Some("scan-live".into()),
+                vec![root],
+                vec![
+                    entry("/root/child", ObjectType::Directory, 2, 1, Some(1)),
+                    entry("/root/child/file", ObjectType::File, 3, 1, Some(2)),
+                ],
+                Vec::new(),
+                BrowserLoadLimits::default(),
+                inspection.inspection,
+            )
+            .unwrap();
+            ReadOnlyBrowserReducer.reduce(&mut model, BrowserAction::EnterDirectory);
+            ReadOnlyBrowserReducer.reduce(&mut model, BrowserAction::EnterDirectory);
+            assert_eq!(model.current_directory(), Some("/root/child"));
+            let action = DefaultBrowserKeyMapper
+                .map_key(&KeyEvent::new(code, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(
+                ReadOnlyBrowserReducer.reduce(&mut model, action),
+                BrowserControl::Continue
+            );
+            assert_eq!(model.current_directory(), Some("/root"));
+            assert_eq!(
+                ReadOnlyBrowserReducer.reduce(&mut model, action),
+                BrowserControl::Quit
+            );
+            assert_eq!(model.current_directory(), Some("/root"));
+        }
+        let mut ordinary = rescan_model(coverage());
+        assert_eq!(
+            ReadOnlyBrowserReducer.reduce(&mut ordinary, BrowserAction::ReturnToParent),
+            BrowserControl::Continue
+        );
+        let mut loading = BrowserModel::from_progressive_inspection(
+            Locale::EnUs,
+            rescan_model(coverage()).nodes[0].entry.clone(),
+            HumanSizeUnit::Bytes,
+            ScanSort::Path,
+        )
+        .unwrap();
+        let reducer = DetailRescanBrowserReducer::new(UnavailableDetailRescanProvider).unwrap();
+        reducer.reduce(&mut loading, BrowserAction::EnterDirectory);
+        assert_eq!(
+            reducer.reduce(&mut loading, BrowserAction::ReturnToParent),
+            BrowserControl::Quit
+        );
+        reducer.cancel_background();
     }
 
     #[test]

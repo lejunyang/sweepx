@@ -100,7 +100,11 @@ impl LayoutRoot {
     /// directories cannot match any discovered cache, so this keeps classification inexpensive.
     pub fn matches_identity(&self, component: &sweepx_model::NativePathComponent) -> bool {
         component.metadata_fingerprint == self.fingerprint
-            && matches!(&component.platform_file_identity,
+            && self.matches_native_identity(component)
+    }
+
+    fn matches_native_identity(&self, component: &sweepx_model::NativePathComponent) -> bool {
+        matches!(&component.platform_file_identity,
                 IdentityEvidence::Known { value }
                     if value.device.0 == u128::from(self.identity.device())
                     && value.inode.0 == self.identity.inode())
@@ -109,6 +113,19 @@ impl LayoutRoot {
                     if value.device.0 == u128::from(self.filesystem.device))
             && matches!(&component.volume_or_mount_identity,
                 IdentityEvidence::Known { value } if value.value.0 == u128::from(self.mount.value))
+    }
+
+    /// Finds the depth inside a freshly admitted native scope. Membership binds identity,
+    /// filesystem, mount and lossless path; changing directory contents does not change it.
+    /// This supplies no content validation or filesystem-cache reuse authority.
+    pub fn scope_depth(&self, entry: &ScannedEntry) -> Option<usize> {
+        let locator = entry.validated_native_locator().ok()??;
+        let depth = std::iter::once(&locator.entry)
+            .chain(locator.parent_reopen_recipe.iter().rev())
+            .position(|component| self.matches_native_identity(component))?;
+        let path = super::git::native_path(entry)?;
+        let anchor = NativeAbsolutePath::from_path(path.ancestors().nth(depth)?).ok()?;
+        (anchor == self.native_path).then_some(depth)
     }
 
     /// The path and native component must both match the current discovery snapshot.
@@ -166,6 +183,8 @@ pub(crate) struct LayoutDiscovery<P: PlatformScanner = HostPlatformScanner> {
     root_references: usize,
     retained: usize,
     pub failure: Option<LayoutDiscoveryFailure>,
+    pub failure_detail: Option<String>,
+    active_rule: String,
     exhausted: bool,
     #[cfg(test)]
     pub enumerations: usize,
@@ -190,6 +209,8 @@ impl<P: PlatformScanner> LayoutDiscovery<P> {
             root_references: 0,
             retained: 0,
             failure: None,
+            failure_detail: None,
+            active_rule: String::new(),
             exhausted: false,
             #[cfg(test)]
             enumerations: 0,
@@ -220,6 +241,9 @@ impl<P: PlatformScanner> LayoutDiscovery<P> {
         if failure == LayoutDiscoveryFailure::ResourceLimit {
             self.exhausted = true;
         }
+        if self.failure.is_none() {
+            self.failure_detail = Some(format!("{}: {}", self.active_rule, failure.code()));
+        }
         self.failure.get_or_insert(failure);
     }
 
@@ -234,14 +258,30 @@ impl<P: PlatformScanner> LayoutDiscovery<P> {
     }
 
     fn record_error(&mut self, error: &PlatformError) {
+        let first = self.failure.is_none();
         self.fail(match error {
             PlatformError::Cancelled => LayoutDiscoveryFailure::Cancelled,
             PlatformError::ResourceLimit(_) => LayoutDiscoveryFailure::ResourceLimit,
             _ => LayoutDiscoveryFailure::ObservationUnavailable,
         });
+        if first {
+            let mut detail = format!("{}: {error}", self.active_rule);
+            let mut end = detail.len().min(1024);
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail.truncate(end);
+            self.failure_detail = Some(detail);
+        }
     }
 
     pub fn admit_rule(&mut self, id: &str) -> bool {
+        // IDs originate in the validated catalog, but retain a separate bound for this context.
+        if id.len() > 256 {
+            self.fail(LayoutDiscoveryFailure::ResourceLimit);
+            return false;
+        }
+        self.active_rule = id.into();
         self.available() && self.charge(256usize.saturating_add(id.len()))
     }
 
@@ -811,6 +851,27 @@ fn is_named_profile(name: &sweepx_model::NativeName) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failure_context_identifies_the_rule_and_preserves_a_utf8_byte_bound() {
+        let mut discovery = super::LayoutDiscovery::new(
+            super::LayoutDiscoveryLimits::default(),
+            super::CancellationToken::new(),
+        );
+        assert!(discovery.admit_rule("application.cache"));
+        discovery.record_error(&super::PlatformError::Io {
+            path: std::path::PathBuf::from("unavailable-cache"),
+            detail: "路径".repeat(1024),
+            io_kind: Some(std::io::ErrorKind::PermissionDenied),
+        });
+        let context = discovery.failure_detail.as_deref().unwrap();
+        assert!(context.starts_with("application.cache:"));
+        assert!(context.contains("unavailable-cache"));
+        assert!(context.len() <= 1024);
+        assert_eq!(
+            discovery.failure,
+            Some(super::LayoutDiscoveryFailure::ObservationUnavailable)
+        );
+    }
     use super::*;
 
     use std::sync::atomic::{AtomicUsize, Ordering};

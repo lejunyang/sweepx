@@ -279,6 +279,12 @@ pub trait ScanSink {
         false
     }
 
+    /// Per-directory opt-in to close terminal coverage without sibling markers. The default
+    /// preserves the global contract; scoped classifiers may opt in only with independent facts.
+    fn streams_directory_coverage_for(&self, _id: &ScanEntryId) -> bool {
+        self.streams_directory_coverage()
+    }
+
     /// Reports statistics from a committed directory batch, before recursive coverage is known.
     /// This is a provisional observation, never a replacement for the final aggregate.
     fn note_directory_progress(&mut self, _path: &Path, _aggregate: &DirectoryAggregate) {}
@@ -394,6 +400,18 @@ pub trait SubtreeReuse: Sync {
 /// Only matching rows and aggregates are retained.
 /// Provisional live statistics cannot establish marker absence or a final rule decision.
 pub trait JunkClassifier {
+    /// Whether this directory's final classification needs no parent/sibling marker evidence.
+    /// Enables immediate postorder release even for incomplete subtrees. Implementations must
+    /// never infer absent markers from this opt-in; native scope rules can use independent facts.
+    fn can_classify_without_parent_markers(&self, _entry: &ScannedEntry) -> bool {
+        false
+    }
+    /// Whether an unclassified Git directory/gitfile is needed for later project enrichment.
+    /// Return false only when no retained project candidate depends on that boundary. This
+    /// drops auxiliary evidence, not traversal or native identity checks for retained rows.
+    fn needs_repository_evidence(&self, _entry: &ScannedEntry) -> bool {
+        true
+    }
     /// Whether decisions depend only on this entry and its own/parent file-marker sets.
     ///
     /// Opting in permits classification after complete subtree and parent enumeration, using
@@ -429,6 +447,20 @@ pub trait JunkClassifier {
         _directories: &BTreeMap<ScanEntryId, BTreeMap<String, ScanEntryId>>,
     ) -> Option<String> {
         self.classify(entry, files)
+    }
+
+    /// Classifies a closed directory with its final recursive facts and the same marker sets.
+    /// Implementations may coalesce reporting scopes (for example a temporary workspace)
+    /// without retaining every nested candidate. Unknown or incomplete totals must not be
+    /// treated as empty. The default preserves existing rule evaluation and precedence.
+    fn classify_closed_directory(
+        &self,
+        entry: &ScannedEntry,
+        _aggregate: &DirectoryAggregate,
+        files: &BTreeMap<ScanEntryId, BTreeSet<String>>,
+        directories: &BTreeMap<ScanEntryId, BTreeMap<String, ScanEntryId>>,
+    ) -> Option<String> {
+        self.classify_with_directory_markers(entry, files, directories)
     }
 
     /// Returns the stable id of the rule that makes this directory a junk candidate, or
@@ -809,11 +841,19 @@ impl<'a> CollectingScanSink<'a> {
     /// A missing required marker can make a negative predicate spuriously match. Once facts
     /// were lost, skip remaining classification for this root and report partial coverage of
     /// classification, while the ordinary traversal still computes its filesystem totals.
-    fn classify_pending(&mut self, id: &ScanEntryId) -> Option<bool> {
+    fn classify_pending(
+        &mut self,
+        id: &ScanEntryId,
+        aggregate: &DirectoryAggregate,
+    ) -> Option<bool> {
         let entry = self.pending_directories.remove(id)?;
         let is_root = self.pending_root_ids.remove(id);
         let cost = Self::row_cost(&entry);
-        let complete_markers = !self.scoped
+        let independent = self
+            .classifier
+            .is_some_and(|classifier| classifier.can_classify_without_parent_markers(&entry));
+        let complete_markers = independent
+            || !self.scoped
             || (self.enumerated_directories.contains(id)
                 && entry
                     .identity
@@ -825,8 +865,9 @@ impl<'a> CollectingScanSink<'a> {
         } else {
             self.classifier
                 .expect("classified sink carries a classifier")
-                .classify_with_directory_markers(
+                .classify_closed_directory(
                     &entry,
+                    aggregate,
                     &self.file_markers,
                     &self.directory_markers,
                 )
@@ -836,6 +877,9 @@ impl<'a> CollectingScanSink<'a> {
         else {
             if !self.retain_directory_index
                 && native_basename_marker(&entry.native_basename).as_deref() == Some(".git")
+                && self
+                    .classifier
+                    .is_some_and(|classifier| classifier.needs_repository_evidence(&entry))
             {
                 // Native directory and gitfile rows are sparse repository evidence. Their
                 // locator carries every observed ancestor, so no whole-tree parent map is needed.
@@ -1012,6 +1056,9 @@ impl ScanSink for CollectingScanSink<'_> {
                     // project marker. Preserve its native parent lineage without retaining every
                     // file row; loss consumes the same required-evidence budget as directories.
                     if native_basename_marker(&entry.native_basename).as_deref() == Some(".git")
+                        && self
+                            .classifier
+                            .is_some_and(|classifier| classifier.needs_repository_evidence(&entry))
                         && self.admit_metadata(Self::row_cost(&entry), true)
                     {
                         self.summary.entries.push(entry);
@@ -1104,9 +1151,10 @@ impl ScanSink for CollectingScanSink<'_> {
             // The aggregate id names the now-complete directory: classify its pending row first,
             // and retain the aggregate only when this directory is itself a junk candidate.
             let id = ScanEntryId::from_loaded(aggregate.directory_identity.clone());
+            let independent = self.streams_directory_coverage_for(&id);
             let mut classified_root = None;
             if !self.retain_directory_index {
-                classified_root = self.classify_pending(&id);
+                classified_root = self.classify_pending(&id, &aggregate);
             }
             // Candidate coverage is required for Git interpretation. The full index is optional
             // for local evaluators: unrelated completed directories need no post-scan coverage.
@@ -1126,9 +1174,9 @@ impl ScanSink for CollectingScanSink<'_> {
                     .insert(id.clone(), aggregate.coverage.clone());
             }
             if self.retain_directory_index {
-                classified_root = self.classify_pending(&id);
+                classified_root = self.classify_pending(&id, &aggregate);
             }
-            if !self.retain_directory_index && aggregate.coverage.complete {
+            if !self.retain_directory_index && (aggregate.coverage.complete || independent) {
                 // Complete postorder closure means every child has already consumed these own
                 // markers. Incomplete root-end aggregates may arrive parent-first; keep theirs.
                 if let Some(markers) = self.file_markers.remove(&id) {
@@ -1265,6 +1313,14 @@ impl ScanSink for CollectingScanSink<'_> {
 
     fn streams_directory_coverage(&self) -> bool {
         self.streaming_file_analysis
+    }
+
+    fn streams_directory_coverage_for(&self, id: &ScanEntryId) -> bool {
+        self.streaming_file_analysis
+            || self.pending_directories.get(id).is_some_and(|entry| {
+                self.classifier
+                    .is_some_and(|classifier| classifier.can_classify_without_parent_markers(entry))
+            })
     }
 
     fn note_directory_enumerated(&mut self, id: &ScanEntryId) {
@@ -2630,7 +2686,9 @@ where
                                 ProgressEvent::ResourceLimit { path: path.clone() },
                             )?;
                             sink.push_boundary(&root_path, boundary)?;
-                            if sink.streams_directory_coverage() {
+                            if sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                            {
                                 finish_subtree_batch(
                                     &root_path,
                                     &path,
@@ -2662,7 +2720,9 @@ where
                                     reason: ReasonCode::IncompleteStreamCoverage,
                                 },
                             )?;
-                            if sink.streams_directory_coverage() {
+                            if sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                            {
                                 finish_subtree_batch(
                                     &root_path,
                                     &path,
@@ -2688,7 +2748,9 @@ where
                                     detail,
                                 },
                             )?;
-                            if sink.streams_directory_coverage() {
+                            if sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                            {
                                 finish_subtree_batch(
                                     &root_path,
                                     &path,
@@ -3150,7 +3212,8 @@ where
                     if sink.accepts_closed_subtrees()
                         && !continuation_reserved
                         && ((end_of_directory && !directory_limit_blocks_continuation)
-                            || sink.streams_directory_coverage())
+                            || sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id))
                         && !cancel.is_cancelled()
                     {
                         if end_of_directory && !directory_limit_blocks_continuation {
@@ -3274,7 +3337,10 @@ fn finish_subtree_batch(
         } else {
             true
         };
-        if complete && parent_enumerated {
+        let independent = states
+            .get(&current)
+            .is_some_and(|state| sink.streams_directory_coverage_for(&state.entry_id));
+        if independent || (complete && parent_enumerated) {
             emit_closed_subtree(root, &current, scan_id, states, sink)?;
         }
         let Some(parent) = parent else {

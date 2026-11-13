@@ -427,10 +427,12 @@ pub fn refresh_candidate_interpretation(
             rule.match_kind.as_str(),
             "verified_browser_cache" | "verified_cache_root" | "verified_known_root"
         )
-        && candidate
-            .source_entry
-            .as_ref()
-            .is_none_or(|entry| !evidence.matches_layout_root(rule, entry))
+        && candidate.source_entry.as_ref().is_none_or(|entry| {
+            !evidence.matches_layout_root(rule, entry)
+                && !evidence
+                    .temporary_scope_depth(rule, entry)
+                    .is_some_and(|depth| depth <= 1)
+        })
     {
         // A valid filesystem cache does not establish the current discovery scope or layout.
         // Decline a row whose native object is absent from this invocation's snapshot. The

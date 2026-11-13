@@ -10,7 +10,7 @@ and existing execution policies; they do not add a second filesystem traversal o
 | `windows.nvidia-shader-cache` | LocalAppData NVIDIA DXCache/GLCache and NVIDIA Corporation NV_Cache | `native_revalidation_required` |
 | `windows.directx-shader-cache` | LocalAppData D3DSCache | `native_revalidation_required` |
 | `windows.crash-diagnostics` | Current Temp/wsl-crashes, LocalAppData CrashDumps and WER ReportArchive/ReportQueue | `require_user_data_selection` |
-| `windows.user-temp` | Current Windows temporary directory, including files and workspaces | `require_user_data_selection` |
+| `windows.user-temp` | Current Windows temporary directory and direct workspaces with at least 16 MiB observed logical data | `require_user_data_selection` |
 | `windows.huggingface-cache` | Configured Hugging Face Hub root | `require_user_data_selection` |
 | `rust.custom-build-cache` | Any named directory with its own ordinary Cargo cache markers | `report_only` |
 
@@ -120,3 +120,48 @@ A selected recheck can mark fully checked rows even if unrelated scope omissions
 Other analyses such as large-file and duplicate reports retain their own completion contracts.
 Read-only detail navigation owns a separate browser; closing it does not replace or refresh
 the parent session, its revision, or its candidate registry.
+
+## Windows Temp reporting scopes and recovery
+
+The native Temp anchor identifies a review scope, not automatic disposability. Closed-directory
+classification uses the existing aggregate and loaded rule service. It reports the parent and
+expands direct child workspaces with at least 16 MiB of actually observed logical data. Nested
+project candidates and auxiliary Git directory/gitfile rows are coalesced into that workspace;
+small or unmeasured children remain represented by parent totals, entry counts and incomplete
+coverage. Specific diagnostic/tool cache rules retain precedence. Size only controls reporting
+granularity; every Temp container still requires explicit whole-directory confirmation.
+The scanner still traverses the contents and records boundaries. No disk spill is introduced.
+
+Scope membership validates the native locator, object/filesystem/mount identities and lossless
+anchor path. Parent-directory content/mtime changes do not change membership. This helper does
+not establish content freshness and is never substituted for filesystem-cache validation.
+Cache reuse retains its fingerprint/history guards; the changed loaded rule bytes invalidate
+prior classifications. Native same-path replacements cannot inherit the old Temp scope.
+Project observations outside Temp retain their existing Git evidence and execution restrictions.
+
+After cancellation, a closed Base binding may survive privately for a fresh selected read-only
+recheck. It stays non-current, and cannot authorize Trash or reviewed execution. Historical cache
+previews and incomplete observations continue to refresh their original full scope. A successful
+native selected recheck produces new current identities, classification and coverage before the
+selection becomes actionable. Failure/cancellation and consumer overflow remain non-authoritative.
+
+Detail inspection shares the existing browser. At its root, Left/Esc/Backspace returns to the
+parent junk result, including during initial loading; deeper Back returns one directory. It
+never changes the parent session roots, revision or registry. Ctrl-C still terminates the session.
+Capacity failures, recorded reparse boundaries and actual unavailable observations are distinct
+UI reasons. Layout failure context is limited to 1,024 UTF-8 bytes and identifies the rule/native
+observation. Machine `layoutDiscovery.incompleteReason` remains stable; `detail` is additive.
+Internal pip/pnpm fallback suffixes are joined as native components, preserving strict Windows
+root admission instead of relaxing it for internally constructed mixed-separator paths.
+
+Native Temp classification also opts into terminal per-directory aggregate release, including
+subtrees with gaps, without waiting for sibling/project markers. This exception uses only
+captured native scope and specific native cache-root facts. Ordinary project rules keep their
+parent-marker dependency, including absence predicates. Each child's bytes and failure reasons
+reach ancestors before its state is released. The regular session has the same 256 MiB candidate
+allowance as deep mode; metadata, queues, handles and row counts retain independent bounds.
+
+Trash preflight uses the same bounded streaming identity lookup as junk scanning: parent
+lookup retains batch/handle bounds without the old cumulative 131,072-entry / 16 MiB cutoff.
+The captured native identities are still revalidated twice; this does not relax identity,
+mount, no-follow, confirmation or OS submission guards.

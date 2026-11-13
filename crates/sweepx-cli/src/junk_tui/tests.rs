@@ -524,7 +524,16 @@ fn private_registry_keeps_cancelled_rows_under_one_cross_revision_row_budget() {
                 revision,
                 candidate_event(row, JunkSessionCandidateState::Base),
             );
-            assert_eq!(matches!(event, Some(JunkEvent::Error { .. })), attempt == 0);
+            assert_eq!(
+                matches!(
+                    event,
+                    Some(JunkEvent::Issue {
+                        kind: JunkIssueKind::Capacity,
+                        ..
+                    })
+                ),
+                attempt == 0
+            );
             if attempt > 0 {
                 assert!(event.is_none());
             }
@@ -549,7 +558,7 @@ fn private_registry_keeps_cancelled_rows_under_one_cross_revision_row_budget() {
         assert_eq!(provider.historical, BTreeSet::from([rows[0].key.clone()]));
         assert!(provider.rejected && !provider.complete && !provider.busy);
         assert!(
-            matches!(provider.poll(), Some(JunkEvent::Error { message, .. }) if message.contains("retention limit")),
+            matches!(provider.poll(), Some(JunkEvent::Issue { kind:JunkIssueKind::Capacity, detail, .. }) if detail.contains("retention limit")),
             "terminal retains the cause after intervening boundary messages"
         );
         assert_eq!(
@@ -627,7 +636,10 @@ fn replacement_debits_old_bytes_and_rejected_growth_keeps_old_evidence() {
                 row: Arc::new(oversized),
             }
         ),
-        Some(JunkEvent::Error { .. })
+        Some(JunkEvent::Issue {
+            kind: JunkIssueKind::Capacity,
+            ..
+        })
     ));
     assert!(Arc::ptr_eq(&old, &provider.rows[&rows[0].key]));
     assert_eq!(provider.retained, original_bytes);
@@ -648,7 +660,7 @@ fn replacement_debits_old_bytes_and_rejected_growth_keeps_old_evidence() {
 }
 
 #[test]
-fn cancelled_base_selection_refreshes_all_without_promoting_its_native_key() {
+fn cancelled_closed_base_rechecks_its_native_scope_before_becoming_current() {
     let _session_guard = SESSION_FIXTURE_GATE.lock().unwrap();
     let fixture = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -701,7 +713,7 @@ fn cancelled_base_selection_refreshes_all_without_promoting_its_native_key() {
     let events = complete(&mut provider);
     assert!(matches!(
         events.first(),
-        Some(JunkEvent::Started { keys: None, .. })
+        Some(JunkEvent::Started { keys: Some(keys), .. }) if keys == &vec![key.clone()]
     ));
     assert!(matches!(
         events.last(),

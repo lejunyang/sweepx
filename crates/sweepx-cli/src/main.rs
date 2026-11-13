@@ -261,8 +261,8 @@ enum Commands {
         /// Space selects eligible items; d previews the selection, Enter confirms. Moves selected
         /// current, complete directory candidates to Trash after native identity revalidation.
         /// Keeps results open for review. f updates recorded changes (full scan if unavailable); r/R rechecks selected/all locations. e shows coverage and retries one location. Known folders scan while optional tool queries run in the background.
-        /// Junk traversal allows up to 4,194,304 directories while retaining bounded candidate
-        /// evidence. Mount/permission gaps remain partial; macOS / includes verified System and Data.
+        /// Junk traversal streams without cumulative directory/count cutoffs while retaining
+        /// bounded candidate evidence. Mount/permission gaps remain partial; macOS / includes verified System and Data.
         /// Enter expands groups or opens npx/pnpm packages and versions; i opens read-only files. Package cleanup uses d to preview and Enter to confirm.
         /// Space in file details records up to 32 review paths;
         /// q returns to candidates, and the latest review list is printed on exit without deleting.
@@ -2013,6 +2013,7 @@ fn run_junk_scan(
                 "layoutDiscovery": {
                     "complete": layout_failure.is_none(),
                     "incompleteReason": layout_failure.map(|failure| failure.code()),
+                    "detail": evidence.layout_failure_detail(),
                 },
                 "npmDiscovery": platform_rules.iter().any(|rule| matches!(rule.root_kind.as_str(), "npm_reported_cache" | "npm_logs" | "npm_npx" | "npm_other")).then(|| json!({
                     "complete": tool_failure.is_none(),
