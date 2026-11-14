@@ -91,8 +91,7 @@ pub(crate) fn trash_session_candidate(
     {
         return Err("candidate coverage incomplete".into());
     }
-    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
-        .map_err(|failure| format!("{}: {}", failure.code, failure.detail))?;
+    revalidate_directory_binding(row, cancel)?;
     sweepx_core::junk::tool_cache::revalidate_for_trash(&row.candidate.rule_id, entry, cancel)?;
     let candidate = TrashCandidate::from_scanned_entry(entry).map_err(|error| error.to_string())?;
     if candidate.requires_confirmation() {
@@ -117,12 +116,37 @@ pub(crate) fn trash_session_candidate(
             return Err(TrashError::Changed.to_string());
         }
     }
-    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
-        .map_err(|failure| format!("{}: {}", failure.code, failure.detail))?;
+    revalidate_directory_binding(row, cancel)?;
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
     candidate.submit().map_err(|error| error.to_string())
+}
+
+/// Validate native lineage without enumerating a wide NTFS parent for every selected sibling.
+pub(crate) fn revalidate_directory_binding(
+    row: &sweepx_core::junk::session::JunkSessionCandidate,
+    cancel: &sweepx_core::CancellationToken,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(entry) = &row.candidate.source_entry {
+        match sweepx_platform::windows::permanent::validate_selected_directory(entry, cancel) {
+            Ok(()) => return Ok(()),
+            // Unsupported volumes retain the original scanner path. Never retry changed,
+            // denied or cancelled native bindings through a weaker interpretation.
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+            Err(error) => {
+                let code = if error.kind() == io::ErrorKind::Interrupted {
+                    "cancelled"
+                } else {
+                    "refresh_binding_changed"
+                };
+                return Err(format!("{code}: native directory binding: {error}"));
+            }
+        }
+    }
+    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
+        .map_err(|failure| format!("{}: {}", failure.code, failure.detail))
 }
 
 /// Explicit file selection is independent of junk rules. Worker-only native validation uses

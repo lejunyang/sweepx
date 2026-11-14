@@ -163,10 +163,12 @@ parent-marker dependency, including absence predicates. Each child's bytes and f
 reach ancestors before its state is released. The regular session has the same 256 MiB candidate
 allowance as deep mode; metadata, queues, handles and row counts retain independent bounds.
 
-Trash preflight uses the same bounded streaming identity lookup as junk scanning: parent
-lookup retains batch/handle bounds without the old cumulative 131,072-entry / 16 MiB cutoff.
-The captured native identities are still revalidated twice; this does not relax identity,
-mount, no-follow, confirmation or OS submission guards.
+Trash preflight on local Windows NTFS reopens captured native components without sibling
+enumeration, sharing the read-only form of directory binding used by explicit deletion.
+Other backends retain bounded streaming identity lookup without the old cumulative
+131,072-entry / 16 MiB cutoff. Captured identities are still revalidated twice; changed,
+denied or cancelled NTFS bindings do not fall back. Identity, mount, no-follow, confirmation
+and OS submission guards remain intact.
 
 Read-only junk file inspection uses the ordinary browser's streaming logical-size mode too.
 Its ancestor lookup and descendant traversal keep batch/handle/visible-row bounds without

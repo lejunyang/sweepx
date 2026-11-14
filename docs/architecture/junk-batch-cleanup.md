@@ -43,6 +43,15 @@ concurrently. Queued work retains bounded row references and scan-pause leases. 
 recheck native lineage twice immediately before their existing final Trash seam; direct deletion
 uses the identity-bound procedure below. Queued rows are never pre-issued execution permits.
 
+Windows local NTFS Trash preflight shares the native component reopening used by direct
+deletion, in a read-only mode requesting no DELETE access. It compares the captured root,
+ancestor and selected object IDs, filesystem and volume evidence without enumerating siblings.
+Only an explicitly unsupported filesystem/namespace falls back to the scanner's existing
+bounded streaming validator; changed identities, cancellation and access denial propagate.
+Handles close before Shell submission, so this optimization does not close the final pathname
+race or weaken classification/activity checks. Permanent deletion still has per-entry work;
+faster preflight does not imply equivalent end-to-end deletion speed.
+
 Reliable per-target results use a separately bounded 4,096-message channel. A batch can finish
 while the user browses a read-only modal without waiting for terminal painting. Progress is one
 overwritten snapshot, sampled at most every 100 ms: completed target count, total targets, current

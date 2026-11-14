@@ -15,7 +15,7 @@ mod live_identity;
 #[cfg(windows)]
 pub use live_identity::read_live_identity;
 
-/// Explicit, identity-bound permanent removal for separately confirmed directory selections.
+/// Native directory validation and explicitly confirmed identity-bound permanent removal.
 #[cfg(windows)]
 pub mod permanent;
 

@@ -603,6 +603,138 @@ fn ordinary_native_object_count(path: &std::path::Path) -> u64 {
 
 #[cfg(windows)]
 #[test]
+fn native_readonly_binding_agrees_with_streaming_and_refuses_replacement_without_removal() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (owner, mut provider, row, _bin) = fixture();
+    let entry = row.row.candidate.source_entry.as_ref().unwrap();
+    let cancel = CancellationToken::new();
+    row.row
+        .revalidate_native_binding(&cancel, sweepx_core::junk::scan_limits())
+        .unwrap();
+    sweepx_platform::windows::permanent::validate_selected_directory(entry, &cancel).unwrap();
+    let source = row.row.observed_native_path().unwrap();
+    assert_eq!(
+        fs::read(source.join("payload")).unwrap(),
+        b"reviewed payload"
+    );
+    let original = owner.path().join("original");
+    fs::rename(&source, &original).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("replacement"), b"preserve").unwrap();
+    assert!(crate::trash_command::revalidate_directory_binding(&row.row, &cancel).is_err());
+    assert!(
+        row.row
+            .revalidate_native_binding(&cancel, sweepx_core::junk::scan_limits())
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(original.join("payload")).unwrap(),
+        b"reviewed payload"
+    );
+    assert_eq!(fs::read(source.join("replacement")).unwrap(), b"preserve");
+    cancel.cancel();
+    assert!(
+        sweepx_platform::windows::permanent::validate_selected_directory(entry, &cancel).is_err()
+    );
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_readonly_binding_refuses_a_linked_scan_root_and_preserves_its_target() {
+    use std::os::windows::process::CommandExt;
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (owner, mut provider, row, bin) = fixture();
+    let retained = bin.path().join("retained-scan-root");
+    fs::rename(owner.path(), &retained).unwrap();
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(owner.path())
+        .arg(&retained)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        crate::trash_command::revalidate_directory_binding(&row.row, &CancellationToken::new())
+            .is_err()
+    );
+    assert!(
+        row.row
+            .revalidate_native_binding(&CancellationToken::new(), sweepx_core::junk::scan_limits())
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(retained.join("target/payload")).unwrap(),
+        b"reviewed payload"
+    );
+    // Remove only the controlled junction itself; the independently retained target survives.
+    fs::remove_dir(owner.path()).unwrap();
+    assert_eq!(
+        fs::read(retained.join("target/payload")).unwrap(),
+        b"reviewed payload"
+    );
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "isolated native preflight timing diagnostic; run in release with --nocapture"]
+fn native_preflight_wide_parent_timing_diagnostic() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (owner, mut provider, row, _bin) = fixture();
+    for index in 0..8000 {
+        fs::write(owner.path().join(format!("sibling-{index:05}")), []).unwrap();
+    }
+    let entry = row.row.candidate.source_entry.as_ref().unwrap();
+    let cancel = CancellationToken::new();
+    let before = ordinary_native_object_count(owner.path());
+    for repetition in 0..3 {
+        let started = Instant::now();
+        row.row
+            .revalidate_native_binding(&cancel, sweepx_core::junk::scan_limits())
+            .unwrap();
+        let streaming = started.elapsed();
+        let started = Instant::now();
+        sweepx_platform::windows::permanent::validate_selected_directory(entry, &cancel).unwrap();
+        let native = started.elapsed();
+        assert_eq!(ordinary_native_object_count(owner.path()), before);
+        assert_eq!(
+            fs::read(row.row.observed_native_path().unwrap().join("payload")).unwrap(),
+            b"reviewed payload"
+        );
+        eprintln!(
+            "preflight repetition={repetition} siblings=8000 streaming_us={} native_us={}",
+            streaming.as_micros(),
+            native.as_micros()
+        );
+    }
+    let source = row.row.observed_native_path().unwrap();
+    for index in 0..3000 {
+        fs::write(source.join(format!("small-file-{index:05}")), []).unwrap();
+    }
+    let expected = ordinary_native_object_count(&source);
+    let started = Instant::now();
+    let removed =
+        sweepx_platform::windows::permanent::remove_selected_directory(entry, &cancel, |_| {})
+            .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(removed, expected);
+    assert!(!source.exists());
+    eprintln!(
+        "direct_delete objects={removed} elapsed_us={} objects_per_second={:.0}",
+        elapsed.as_micros(),
+        removed as f64 / elapsed.as_secs_f64()
+    );
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
 fn native_direct_delete_preserves_external_junction_targets_and_readonly_hardlink_metadata() {
     use std::os::windows::process::CommandExt;
     let _gate = SESSION_FIXTURE_GATE.lock().unwrap();

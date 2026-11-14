@@ -210,7 +210,11 @@ fn open_child(parent: &Held, name: &[u16], directory: bool, deleting: bool) -> i
     Ok(held)
 }
 
-fn source_root(entry: &ScannedEntry, cancel: &CancellationToken) -> io::Result<(Held, u64)> {
+fn source_root(
+    entry: &ScannedEntry,
+    cancel: &CancellationToken,
+    deleting: bool,
+) -> io::Result<(Held, u64)> {
     check_cancel(cancel)?;
     if entry.object_type != ObjectType::Directory
         || !entry.coverage.complete
@@ -231,7 +235,10 @@ fn source_root(entry: &ScannedEntry, cancel: &CancellationToken) -> io::Result<(
         return Err(error("drive root required"));
     };
     let Prefix::Disk(drive) = prefix.kind() else {
-        return Err(error("only local drive roots are supported"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "only local drive roots are supported",
+        ));
     };
     if !matches!(components.next(), Some(Component::RootDir)) {
         return Err(error("absolute drive root required"));
@@ -274,7 +281,10 @@ fn source_root(entry: &ScannedEntry, cancel: &CancellationToken) -> io::Result<(
         return Err(io::Error::last_os_error());
     }
     if String::from_utf16_lossy(&filesystem).trim_end_matches('\0') != "NTFS" {
-        return Err(error("direct deletion currently requires local NTFS"));
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native directory binding currently requires local NTFS",
+        ));
     }
     for (index, name) in names.iter().enumerate() {
         check_cancel(cancel)?;
@@ -282,7 +292,7 @@ fn source_root(entry: &ScannedEntry, cancel: &CancellationToken) -> io::Result<(
             &current,
             name,
             true,
-            index + 1 == names.len() && locator.entry == locator.scan_root,
+            deleting && index + 1 == names.len() && locator.entry == locator.scan_root,
         )?;
         observe(&current, Some(volume), true, false)?;
     }
@@ -299,10 +309,24 @@ fn source_root(entry: &ScannedEntry, cancel: &CancellationToken) -> io::Result<(
         let NativeName::WindowsUtf16(name) = &locator.entry.native_basename else {
             return Err(error("Windows native component required"));
         };
-        current = open_child(&current, name, true, true)?;
+        current = open_child(&current, name, true, deleting)?;
         verify(&current, &locator.entry, volume)?;
     }
     Ok((current, volume))
+}
+
+/// Read-only native validation of a current selected NTFS directory and captured ancestor IDs.
+///
+/// Opens exact components without following links or enumerating siblings, preserving volume,
+/// filesystem, offline/recall and native-identity guards. Requests no DELETE access. All handles
+/// close before returning; this is not execution authority or an atomic pathname mutation.
+/// Only an explicit `Unsupported` filesystem/namespace result permits a caller to use its
+/// existing scanner-based validator; cancellation, changed identities and denial must propagate.
+pub fn validate_selected_directory(
+    entry: &ScannedEntry,
+    cancel: &CancellationToken,
+) -> io::Result<()> {
+    source_root(entry, cancel, false).map(|_| ())
 }
 
 fn next_batch(
@@ -416,7 +440,7 @@ pub fn remove_selected_directory(
     cancel: &CancellationToken,
     progress: impl Fn(u64),
 ) -> io::Result<u64> {
-    let (root, volume) = source_root(entry, cancel)
+    let (root, volume) = source_root(entry, cancel, true)
         .map_err(|cause| io::Error::new(cause.kind(), format!("native source binding: {cause}")))?;
     let mut stack = vec![Frame {
         held: root,

@@ -120,10 +120,9 @@ pub(crate) fn trash_reviewed_with(
     {
         return Err("refresh the native directory observation first".into());
     }
-    // Identity lookup streams parent batches too. Its cumulative work is not retained memory;
-    // a selected child of a very wide Temp parent must remain reachable for revalidation.
-    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
-        .map_err(|error| format!("{}: {}", error.code, error.detail))?;
+    // NTFS reopens captured native components directly; other backends keep bounded streaming
+    // lookup. Neither path treats the display spelling as execution authority.
+    super::revalidate_directory_binding(row, cancel)?;
     if row.candidate.execution_policy == JunkExecutionPolicy::NativeRevalidationRequired {
         sweepx_core::junk::tool_cache::revalidate_for_trash(&row.candidate.rule_id, entry, cancel)?;
     }
@@ -132,8 +131,7 @@ pub(crate) fn trash_reviewed_with(
         // Protected/common roots keep the independent terminal command's stronger confirmation.
         return Err(TrashError::ConfirmationRequired.to_string());
     }
-    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
-        .map_err(|error| format!("{}: {}", error.code, error.detail))?;
+    super::revalidate_directory_binding(row, cancel)?;
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
