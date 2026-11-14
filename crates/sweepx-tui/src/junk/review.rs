@@ -1,4 +1,4 @@
-//! A separate, explicit single-directory decision. Group/all selection never enters this flow.
+//! Explicit whole-directory decisions, including manually selected filtered Temp batches.
 
 use super::*;
 use crossterm::event::KeyEvent;
@@ -8,8 +8,12 @@ use crossterm::event::KeyEvent;
 pub struct JunkTrashReview {
     /// Invocation-local opaque preview identifier, consumed at most once.
     pub operation: u64,
+    /// Explicit irreversible mode, issued with a fresh ID only after it is selected.
+    pub permanent: bool,
     /// Lossless native target spelling for the user's decision, bounded to 4096 UTF-8 bytes.
     pub path: String,
+    /// Remaining explicitly selected native paths; total display bytes are bounded to 1 MiB.
+    pub additional_paths: Vec<String>,
     /// Logical size evidence; unknown and lower-bound values must remain distinct.
     pub bytes: ByteValue,
     /// True when some descendants were not observed; whole-directory selection includes them.
@@ -18,32 +22,60 @@ pub struct JunkTrashReview {
 
 pub(super) struct ReviewView {
     revision: u64,
-    key: String,
-    preview: JunkTrashReview,
+    keys: Vec<String>,
+    pub(super) preview: JunkTrashReview,
     offset: u16,
+    delete_confirmation: String,
 }
 
-pub(super) fn invalidates(event: &JunkEvent) -> bool {
-    matches!(
-        event,
-        JunkEvent::Started { .. }
-            | JunkEvent::Candidate { .. }
-            | JunkEvent::Removed { .. }
-            | JunkEvent::Invalidated { .. }
-    )
+pub(super) fn invalidates(event: &JunkEvent, model: &JunkModel) -> bool {
+    let Some(view) = &model.review else {
+        return false;
+    };
+    match event {
+        JunkEvent::Started { .. } => true,
+        JunkEvent::Candidate { row, .. } => view.keys.iter().any(|key| key == row.key()),
+        JunkEvent::Removed { key, .. } | JunkEvent::Invalidated { key, .. } => {
+            view.keys.contains(key)
+        }
+        _ => false,
+    }
 }
 
 impl JunkModel {
+    pub(super) fn can_offer_permanent(&self, keys: &[String]) -> bool {
+        !keys.is_empty()
+            && keys
+                .iter()
+                .all(|key| self.can_review(key) && self.rows[key].row.allows_permanent_delete())
+    }
+
+    pub(super) fn review_permanent<P: JunkProvider + ?Sized>(
+        &mut self,
+        keys: Vec<String>,
+        provider: &mut P,
+    ) {
+        // Even a normal cleanup preview must acquire a native review binding first; its
+        // display-only selection is never sufficient irreversible execution authority.
+        self.review_many(keys, provider);
+        if self.review.is_some() {
+            self.review_key(
+                KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+                provider,
+            );
+        }
+    }
+
     pub(super) fn dismiss_review<P: JunkProvider + ?Sized>(&mut self, provider: &mut P) {
         if let Some(view) = self.review.take() {
             provider.dismiss_reviewed_trash(view.preview.operation);
         }
     }
 
-    fn can_review(&self, key: &str) -> bool {
+    pub(super) fn can_review(&self, key: &str) -> bool {
         !self.busy
+            && !self.trash_pending.contains(key)
             && !self.rejected
-            && self.trash_pending.is_empty()
             && matches!(
                 self.outcome,
                 Some(JunkOutcome::Complete | JunkOutcome::Partial)
@@ -60,6 +92,42 @@ impl JunkModel {
         key: KeyEvent,
         provider: &mut P,
     ) -> bool {
+        if key.code == KeyCode::Char('p')
+            && self
+                .review
+                .as_ref()
+                .is_some_and(|view| !view.preview.permanent)
+        {
+            let keys = self.review.as_ref().unwrap().keys.clone();
+            if keys
+                .iter()
+                .any(|key| !self.rows[key].row.allows_permanent_delete())
+            {
+                self.diagnostic(
+                    self.text(
+                        "这些目录不支持此直接删除入口",
+                        "Direct deletion is unavailable for this selection",
+                    )
+                    .into(),
+                );
+                return true;
+            }
+            match provider.preview_permanent_delete(&keys) {
+                Ok(preview) if preview.permanent && preview_fits(&preview, keys.len()) => {
+                    let view = self.review.as_mut().unwrap();
+                    view.preview = preview;
+                    view.offset = 0;
+                    view.delete_confirmation.clear();
+                }
+                Ok(preview) => {
+                    provider.dismiss_reviewed_trash(preview.operation);
+                    self.review = None;
+                    self.diagnostic("Invalid direct-delete confirmation".into());
+                }
+                Err(error) => self.diagnostic(error),
+            }
+            return true;
+        }
         if let Some(view) = &mut self.review {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q' | 'c') => self.dismiss_review(provider),
@@ -67,9 +135,39 @@ impl JunkModel {
                 KeyCode::Down => view.offset = view.offset.saturating_add(1),
                 KeyCode::PageUp => view.offset = view.offset.saturating_sub(10),
                 KeyCode::PageDown => view.offset = view.offset.saturating_add(10),
+                KeyCode::Backspace if view.preview.permanent => {
+                    view.delete_confirmation.pop();
+                }
+                KeyCode::Char(character)
+                    if view.preview.permanent && view.delete_confirmation.len() < 6 =>
+                {
+                    let candidate = format!(
+                        "{}{}",
+                        view.delete_confirmation,
+                        character.to_ascii_uppercase()
+                    );
+                    if "DELETE".starts_with(&candidate) {
+                        view.delete_confirmation = candidate;
+                    }
+                }
                 KeyCode::Enter => {
+                    if view.preview.permanent && view.delete_confirmation != "DELETE" {
+                        self.diagnostic(
+                            self.text(
+                                "请输入 DELETE 再确认直接删除",
+                                "Type DELETE before confirming irreversible deletion",
+                            )
+                            .into(),
+                        );
+                        return true;
+                    }
                     let view = self.review.take().unwrap();
-                    if view.revision != self.revision || !self.can_review(&view.key) {
+                    if view.revision != self.revision
+                        || view
+                            .keys
+                            .iter()
+                            .any(|key| !self.can_review(key) || self.trash_pending.contains(key))
+                    {
                         provider.dismiss_reviewed_trash(view.preview.operation);
                         self.diagnostic(
                             self.text("结果已变化，请重新审阅", "Results changed; review again")
@@ -78,7 +176,7 @@ impl JunkModel {
                     } else {
                         match provider.confirm_reviewed_trash(view.preview.operation) {
                             Ok(()) => {
-                                self.trash_pending.insert(view.key);
+                                self.trash_pending.extend(view.keys);
                             }
                             Err(error) => self.diagnostic(error),
                         }
@@ -123,13 +221,53 @@ impl JunkModel {
             );
             return true;
         }
-        match provider.preview_reviewed_trash(&focused) {
-            Ok(preview) if preview.path.len() <= 4096 => {
+        self.review_many(vec![focused], provider);
+        true
+    }
+
+    pub(super) fn review_many<P: JunkProvider + ?Sized>(
+        &mut self,
+        keys: Vec<String>,
+        provider: &mut P,
+    ) {
+        if keys.is_empty()
+            || keys.len() > MAX_REVIEW_SELECTION
+            || keys
+                .iter()
+                .any(|key| !self.can_review(key) || self.trash_pending.contains(key))
+        {
+            self.diagnostic(
+                self.text(
+                    "请重新选择当前可确认的目录",
+                    "Select current reviewable directories",
+                )
+                .into(),
+            );
+            return;
+        }
+        match provider.preview_reviewed_trash_many(&keys) {
+            Ok(preview)
+                if !preview.permanent
+                    && preview.path.len() <= 4096
+                    && preview.additional_paths.len() + 1 == keys.len()
+                    && preview
+                        .additional_paths
+                        .iter()
+                        .all(|path| path.len() <= 4096)
+                    && preview
+                        .additional_paths
+                        .iter()
+                        .fold(preview.path.len(), |size, path| {
+                            size.saturating_add(path.len())
+                        })
+                        <= 1024 * 1024 =>
+            {
                 self.review = Some(ReviewView {
                     revision: self.revision,
-                    key: focused,
+                    keys,
                     preview,
                     offset: 0,
+                    delete_confirmation: String::new(),
                 });
             }
             Ok(preview) => {
@@ -138,25 +276,87 @@ impl JunkModel {
             }
             Err(error) => self.diagnostic(error),
         }
-        true
     }
+}
+
+fn preview_fits(preview: &JunkTrashReview, count: usize) -> bool {
+    preview.path.len() <= 4096
+        && preview.additional_paths.len() + 1 == count
+        && preview
+            .additional_paths
+            .iter()
+            .all(|path| path.len() <= 4096)
+        && preview
+            .additional_paths
+            .iter()
+            .fold(preview.path.len(), |size, path| {
+                size.saturating_add(path.len())
+            })
+            <= 1024 * 1024
 }
 
 pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let view = model.review.as_ref().unwrap();
     let preview = &view.preview;
-    let text = format!("{}\n\n{}\n{}: {}\n\n{}\n{}\n\n{}",
-        model.text("审阅后回收整个目录", "Review whole-directory Trash"),
-        crate::live::sanitize_terminal_text(&preview.path),
+    let paths = std::iter::once(&preview.path)
+        .chain(&preview.additional_paths)
+        .map(|path| crate::live::sanitize_terminal_text(path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = format!(
+        "{} · {} {}\n{}: {}\n\n{}\n{}\n\n{}\n\n{}",
+        if preview.permanent {
+            model.text(
+                "直接删除所选目录（不可恢复）",
+                "Permanently delete selected directories",
+            )
+        } else {
+            model.text("审阅后回收整个目录", "Review whole-directory Trash")
+        },
+        view.keys.len(),
+        model.text("个目录", "directories"),
         model.text("已统计大小", "Observed size"),
         crate::byte_value_label_with_unit(&preview.bytes, model.unit),
-        model.text("目录内所有内容都会移入回收站，包括源码、模型或其他未被识别为垃圾的数据。", "All directory contents will move to Trash, including source, models or other data not classified as junk."),
+        if preview.permanent {
+            model.text("不会进入回收站。所选目录内全部内容将直接删除；中途取消或失败也无法撤销已删除的部分。", "Bypasses Trash. All selected contents are irreversibly deleted; cancellation or failure cannot restore completed removals.")
+        } else {
+            model.text("目录内所有内容都会移入回收站，包括源码、模型或其他未被识别为垃圾的数据。", "All directory contents will move to Trash, including source, models or other data not classified as junk.")
+        },
         if preview.incomplete {
             model.text("部分内容未读完；大小不是完整总量。确认相关任务已停止，且整个目录无需保留。", "Some contents were not read; size is incomplete. Confirm related tasks are stopped and the entire directory is no longer needed.")
         } else {
             model.text("确认相关任务已停止，且整个目录无需保留。逻辑大小不代表实际释放空间。", "Confirm related tasks are stopped and the entire directory is no longer needed. Logical size is not space freed.")
         },
-        model.text("Enter 确认移入回收站 · Esc 取消 · 不永久删除", "Enter confirms Trash · Esc cancels · Never permanently deletes"));
+        if preview.permanent {
+            format!(
+                "{}: [{}]",
+                model.text(
+                    "输入 DELETE 后 Enter 确认 · Esc 取消",
+                    "Type DELETE then Enter · Esc cancels"
+                ),
+                view.delete_confirmation
+            )
+        } else if view
+            .keys
+            .iter()
+            .all(|key| model.rows[key].row.allows_permanent_delete())
+        {
+            model
+                .text(
+                    "Enter 确认回收 · p 改为直接删除 · Esc 取消",
+                    "Enter confirms Trash · p Direct delete · Esc cancels",
+                )
+                .into()
+        } else {
+            model
+                .text(
+                    "Enter 确认回收 · Esc 取消 · 不自动转为直接删除",
+                    "Enter confirms Trash · Esc cancels · No permanent fallback",
+                )
+                .into()
+        },
+        paths
+    );
     frame.render_widget(ratatui::widgets::Clear, frame.area());
     frame.render_widget(
         Paragraph::new(text)
@@ -165,7 +365,11 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .title(model.text("审阅回收", "Reviewed Trash")),
+                    .title(if preview.permanent {
+                        model.text("确认直接删除", "Confirm permanent deletion")
+                    } else {
+                        model.text("审阅回收", "Reviewed Trash")
+                    }),
             ),
         frame.area(),
     );
@@ -258,6 +462,8 @@ mod tests {
             }
             Ok(JunkTrashReview {
                 operation: self.operation.unwrap(),
+                permanent: false,
+                additional_paths: Vec::new(),
                 path: if self.long_path {
                     "x".repeat(4097)
                 } else {

@@ -55,7 +55,7 @@ rule restrictions. npx/pnpm/OSDK/browser site-state inventories keep their dedic
 This action selects the entire Hub cache, not individual shared blobs or revisions; granular
 model/version cleanup still requires cache-aware tooling.
 
-The CLI bridge retains one immutable native row and an auto-refresh pause behind an opaque,
+The CLI bridge retains immutable native rows and an auto-refresh pause behind an opaque,
 one-shot invocation ID. Paths are display-only. Refined/replaced rows, stale revisions,
 invalidations, cancellation, failure and retained-row overflow refuse confirmation. A partial
 terminal revision may supply a fully bound current directory, without claiming complete
@@ -66,17 +66,18 @@ root and recursive coverage, rather than requiring unrelated scan locations to s
 Tool cache revalidation still runs for ordinary cache policies. A partial result does not complete
 missing evidence or prove that an unclassified descendant is disposable.
 
-Confirmation starts one bounded worker using the existing process-wide mutation slot,
-one-result queue, current no-follow directory/ancestor/filesystem/mount validation and OS Trash
+Confirmation enqueues work on a bounded serial worker using the existing process-wide mutation slot,
+bounded reliable results, current no-follow directory/ancestor/filesystem/mount validation and OS Trash
 adapter. It rechecks identity before moving and never falls back to permanent deletion.
 Moving the selected directory does not follow its descendant links. Protected/common roots
 retain the independent `trash` command's stronger restrictions. The existing pathname race
 between final validation and the OS call remains; this is not a new atomic mutation adapter.
-On Windows the existing submission seam now configures `IFileOperation` with explicit
-`FOFX_RECYCLEONDELETE`, no UI, early failure and no connected-element expansion. It does not
-rely on `FOF_ALLOWUNDO`'s best-effort undo contract or fall back to a second operation. COM
-initialization, Shell setup, operation and aborted-state errors propagate. Junction traversal
-and elevation prompts are not enabled. See Microsoft's [operation flag contract](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags).
+On Windows the submission seam invokes only `ITransferSource::RecycleItem` and requires its
+returned recycled object. The previous `IFileOperation::DeleteItem`/`FOFX_RECYCLEONDELETE` path
+could still permanently delete an oversized target and is no longer used. Capacity failures
+preserve the source; advice callbacks supply available progress/cancellation and propagate
+failures without overwrite or encryption-loss prompts. See the [dedicated recycle contract](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itransfersource-recycleitem)
+and [batch cleanup design](junk-batch-cleanup.md).
 Closing or cancelling an unconfirmed preview releases its pause without starting a worker;
 an executing worker retains its own pause/slot until exit. Results remove confirmed moved
 rows, invalidate ancestor totals and retain failures for refresh.
@@ -174,4 +175,7 @@ The separate full-fact scanner mode retains its work cap and accounting contract
 does not provide classification or execution authority, and its failure labels distinguish
 capacity, permission denial, changed identity and timeout. Review-only directory selection
 points to the existing single-directory `v` confirmation rather than suggesting that all
-descendant bytes must first become exact. Group/all selection still cannot opt into that path.
+descendant bytes must first become exact. Ordinary category/group selection still cannot opt in.
+Explicitly filtered Temp rows now support a bounded batch confirmation and serial queue.
+Dedicated Windows recycling and separately confirmed NTFS direct deletion are described in
+[the batch cleanup contract](junk-batch-cleanup.md). Neither changes automatic classification.

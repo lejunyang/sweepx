@@ -11,6 +11,7 @@ use sweepx_i18n::Locale;
 use sweepx_model::IdentityEvidence;
 use sweepx_model::{NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
 
+pub(crate) mod progress;
 pub(crate) mod reviewed;
 #[cfg(windows)]
 mod windows_recycle;
@@ -509,6 +510,7 @@ impl TrashCandidate {
 /// hard-cancelled; callers must not claim cancellation proves that a move did not happen.
 /// Some macOS versions omit Finder's Put Back action; recovery by moving out of Trash remains.
 fn move_to_system_trash(path: &Path) -> Result<(), trash::Error> {
+    progress::phase("system");
     #[cfg(windows)]
     {
         windows_recycle::recycle(path)

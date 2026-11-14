@@ -25,6 +25,7 @@ enum Location {
     Owners(String),
     Items(String, String),
     Children(String),
+    Search,
 }
 
 struct Node {
@@ -47,6 +48,10 @@ pub(super) struct GroupedView {
     cursor: usize,
     pub(super) preview: Option<(u64, Vec<String>)>,
     preview_offset: u16,
+    query: String,
+    editing: bool,
+    before_edit: String,
+    before_search: Option<(Location, usize)>,
 }
 
 impl GroupedView {
@@ -250,12 +255,34 @@ impl JunkModel {
                     || self.text("候选已移除", "Candidate removed").into(),
                     |row| row.row.path().into(),
                 ),
+                Location::Search => format!("{}: {}", self.text("筛选", "Filter"), view.query),
             };
             let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
             for key in self.rows.keys() {
                 let outer = &top[key];
                 let group = groups.get(outer).unwrap_or(&fallback);
                 let (id, label, next, candidate) = match &view.location {
+                    Location::Search
+                        if view.query.split_whitespace().any(|term| {
+                            self.rows[key]
+                                .row
+                                .path()
+                                .to_lowercase()
+                                .contains(&term.to_lowercase())
+                                || self.rows[key]
+                                    .row
+                                    .rule()
+                                    .to_lowercase()
+                                    .contains(&term.to_lowercase())
+                        }) =>
+                    {
+                        (
+                            key.clone(),
+                            self.rows[key].row.path().into(),
+                            Location::Children(key.clone()),
+                            Some(key.clone()),
+                        )
+                    }
                     Location::Categories => (
                         group.category.clone(),
                         group.category_label.clone(),
@@ -338,7 +365,9 @@ impl JunkModel {
                         node
                     })
                     .collect();
-            if !view.nodes.is_empty() || matches!(view.location, Location::Categories) {
+            if !view.nodes.is_empty()
+                || matches!(view.location, Location::Categories | Location::Search)
+            {
                 break;
             }
             // A freshly completed outer candidate can absorb the source/category the user
@@ -545,6 +574,13 @@ impl JunkModel {
                     let view = self.grouped.as_mut().unwrap();
                     view.preview_offset = view.preview_offset.saturating_add(10);
                 }
+                KeyCode::Char('p') => {
+                    let (revision, keys) = self.grouped.as_ref().unwrap().preview.as_ref().unwrap();
+                    if *revision == self.revision && self.can_offer_permanent(keys) {
+                        let (_, keys) = self.grouped.as_mut().unwrap().preview.take().unwrap();
+                        self.review_permanent(keys, provider);
+                    }
+                }
                 KeyCode::Enter => {
                     let (revision, keys) = self.grouped.as_mut().unwrap().preview.take().unwrap();
                     if revision != self.revision
@@ -560,7 +596,7 @@ impl JunkModel {
                         );
                     } else {
                         match provider.trash(&keys) {
-                            Ok(()) => self.trash_pending = keys.into_iter().collect(),
+                            Ok(()) => self.trash_pending.extend(keys),
                             Err(error) => self.diagnostic(error),
                         }
                     }
@@ -586,6 +622,19 @@ impl JunkModel {
                 .min(view.nodes.len().saturating_sub(1));
             }
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('q') => {
+                if matches!(self.grouped.as_ref().unwrap().location, Location::Search) {
+                    let view = self.grouped.as_mut().unwrap();
+                    view.query.clear();
+                    let (location, cursor) = view
+                        .before_search
+                        .take()
+                        .unwrap_or((Location::Categories, 0));
+                    view.location = location;
+                    view.cursor = cursor;
+                    self.marked.clear();
+                    self.rebuild_groups();
+                    return true;
+                }
                 let view = self.grouped.as_mut().unwrap();
                 if let Some((location, cursor)) = view.stack.pop() {
                     view.location = location;
@@ -632,6 +681,10 @@ impl JunkModel {
                 self.rebuild_groups();
             }
             KeyCode::Char(' ') => {
+                if matches!(self.grouped.as_ref().unwrap().location, Location::Search) {
+                    self.select_filtered(self.grouped.as_ref().unwrap().focused_keys(), true);
+                    return true;
+                }
                 self.group_select_or_check(self.grouped.as_ref().unwrap().focused_keys(), provider)
             }
             KeyCode::Char('a') => {
@@ -643,6 +696,10 @@ impl JunkModel {
                     .iter()
                     .flat_map(|node| node.keys.clone())
                     .collect();
+                if matches!(self.grouped.as_ref().unwrap().location, Location::Search) {
+                    self.select_filtered(keys, false);
+                    return true;
+                }
                 let view = self.grouped.as_ref().unwrap();
                 if !keys.iter().any(|key| self.eligible(key))
                     || !keys
@@ -655,6 +712,23 @@ impl JunkModel {
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 let keys = self.chosen();
+                let filtered_batch =
+                    matches!(self.grouped.as_ref().unwrap().location, Location::Search)
+                        && keys.iter().all(|key| {
+                            self.eligible(key)
+                                || (self.can_review(key)
+                                    && self.rows[key].row.allows_batch_review())
+                        });
+                if filtered_batch
+                    || keys.iter().any(|key| {
+                        self.rows
+                            .get(key)
+                            .is_some_and(|row| row.row.allows_batch_review())
+                    })
+                {
+                    self.review_many(keys, provider);
+                    return true;
+                }
                 let eligible: Vec<_> = keys
                     .iter()
                     .filter(|key| self.eligible(key))
@@ -681,10 +755,7 @@ impl JunkModel {
                     );
                     return true;
                 }
-                if eligible.is_empty()
-                    || eligible.len() > MAX_SELECTION
-                    || !self.trash_pending.is_empty()
-                {
+                if eligible.is_empty() || eligible.len() > MAX_SELECTION {
                     self.diagnostic(self.selection_message(&keys).into());
                 } else {
                     self.grouped.as_mut().unwrap().preview_offset = 0;
@@ -697,6 +768,109 @@ impl JunkModel {
             _ => return false,
         }
         true
+    }
+}
+
+impl JunkModel {
+    pub(super) fn search_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        if self.review.is_some() || self.inspection_text.is_some() || self.coverage_cursor.is_some()
+        {
+            return false;
+        }
+        let Some(view) = &mut self.grouped else {
+            return false;
+        };
+        if !view.editing {
+            if key.code != KeyCode::Char('/') || view.preview.is_some() {
+                return false;
+            }
+            if view.before_search.is_none() {
+                view.before_search = Some((view.location.clone(), view.cursor));
+            }
+            view.before_edit = view.query.clone();
+            view.editing = true;
+            view.location = Location::Search;
+        } else {
+            match key.code {
+                KeyCode::Esc => {
+                    view.query = view.before_edit.clone();
+                    view.editing = false;
+                }
+                KeyCode::Enter => {
+                    view.editing = false;
+                }
+                KeyCode::Backspace => {
+                    view.query.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    view.query.clear()
+                }
+                KeyCode::Char(character)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && view.query.len() + character.len_utf8() <= 256 =>
+                {
+                    view.query.push(character);
+                }
+                _ => {}
+            }
+            if view.query.is_empty() && !view.editing {
+                let (location, cursor) = view
+                    .before_search
+                    .take()
+                    .unwrap_or((Location::Categories, 0));
+                view.location = location;
+                view.cursor = cursor;
+            }
+        }
+        view.cursor = 0;
+        // Query changes never keep invisible selections in a future deletion preview.
+        self.marked.clear();
+        self.rebuild_groups();
+        true
+    }
+
+    fn select_filtered(&mut self, keys: Vec<String>, toggle: bool) {
+        let keys: Vec<_> = keys
+            .into_iter()
+            .filter(|key| {
+                !self.trash_pending.contains(key)
+                    && (self.eligible(key)
+                        || (self.can_review(key) && self.rows[key].row.allows_batch_review()))
+            })
+            .collect();
+        if keys.is_empty() {
+            self.diagnostic(
+                self.text("没有当前可确认的匹配项", "No current selectable matches")
+                    .into(),
+            );
+            return;
+        }
+        let mut selected = self.marked.clone();
+        for key in keys {
+            if toggle && selected.contains(&key) {
+                selected.remove(&key);
+            } else {
+                selected.insert(key);
+            }
+        }
+        let view = self.grouped.as_ref().unwrap();
+        let selected: BTreeSet<_> = roots(&selected.into_iter().collect::<Vec<_>>(), &view.parents)
+            .into_iter()
+            .cloned()
+            .collect();
+        if selected.len() > MAX_REVIEW_SELECTION {
+            self.diagnostic(
+                self.text(
+                    "每批最多 4096 个目录，请缩小筛选范围",
+                    "Select at most 4096 directories; narrow the filter",
+                )
+                .into(),
+            );
+            return;
+        }
+        self.marked = selected;
     }
 }
 
@@ -722,7 +896,12 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     frame.render_widget(
         Paragraph::new(format!(
             "{mode} · {} · {} {} · {} {} ({selected_size}) · {} {}\n{}\n{} {} · {}",
-            if !model.busy
+            if !model.trash_pending.is_empty() {
+                model.text(
+                    "清理中（可以继续浏览）",
+                    "Cleaning; browsing remains available",
+                )
+            } else if !model.busy
                 && model.outcome == Some(JunkOutcome::Complete)
                 && model.affected.is_some()
             {
@@ -750,7 +929,13 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             crate::live::sanitize_terminal_text(breadcrumb),
             model.text("已观察", "observed"),
             model.progress.map_or_else(|| "—".into(), |v| v.to_string()),
-            crate::live::sanitize_terminal_text(if model.busy { &model.path } else { &coverage })
+            crate::live::sanitize_terminal_text(if !model.cleanup_status.is_empty() {
+                &model.cleanup_status
+            } else if model.busy {
+                &model.path
+            } else {
+                &coverage
+            })
         ))
         .block(Block::default().borders(Borders::ALL)),
         header,
@@ -766,7 +951,16 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             .iter()
             .filter(|key| effectively_selected(model, view, key))
             .count();
-        let eligible = node.keys.iter().filter(|key| model.eligible(key)).count();
+        let eligible = node
+            .keys
+            .iter()
+            .filter(|key| {
+                model.eligible(key)
+                    || (matches!(view.location, Location::Search)
+                        && model.can_review(key)
+                        && model.rows[*key].row.allows_batch_review())
+            })
+            .count();
         let check = if selected == 0 {
             "☐"
         } else if roots(&node.keys, &view.parents)
@@ -805,7 +999,11 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         "",
         model.text("分类 / 应用 / 清理项", "Category / application / item"),
         model.text("大小", "Size"),
-        model.text("项目 / 可清理 / 已选", "Items / cleanable / selected"),
+        if matches!(view.location, Location::Search) {
+            model.text("项目 / 可确认 / 已选", "Items / selectable / selected")
+        } else {
+            model.text("项目 / 可清理 / 已选", "Items / cleanable / selected")
+        },
     ]))
     .row_highlight_style(Style::default().bg(Color::DarkGray))
     .block(Block::default().borders(Borders::ALL));
@@ -857,7 +1055,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         .block(Block::default().borders(Borders::ALL)),
         detail,
     );
-    frame.render_widget(Paragraph::new(model.text("Enter 展开 · Space 选择 · d 清理预览 · v 审阅整个目录 · i 文件详情\n↑↓ 移动 · Esc 返回 · a 选当前层 · u 清空 · e 范围 · f 更新 · r/R 刷新 · c 暂停 · q 退出", "Enter Open · Space Select · d Preview Trash · v Review directory · i Files\n↑↓ Move · Esc Back · a Select level · u Clear · e Coverage · f Update · r/R Refresh · c Pause · q Quit")).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL)), help);
+    frame.render_widget(Paragraph::new(if view.editing { model.text("搜索：空格分隔的词匹配任意一个，例如 omem- omy-\nEnter 应用 · Esc 取消编辑 · Backspace 删除字符 · Ctrl-U 清空", "Search: space-separated terms match any, e.g. omem- omy-\nEnter Apply · Esc Cancel editing · Backspace Erase · Ctrl-U Clear") } else { model.text("Enter 展开 · Space 选择 · d 清理预览 · v 审阅整个目录 · i 文件详情\n/ 搜索筛选 · a 全选匹配项 · u 清空 · Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 暂停 · q 退出", "Enter Open · Space Select · d Preview Trash · v Review directory · i Files\n/ Search · a Select matches · u Clear · Esc Back/Clear filter · f Update · r/R Refresh · c Pause · q Quit") }).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL)), help);
     if let Some((_, keys)) = &view.preview {
         let size =
             crate::byte_value_label_with_unit(&total(model, keys, &view.parents), model.unit);
@@ -865,10 +1063,17 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             "{} · {} · {size}\n{}\n\n",
             model.text("清理预览", "Cleanup preview"),
             keys.len(),
-            model.text(
-                "Enter 确认移入回收站 · Esc 取消",
-                "Enter confirms Trash · Esc cancels"
-            )
+            if model.can_offer_permanent(keys) {
+                model.text(
+                    "Enter 确认移入回收站 · p 直接删除 · Esc 取消",
+                    "Enter confirms Trash · p Direct deletion · Esc cancels",
+                )
+            } else {
+                model.text(
+                    "Enter 确认移入回收站 · Esc 取消",
+                    "Enter confirms Trash · Esc cancels",
+                )
+            }
         );
         for key in keys {
             if let Some(row) = model.rows.get(key) {
@@ -979,6 +1184,15 @@ mod tests {
         fn report_allows_trash(&self) -> bool {
             self.allowed
         }
+        fn allows_reviewed_trash(&self) -> bool {
+            matches!(self.owner.as_str(), "Temp" | "Cache")
+        }
+        fn allows_batch_review(&self) -> bool {
+            self.owner == "Temp"
+        }
+        fn allows_permanent_delete(&self) -> bool {
+            matches!(self.owner.as_str(), "Temp" | "Cache")
+        }
         fn retained_bytes(&self) -> usize {
             1024
         }
@@ -1038,6 +1252,8 @@ mod tests {
     struct Provider {
         trashed: Vec<String>,
         refreshed: Vec<Vec<String>>,
+        reviewed: Vec<Vec<String>>,
+        confirmed: Vec<u64>,
     }
     impl JunkProvider for Provider {
         fn poll(&mut self) -> Option<JunkEvent> {
@@ -1053,10 +1269,280 @@ mod tests {
             self.trashed.extend_from_slice(keys);
             Ok(())
         }
+        fn preview_reviewed_trash_many(
+            &mut self,
+            keys: &[String],
+        ) -> Result<JunkTrashReview, String> {
+            self.reviewed.push(keys.to_vec());
+            Ok(JunkTrashReview {
+                operation: self.reviewed.len() as u64,
+                permanent: false,
+                path: format!("/native/{}", keys[0]),
+                additional_paths: keys[1..]
+                    .iter()
+                    .map(|key| format!("/native/{key}"))
+                    .collect(),
+                bytes: known(20),
+                incomplete: true,
+            })
+        }
+        fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
+            self.confirmed.push(operation);
+            Ok(())
+        }
+        fn preview_permanent_delete(&mut self, keys: &[String]) -> Result<JunkTrashReview, String> {
+            let mut preview = self.preview_reviewed_trash_many(keys)?;
+            preview.permanent = true;
+            Ok(preview)
+        }
         fn close(&mut self) {}
     }
     fn press(model: &mut JunkModel, provider: &mut Provider, code: KeyCode) {
         assert!(model.grouped_key(&mut KeyEvent::new(code, KeyModifiers::NONE), provider));
+    }
+    fn search(model: &mut JunkModel, query: &str) {
+        for code in std::iter::once(KeyCode::Char('/'))
+            .chain(query.chars().map(KeyCode::Char))
+            .chain(std::iter::once(KeyCode::Enter))
+        {
+            assert!(model.search_key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+    }
+
+    #[test]
+    fn search_selects_only_current_matches_and_confirms_temporary_directories_once() {
+        let mut model = model();
+        let mut provider = Provider::default();
+        for key in ["omem-a", "omy-b", "keep-c", "omem-history"] {
+            add(&mut model, key, &[], "Temp", known(10), false);
+        }
+        model.rows.get_mut("omem-history").unwrap().current = false;
+        model.rows.get_mut("omem-history").unwrap().historical = true;
+        model.marked.insert("keep-c".into());
+        search(&mut model, "OMEM- omy-");
+        assert!(
+            model.marked.is_empty(),
+            "search must clear invisible selections"
+        );
+        assert_eq!(model.grouped.as_ref().unwrap().nodes.len(), 3);
+        press(&mut model, &mut provider, KeyCode::Char('a'));
+        assert_eq!(
+            model.marked,
+            BTreeSet::from(["omem-a".into(), "omy-b".into()])
+        );
+        assert!(
+            provider.refreshed.is_empty(),
+            "filtering and selection must not rescan"
+        );
+        press(&mut model, &mut provider, KeyCode::Char('d'));
+        assert_eq!(provider.reviewed, [vec!["omem-a", "omy-b"]]);
+        assert!(provider.confirmed.is_empty() && provider.trashed.is_empty());
+        assert!(model.review_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut provider
+        ));
+        assert_eq!(provider.confirmed, [1]);
+        assert_eq!(model.trash_pending.len(), 2);
+        assert!(
+            provider.trashed.is_empty(),
+            "explicit user data must not enter automatic junk Trash"
+        );
+    }
+
+    #[test]
+    fn search_is_bounded_handles_unicode_and_restores_navigation_without_hidden_selection() {
+        let mut model = model();
+        add(&mut model, "omem-项目", &[], "Temp", known(10), false);
+        search(&mut model, "项目");
+        assert_eq!(model.grouped.as_ref().unwrap().nodes.len(), 1);
+        let mut provider = Provider::default();
+        press(&mut model, &mut provider, KeyCode::Char('a'));
+        assert_eq!(model.marked.len(), 1);
+        press(&mut model, &mut provider, KeyCode::Esc);
+        assert!(model.marked.is_empty());
+        assert!(matches!(
+            model.grouped.as_ref().unwrap().location,
+            Location::Categories
+        ));
+        search(&mut model, &"项".repeat(200));
+        assert!(model.grouped.as_ref().unwrap().query.len() <= 256);
+        assert!(provider.reviewed.is_empty() && provider.refreshed.is_empty());
+    }
+
+    #[test]
+    fn filtered_temp_batch_exceeds_ordinary_selection_bound_with_one_visible_confirmation() {
+        let mut model = model();
+        for n in 0..300 {
+            add(
+                &mut model,
+                &format!("omem-{n}"),
+                &[],
+                "Temp",
+                known(10),
+                false,
+            );
+        }
+        let mut provider = Provider::default();
+        search(&mut model, "omem-");
+        press(&mut model, &mut provider, KeyCode::Char('a'));
+        assert_eq!(model.marked.len(), 300);
+        press(&mut model, &mut provider, KeyCode::Char('d'));
+        assert_eq!(provider.reviewed.len(), 1);
+        assert_eq!(provider.reviewed[0].len(), 300);
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| render_junk(frame, &model)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("300 directories"));
+        assert!(
+            screen.contains("Enter confirms Trash"),
+            "confirmation must precede a long path list"
+        );
+        assert!(provider.refreshed.is_empty());
+    }
+
+    #[test]
+    fn ordinary_cleanup_preview_switches_only_reviewable_directories_to_permanent_mode() {
+        for owner in ["Cache", "Rust"] {
+            let mut model = model();
+            let mut provider = Provider::default();
+            add(&mut model, "selected", &[], owner, known(10), true);
+            press(&mut model, &mut provider, KeyCode::Char('a'));
+            press(&mut model, &mut provider, KeyCode::Char('d'));
+            assert!(model.grouped.as_ref().unwrap().preview.is_some());
+            press(&mut model, &mut provider, KeyCode::Char('p'));
+            if owner == "Cache" {
+                assert!(model.grouped.as_ref().unwrap().preview.is_none());
+                assert!(model.review.as_ref().unwrap().preview.permanent);
+                assert_eq!(provider.reviewed, [vec!["selected"], vec!["selected"]]);
+                model.review_key(
+                    KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                    &mut provider,
+                );
+            } else {
+                assert!(model.grouped.as_ref().unwrap().preview.is_some());
+                assert!(model.review.is_none());
+                assert!(provider.reviewed.is_empty());
+            }
+            assert!(provider.confirmed.is_empty());
+            assert!(provider.trashed.is_empty());
+        }
+    }
+
+    #[test]
+    fn permanent_mode_requires_explicit_switch_and_typed_confirmation_for_the_same_batch() {
+        let mut model = model();
+        add(&mut model, "omem-a", &[], "Temp", known(10), false);
+        let mut provider = Provider::default();
+        search(&mut model, "omem-");
+        press(&mut model, &mut provider, KeyCode::Char('a'));
+        press(&mut model, &mut provider, KeyCode::Char('d'));
+        assert!(!model.review.as_ref().unwrap().preview.permanent);
+        assert!(model.review_key(
+            KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+            &mut provider
+        ));
+        assert!(model.review.as_ref().unwrap().preview.permanent);
+        assert!(model.review_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut provider
+        ));
+        assert!(provider.confirmed.is_empty());
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 26)).unwrap();
+        terminal.draw(|frame| render_junk(frame, &model)).unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(screen.contains("Permanently delete"));
+        assert!(screen.contains("Bypasses Trash"));
+        assert!(screen.contains("Type DELETE"));
+        for character in "DELETE".chars() {
+            model.review_key(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &mut provider,
+            );
+        }
+        assert!(
+            provider.confirmed.is_empty(),
+            "typing alone must not execute"
+        );
+        model.review_key(
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut provider,
+        );
+        assert_eq!(
+            provider.confirmed,
+            [2],
+            "the original recycle operation ID must not be reused"
+        );
+        assert!(provider.trashed.is_empty());
+    }
+
+    #[test]
+    fn cleanup_progress_and_unrelated_results_do_not_cancel_another_directory_preview() {
+        let mut model = model();
+        for key in ["omem-a", "omy-b"] {
+            add(&mut model, key, &[], "Temp", known(10), false);
+        }
+        model.trash_pending.insert("omem-a".into());
+        model.apply(JunkEvent::TrashProgress {
+            completed: 0,
+            total: 2,
+            path: "omem-a".into(),
+            phase: "system",
+            elapsed_seconds: 9,
+            system_work: Some((2, 5)),
+        });
+        assert!(model.cleanup_status.contains("2/5 system work units"));
+        let mut provider = Provider::default();
+        model.review_many(vec!["omy-b".into()], &mut provider);
+        assert!(model.review.is_some());
+        assert!(!super::super::review::invalidates(
+            &JunkEvent::Removed {
+                revision: 0,
+                key: "omem-a".into()
+            },
+            &model
+        ));
+        assert!(super::super::review::invalidates(
+            &JunkEvent::Invalidated {
+                revision: 0,
+                key: "omy-b".into()
+            },
+            &model
+        ));
+        model.apply(JunkEvent::TrashResult {
+            key: "omem-a".into(),
+            error: None,
+        });
+        assert!(model.cleanup_status.is_empty());
+        assert!(model.review.is_some());
+    }
+
+    #[test]
+    fn another_ordinary_cleanup_confirmation_retains_the_already_pending_targets() {
+        let mut model = model();
+        add(&mut model, "first", &[], "cache", known(10), true);
+        add(&mut model, "second", &[], "cache", known(20), true);
+        model.trash_pending.insert("first".into());
+        model.marked.insert("second".into());
+        let mut provider = Provider::default();
+        press(&mut model, &mut provider, KeyCode::Char('d'));
+        press(&mut model, &mut provider, KeyCode::Enter);
+        assert_eq!(provider.trashed, ["second"]);
+        assert_eq!(
+            model.trash_pending,
+            BTreeSet::from(["first".into(), "second".into()])
+        );
     }
     #[test]
     fn hierarchy_counts_native_outer_candidates_once_and_separates_same_project_names() {

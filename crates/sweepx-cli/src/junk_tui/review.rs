@@ -1,74 +1,159 @@
-//! A single provider-owned snapshot and scan pause behind an explicit review confirmation.
-
+//! Explicit directory selection, native snapshots and one confirmation for a bounded batch.
 use super::*;
+use sweepx_model::{DecimalU128, EvidenceValue, ReasonCode};
 use sweepx_tui::junk::JunkTrashReview;
 
 pub(super) struct PendingReview {
     pub(super) operation: u64,
-    row: Arc<Row>,
+    rows: Vec<Arc<Row>>,
     pause: JunkAutoRefreshPause,
+    permanent: bool,
 }
 
 impl Provider {
     pub(super) fn prepare_review(&mut self, key: &str) -> Result<JunkTrashReview, String> {
-        if self.busy || !self.review_ready || self.mutation_busy() || !self.pending.is_empty() {
+        self.prepare_reviews(&[key.to_owned()])
+    }
+
+    pub(super) fn prepare_reviews(&mut self, keys: &[String]) -> Result<JunkTrashReview, String> {
+        self.prepare_reviews_mode(keys, false)
+    }
+
+    pub(super) fn prepare_reviews_mode(
+        &mut self,
+        keys: &[String],
+        permanent: bool,
+    ) -> Result<JunkTrashReview, String> {
+        if self.busy || !self.review_ready || !self.pending.is_empty() {
             return Err("finish the current check before reviewing a directory".into());
         }
-        let row = self.rows.get(key).ok_or("unknown candidate")?;
-        if !row.current
-            || row.preview
-            || row.revision != self.revision
-            || self.historical.contains(key)
-            || !row.allows_reviewed_trash()
+        if keys.is_empty()
+            || keys.len() > cleanup::MAX_QUEUED
+            || keys.iter().collect::<BTreeSet<_>>().len() != keys.len()
         {
-            return Err(
-                "refresh this native directory or use its dedicated cleanup workflow".into(),
-            );
+            return Err("select 1..4096 distinct native directories".into());
         }
-        let source = row
-            .row
-            .candidate
-            .source_entry
-            .as_ref()
-            .ok_or("native directory unavailable")?;
-        // Pure reconstruction of captured native data; no filesystem work on the UI thread.
-        let path =
-            crate::trash_command::path_from_live_locator(source).map_err(|e| e.to_string())?;
-        let path = path
-            .to_str()
-            .filter(|path| path.len() <= 4096)
-            .ok_or("review requires a lossless path within the display budget")?
-            .to_string();
+        if self.review_preview.as_ref().is_some_and(|previous| {
+            !permanent
+                || previous.permanent
+                || previous.rows.iter().map(|row| &row.key).ne(keys.iter())
+        }) {
+            return Err("dismiss the previous confirmation first".into());
+        }
+        let rows = keys
+            .iter()
+            .map(|key| {
+                self.rows
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| "unknown candidate".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut paths = Vec::with_capacity(rows.len());
+        let mut size = 0u128;
+        let mut known = false;
+        let mut incomplete = false;
+        let mut path_bytes = 0usize;
+        for row in &rows {
+            if !row.current
+                || row.preview
+                || row.revision != self.revision
+                || self.historical.contains(&row.key)
+                || !row.allows_reviewed_trash()
+                || self.cleanup_overlaps(row)
+                || (permanent && !row.allows_permanent_delete())
+                || (rows.len() > 1
+                    && !row.allows_batch_review()
+                    && !(row.report_allows_trash() && row.complete()))
+            {
+                return Err(
+                    "refresh this native directory or use its dedicated cleanup workflow".into(),
+                );
+            }
+            let source = row
+                .row
+                .candidate
+                .source_entry
+                .as_ref()
+                .ok_or("native directory unavailable")?;
+            // Pure native-locator reconstruction. UI paths and search terms never authorize IO.
+            let native = crate::trash_command::path_from_live_locator(source)
+                .map_err(|error| error.to_string())?;
+            let spelling = native
+                .to_str()
+                .filter(|path| path.len() <= 4096)
+                .ok_or("review requires a bounded lossless path")?
+                .to_owned();
+            path_bytes = path_bytes.saturating_add(spelling.len());
+            if path_bytes > 1024 * 1024 {
+                return Err("review paths exceed 1 MiB; select a smaller batch".into());
+            }
+            paths.push((native, spelling));
+            incomplete |= !row.complete();
+            match row.row.logical_bytes() {
+                EvidenceValue::Known { value } | EvidenceValue::LowerBound { value, .. } => {
+                    size = size.checked_add(value.0).ok_or("logical size overflow")?;
+                    known = true;
+                    incomplete |= !matches!(row.row.logical_bytes(), EvidenceValue::Known { .. });
+                }
+                _ => incomplete = true,
+            }
+        }
+        // Adjacent sorted native paths detect all ancestor overlap without quadratic work.
+        let mut native_paths = paths.iter().map(|(path, _)| path).collect::<Vec<_>>();
+        native_paths.sort();
+        if native_paths
+            .windows(2)
+            .any(|pair| pair[1].starts_with(pair[0]))
+        {
+            return Err("selection overlaps; select parents or their children".into());
+        }
         let operation = self
             .review_operation
             .checked_add(1)
             .ok_or("review operation limit")?;
-        let pause = self
-            .session
-            .suspend_auto_refresh()
-            .map_err(|e| e.to_string())?;
+        // Preserve scan admission while issuing a new one-shot mode ID. An old recycle
+        // confirmation must never authorize the newly selected permanent operation.
+        let pause = if let Some(previous) = self.review_preview.take() {
+            previous.pause
+        } else {
+            self.session
+                .suspend_auto_refresh()
+                .map_err(|error| error.to_string())?
+        };
+        let mut paths = paths.into_iter().map(|(_, spelling)| spelling);
         let preview = JunkTrashReview {
             operation,
-            path,
-            bytes: row.row.logical_bytes().clone(),
-            incomplete: !row.row.complete(),
+            permanent,
+            path: paths.next().expect("nonempty review"),
+            additional_paths: paths.collect(),
+            bytes: if !known {
+                EvidenceValue::Unknown {
+                    reason: ReasonCode::IncompleteStreamCoverage,
+                }
+            } else if incomplete {
+                EvidenceValue::LowerBound {
+                    value: DecimalU128::new(size),
+                    reason: ReasonCode::IncompleteStreamCoverage,
+                }
+            } else {
+                EvidenceValue::Known {
+                    value: DecimalU128::new(size),
+                }
+            },
+            incomplete,
         };
         self.review_preview = Some(PendingReview {
             operation,
-            row: Arc::clone(row),
+            rows,
             pause,
+            permanent,
         });
         self.review_operation = operation;
         Ok(preview)
     }
 
-    pub(super) fn confirm_review_with(
-        &mut self,
-        operation: u64,
-        execute: impl FnOnce(&JunkSessionCandidate, &CancellationToken) -> Result<(), String>
-        + Send
-        + 'static,
-    ) -> Result<(), String> {
+    fn take_review(&mut self, operation: u64) -> Result<PendingReview, String> {
         if !self
             .review_preview
             .as_ref()
@@ -77,48 +162,63 @@ impl Provider {
             return Err("review preview expired".into());
         }
         let preview = self.review_preview.take().unwrap();
-        let row = preview.row;
-        // Compare the retained object, not just a reusable presentation key. A refinement or
-        // replacement in the same revision invalidates this one-shot decision as well.
         if self.busy
             || !self.review_ready
-            || self.mutation_busy()
             || !self.pending.is_empty()
-            || row.revision != self.revision
-            || !row.current
-            || row.preview
-            || self.historical.contains(&row.key)
-            || !row.allows_reviewed_trash()
-            || !self
-                .rows
-                .get(&row.key)
-                .is_some_and(|current| Arc::ptr_eq(current, &row))
-        {
-            return Err("directory observation changed; review again".into());
-        }
-        let permit = mutation_permit()?;
-        let pause = preview.pause;
-        let native_pause = pause.clone();
-        let (sender, receiver) = sync_channel(1);
-        self.trash_cancel = CancellationToken::new();
-        let cancel = self.trash_cancel.clone();
-        std::thread::Builder::new()
-            .name("sweepx-reviewed-trash".into())
-            .spawn(move || {
-                let _permit = permit;
-                let _pause = native_pause;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if cancel.is_cancelled() {
-                        return Err("cancelled".into());
-                    }
-                    execute(&row.row, &cancel)
-                }))
-                .unwrap_or_else(|_| Err("Trash worker panicked; outcome unknown".into()));
-                let _ = sender.send((row.key.clone(), result));
+            || preview.rows.iter().any(|row| {
+                row.revision != self.revision
+                    || !row.current
+                    || row.preview
+                    || self.historical.contains(&row.key)
+                    || !row.allows_reviewed_trash()
+                    || (preview.permanent && !row.allows_permanent_delete())
+                    || self.cleanup_overlaps(row)
+                    || !self
+                        .rows
+                        .get(&row.key)
+                        .is_some_and(|current| Arc::ptr_eq(current, row))
             })
-            .map_err(|e| e.to_string())?;
-        self.trash = Some(receiver);
-        self.auto_pause = Some(pause);
-        Ok(())
+        {
+            return Err("directory observation changed; confirm a fresh preview".into());
+        }
+        Ok(preview)
+    }
+
+    pub(super) fn confirm_reviews(&mut self, operation: u64) -> Result<(), String> {
+        let preview = self.take_review(operation)?;
+        let execute = if preview.permanent {
+            crate::trash_command::reviewed::delete_reviewed_candidate
+        } else {
+            crate::trash_command::reviewed::trash_reviewed_candidate
+        };
+        self.queue_cleanup(preview.rows, execute, preview.pause)
+    }
+
+    #[cfg(test)]
+    pub(super) fn confirm_reviews_with(
+        &mut self,
+        operation: u64,
+        execute: impl Fn(&JunkSessionCandidate, &CancellationToken) -> Result<(), String>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), String> {
+        let preview = self.take_review(operation)?;
+        self.queue_cleanup(preview.rows, execute, preview.pause)
+    }
+
+    #[cfg(test)]
+    pub(super) fn confirm_review_with(
+        &mut self,
+        operation: u64,
+        execute: impl FnOnce(&JunkSessionCandidate, &CancellationToken) -> Result<(), String>
+        + Send
+        + 'static,
+    ) -> Result<(), String> {
+        let mut preview = self.take_review(operation)?;
+        if preview.rows.len() != 1 {
+            return Err("single fixture executor requires one row".into());
+        }
+        self.queue_one(preview.rows.remove(0), Box::new(execute), preview.pause)
     }
 }

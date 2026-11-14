@@ -17,6 +17,7 @@ use sweepx_model::{ByteValue, HumanSizeUnit, ScanSort};
 use sweepx_tui::junk::{
     JunkEvent, JunkInspection, JunkIssueKind, JunkOutcome, JunkProvider, JunkRow, run_junk_browser,
 };
+mod cleanup;
 mod items;
 #[cfg(target_os = "linux")]
 mod quarantine;
@@ -253,6 +254,22 @@ impl JunkRow for Row {
                         && !entry.coverage.details_lost
                 })
     }
+    fn allows_batch_review(&self) -> bool {
+        self.rule() == "windows.user-temp"
+            && self.allows_reviewed_trash()
+            && self
+                .row
+                .candidate
+                .source_entry
+                .as_ref()
+                .and_then(|entry| entry.identity.as_ref())
+                .is_some_and(|identity| identity.parent_id.is_some())
+    }
+    fn allows_permanent_delete(&self) -> bool {
+        cfg!(windows)
+            && self.allows_reviewed_trash()
+            && (self.rule() != "windows.user-temp" || self.allows_batch_review())
+    }
     fn retained_bytes(&self) -> usize {
         self.row.estimated_retained_bytes().saturating_add(2048)
     }
@@ -303,6 +320,10 @@ struct Provider {
     retained: usize,
     rejected: bool,
     trash: Option<Receiver<(String, Result<(), String>)>>,
+    cleanup_queue: VecDeque<cleanup::Job>,
+    cleanup_targets: BTreeMap<String, Arc<Row>>,
+    cleanup_progress: Option<crate::trash_command::progress::Shared>,
+    cleanup_progress_at: Option<std::time::Instant>,
     auto_pause: Option<JunkAutoRefreshPause>,
     trash_cancel: CancellationToken,
     pending: VecDeque<JunkEvent>,
@@ -394,6 +415,10 @@ impl Provider {
             retained: 0,
             rejected: false,
             trash: None,
+            cleanup_queue: VecDeque::new(),
+            cleanup_targets: BTreeMap::new(),
+            cleanup_progress: None,
+            cleanup_progress_at: None,
             auto_pause: None,
             trash_cancel: CancellationToken::new(),
             pending: VecDeque::new(),
@@ -424,7 +449,11 @@ impl Provider {
     }
 
     fn checked_trash_rows(&self, keys: &[String]) -> Result<Vec<Arc<Row>>, String> {
-        if self.busy || !self.review_ready || self.mutation_busy() || !self.pending.is_empty() {
+        if self.busy
+            || !self.review_ready
+            || self.review_preview.is_some()
+            || !self.pending.is_empty()
+        {
             return Err("complete the scan or refresh first".into());
         }
         let rows = self.selected(keys)?;
@@ -472,7 +501,10 @@ impl Provider {
         if self.quarantine.is_some() {
             return true;
         }
-        self.trash.is_some() || self.pending_item_refresh.is_some() || self.review_preview.is_some()
+        self.trash.is_some()
+            || !self.cleanup_queue.is_empty()
+            || self.pending_item_refresh.is_some()
+            || self.review_preview.is_some()
     }
 
     fn remove_row(&mut self, key: &str) {
@@ -573,6 +605,34 @@ impl Provider {
                     row: row.clone(),
                 });
             }
+        }
+    }
+
+    fn invalidate_uncertain_cleanup(&mut self, key: &str) {
+        let Some(path) = self
+            .rows
+            .get(key)
+            .and_then(|row| row.row.observed_native_path())
+        else {
+            self.mark_historical(key);
+            return;
+        };
+        let related = self
+            .rows
+            .iter()
+            .filter(|(_, row)| {
+                row.row
+                    .observed_native_path()
+                    .is_some_and(|other| path.starts_with(&other) || other.starts_with(&path))
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in related {
+            self.mark_historical(&key);
+            self.pending.push_back(JunkEvent::Invalidated {
+                revision: self.revision,
+                key,
+            });
         }
     }
 
@@ -826,8 +886,11 @@ impl Provider {
     fn poll_trash(&mut self) -> Option<JunkEvent> {
         match self.trash.as_ref()?.try_recv() {
             Ok((key, result)) => {
+                self.cleanup_targets.remove(&key);
                 if result.is_err() {
-                    self.mark_historical(&key);
+                    // Permanent cancellation/failure can follow completed unlinks. Keep all
+                    // related accounting historical instead of treating failure as no change.
+                    self.invalidate_uncertain_cleanup(&key);
                 }
                 if result.is_ok() {
                     self.confirmed_moves(std::slice::from_ref(&key));
@@ -840,7 +903,10 @@ impl Provider {
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.trash = None;
-                self.auto_pause = None;
+                if self.cleanup_queue.is_empty() {
+                    self.auto_pause = None;
+                    self.cleanup_progress = None;
+                }
                 None
             }
         }
@@ -855,10 +921,19 @@ impl JunkProvider for Provider {
         self.prepare_review(key)
     }
     fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
-        self.confirm_review_with(
-            operation,
-            crate::trash_command::reviewed::trash_reviewed_candidate,
-        )
+        self.confirm_reviews(operation)
+    }
+    fn preview_reviewed_trash_many(
+        &mut self,
+        keys: &[String],
+    ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
+        self.prepare_reviews(keys)
+    }
+    fn preview_permanent_delete(
+        &mut self,
+        keys: &[String],
+    ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
+        self.prepare_reviews_mode(keys, true)
     }
     fn dismiss_reviewed_trash(&mut self, operation: u64) {
         if self
@@ -976,10 +1051,10 @@ impl JunkProvider for Provider {
         Ok(())
     }
     fn inspect(&mut self, key: &str) -> Result<JunkInspection, String> {
-        if self.mutation_busy() {
-            return Err("a cleanup operation is running".into());
-        }
         let row = self.rows.get(key).ok_or("unknown candidate key")?;
+        if self.cleanup_overlaps(row) {
+            return Err("this directory overlaps an active or queued cleanup target".into());
+        }
         if row.preview || row.revision != self.revision || row.row.directory_aggregate().is_none() {
             return Err("refresh this item before opening its files".into());
         }
@@ -1013,6 +1088,7 @@ impl JunkProvider for Provider {
         })
     }
     fn poll(&mut self) -> Option<JunkEvent> {
+        self.start_cleanup();
         if let Some(path) = &self.pending_item_refresh {
             match self.session.refresh_directories(std::slice::from_ref(path)) {
                 Ok(_) => {
@@ -1050,6 +1126,9 @@ impl JunkProvider for Provider {
         if let Some(event) = self.poll_trash() {
             return Some(event);
         }
+        if let Some(event) = self.poll_cleanup_progress() {
+            return Some(event);
+        }
         // Statistics have no separate table yet; never let a run of nonvisual events starve input.
         for _ in 0..32 {
             let event = self.session.try_next_event()?;
@@ -1063,6 +1142,10 @@ impl JunkProvider for Provider {
 
     fn cancel(&mut self) {
         self.review_preview = None;
+        if !self.cleanup_targets.is_empty() {
+            self.trash_cancel.cancel();
+            return;
+        }
         self.review_ready = false;
         self.session.cancel();
         self.trash_cancel.cancel();
@@ -1113,30 +1196,7 @@ impl JunkProvider for Provider {
             .session
             .suspend_auto_refresh()
             .map_err(|error| error.to_string())?;
-        let native_pause = pause.clone();
-        let permit = mutation_permit()?;
-        let (sender, receiver) = sync_channel(1);
-        self.trash_cancel = CancellationToken::new();
-        let cancel = self.trash_cancel.clone();
-        std::thread::Builder::new()
-            .name("sweepx-junk-trash".into())
-            .spawn(move || {
-                let _permit = permit;
-                let _pause = native_pause;
-                for row in &rows {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::trash_command::trash_session_candidate(&row.row, &cancel)
-                    }))
-                    .unwrap_or_else(|_| Err("Trash worker panicked; outcome unknown".into()));
-                    if sender.send((row.key.clone(), result)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        self.trash = Some(receiver);
-        self.auto_pause = Some(pause);
-        Ok(())
+        self.queue_cleanup(rows, crate::trash_command::trash_session_candidate, pause)
     }
     fn close(&mut self) {
         if !self.closed {
@@ -1145,6 +1205,9 @@ impl JunkProvider for Provider {
             self.session.close();
             self.trash_cancel.cancel();
             self.trash = None;
+            self.cleanup_queue.clear();
+            self.cleanup_targets.clear();
+            self.cleanup_progress = None;
             self.auto_pause = None;
             self.rows.clear();
             self.historical.clear();

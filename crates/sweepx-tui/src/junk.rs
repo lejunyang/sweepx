@@ -17,6 +17,7 @@ use sweepx_model::{ByteValue, EvidenceValue, HumanSizeUnit, ScanSort};
 const MAX_ROWS: usize = 16_384;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SELECTION: usize = 256;
+const MAX_REVIEW_SELECTION: usize = 4096;
 /// Distinct analyses share list mechanics while preserving their user-visible meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultPresentation {
@@ -70,6 +71,15 @@ pub trait JunkRow: Send + Sync {
     /// Whether a separate single-directory review may be offered. Never used by group selection
     /// or automatic junk Trash; the provider retains and revalidates the actual native object.
     fn allows_reviewed_trash(&self) -> bool {
+        false
+    }
+    /// Allows explicit batch confirmation of user-selected temporary directories. This does
+    /// not classify them as disposable or grant automatic junk-cleaning authority.
+    fn allows_batch_review(&self) -> bool {
+        false
+    }
+    /// Whether this native directory offers separately confirmed irreversible removal.
+    fn allows_permanent_delete(&self) -> bool {
         false
     }
     /// Enter opens a specialized item inventory before raw directory descendants.
@@ -156,6 +166,16 @@ pub enum JunkEvent {
     },
     /// Result from the separate Trash worker; success removes this selected row.
     TrashResult { key: String, error: Option<String> },
+    /// Coalesced cleanup status. System work units are OS-defined, never bytes freed.
+    /// A zero work total means an unknown total with a known removed-entry count.
+    TrashProgress {
+        completed: usize,
+        total: usize,
+        path: String,
+        phase: &'static str,
+        elapsed_seconds: u64,
+        system_work: Option<(u64, u64)>,
+    },
     /// Display-only plan from the worker retaining the native preview privately.
     QuarantinePreview {
         /// Invocation-local worker ID, separate from scan revisions and execution authority.
@@ -225,6 +245,18 @@ pub trait JunkProvider {
     /// Capture one explicit review target without filesystem work on the UI thread.
     fn preview_reviewed_trash(&mut self, _key: &str) -> Result<JunkTrashReview, String> {
         Err("reviewed Trash is unavailable for this item".into())
+    }
+    /// Capture a bounded explicitly selected batch; each native target is independently checked.
+    fn preview_reviewed_trash_many(&mut self, keys: &[String]) -> Result<JunkTrashReview, String> {
+        if keys.len() == 1 {
+            self.preview_reviewed_trash(&keys[0])
+        } else {
+            Err("batch directory review unavailable".into())
+        }
+    }
+    /// Capture explicit permanent mode; never inferred from a recycling failure.
+    fn preview_permanent_delete(&mut self, _keys: &[String]) -> Result<JunkTrashReview, String> {
+        Err("direct deletion is unavailable for this selection".into())
     }
     /// Confirm the provider's retained native target, not a display path or a new key lookup.
     fn confirm_reviewed_trash(&mut self, _operation: u64) -> Result<(), String> {
@@ -298,6 +330,7 @@ pub struct JunkModel {
     revision: u64,
     busy: bool,
     trash_pending: BTreeSet<String>,
+    cleanup_status: String,
     outcome: Option<JunkOutcome>,
     phase: &'static str,
     progress: Option<u64>,
@@ -341,6 +374,7 @@ impl JunkModel {
             revision: 0,
             busy: true,
             trash_pending: BTreeSet::new(),
+            cleanup_status: String::new(),
             outcome: None,
             phase: "rules",
             progress: None,
@@ -396,6 +430,41 @@ impl JunkModel {
     }
 
     fn apply(&mut self, event: JunkEvent) {
+        if let JunkEvent::TrashProgress {
+            completed,
+            total,
+            path,
+            phase,
+            elapsed_seconds,
+            system_work,
+        } = &event
+        {
+            let phase = match *phase {
+                "validating" => self.text("核验目录身份", "Checking directory identity"),
+                "system" => self.text("系统回收中", "System recycling"),
+                "deleting" => self.text("直接删除中", "Permanently deleting"),
+                _ => self.text("等待执行", "Queued"),
+            };
+            let system = system_work
+                .map(|(done, total)| {
+                    if total == 0 {
+                        return format!(
+                            " · {done} {}",
+                            self.text("项已删除（总数未知）", "objects removed; total unknown")
+                        );
+                    }
+                    format!(
+                        " · {done}/{total} {}",
+                        self.text("系统工作量", "system work units")
+                    )
+                })
+                .unwrap_or_default();
+            self.cleanup_status = format!(
+                "{completed}/{total} · {phase} · {elapsed_seconds}s{system} · {}",
+                path.chars().take(4096).collect::<String>()
+            );
+            return;
+        }
         if self.apply_quarantine_event(&event) {
             return;
         }
@@ -405,6 +474,9 @@ impl JunkModel {
                 view.preview = None;
             }
             self.trash_pending.remove(&key);
+            if self.trash_pending.is_empty() {
+                self.cleanup_status.clear();
+            }
             if let Some(error) = error {
                 if let Some(row) = self.rows.get_mut(&key) {
                     row.historical = true;
@@ -429,7 +501,7 @@ impl JunkModel {
             | JunkEvent::Notice { revision, .. }
             | JunkEvent::Issue { revision, .. }
             | JunkEvent::Completed { revision, .. } => *revision,
-            JunkEvent::TrashResult { .. } => unreachable!(),
+            JunkEvent::TrashResult { .. } | JunkEvent::TrashProgress { .. } => unreachable!(),
             JunkEvent::QuarantinePreview { .. } | JunkEvent::QuarantineFinished { .. } => {
                 unreachable!()
             }
@@ -641,7 +713,7 @@ impl JunkModel {
                     );
                 }
             }
-            JunkEvent::TrashResult { .. } => unreachable!(),
+            JunkEvent::TrashResult { .. } | JunkEvent::TrashProgress { .. } => unreachable!(),
             JunkEvent::QuarantinePreview { .. } | JunkEvent::QuarantineFinished { .. } => {
                 unreachable!()
             }
@@ -719,6 +791,7 @@ impl JunkModel {
             return false;
         }
         !self.busy
+            && !self.trash_pending.contains(key)
             && self.rows.get(key).is_some_and(|row| {
                 !row.historical
                     && row.current
@@ -849,10 +922,19 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
             Paragraph::new(names.join("\n"))
                 .scroll((model.trash_preview_offset, 0))
                 .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title(model.text(
-                    "放入回收站 · Enter 确认 · Esc 取消",
-                    "Move to Trash · Enter Confirm · Esc Cancel",
-                ))),
+                .block(Block::default().borders(Borders::ALL).title(
+                    if model.can_offer_permanent(keys) {
+                        model.text(
+                            "放入回收站 · Enter 确认 · p 直接删除 · Esc 取消",
+                            "Move to Trash · Enter Confirm · p Direct deletion · Esc Cancel",
+                        )
+                    } else {
+                        model.text(
+                            "放入回收站 · Enter 确认 · Esc 取消",
+                            "Move to Trash · Enter Confirm · Esc Cancel",
+                        )
+                    },
+                )),
             frame.area(),
         );
         return;
@@ -1130,7 +1212,7 @@ pub fn run_junk_loop<
                 break;
             };
             received_event = true;
-            if review::invalidates(&event) {
+            if review::invalidates(&event, model) {
                 model.dismiss_review(provider);
             }
             if matches!(event, JunkEvent::Started { .. })
@@ -1167,6 +1249,9 @@ pub fn run_junk_loop<
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(130);
         }
+        if model.search_key(key) {
+            continue;
+        }
         if model.review.is_some() && model.review_key(key, provider) {
             continue;
         }
@@ -1176,6 +1261,10 @@ pub fn run_junk_loop<
         if let Some(keys) = &model.trash_preview {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => model.trash_preview = None,
+                KeyCode::Char('p') if model.can_offer_permanent(keys) => {
+                    let keys = model.trash_preview.take().unwrap();
+                    model.review_permanent(keys, provider);
+                }
                 KeyCode::Up => {
                     model.trash_preview_offset = model.trash_preview_offset.saturating_sub(1)
                 }
@@ -1199,7 +1288,7 @@ pub fn run_junk_loop<
                     model.trash_preview = None;
                     if !model.busy && keys.iter().all(|key| model.eligible(key)) {
                         match provider.trash(&keys) {
-                            Ok(()) => model.trash_pending = keys.into_iter().collect(),
+                            Ok(()) => model.trash_pending.extend(keys),
                             Err(error) => model.diagnostic(error),
                         }
                     }
@@ -1417,7 +1506,7 @@ pub fn run_junk_loop<
                         continue;
                     }
                     match provider.trash(&keys) {
-                        Ok(()) => model.trash_pending = keys.into_iter().collect(),
+                        Ok(()) => model.trash_pending.extend(keys),
                         Err(error) => model.diagnostic(error),
                     }
                 } else {

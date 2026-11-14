@@ -23,7 +23,10 @@ fn fixture() -> (tempfile::TempDir, Provider, Arc<Row>, tempfile::TempDir) {
 fn wait_move(provider: &mut Provider) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut result = None;
-    while provider.trash.is_some() || !provider.pending.is_empty() {
+    while provider.trash.is_some()
+        || !provider.cleanup_queue.is_empty()
+        || !provider.pending.is_empty()
+    {
         assert!(Instant::now() < deadline, "Trash worker did not finish");
         if let Some(JunkEvent::TrashResult { error, .. }) = provider.poll() {
             result = Some(error.map_or(Ok(()), Err));
@@ -41,6 +44,212 @@ fn close(provider: &mut Provider) {
             .wait_for_worker_exit(Duration::from_secs(3))
             .unwrap()
     );
+}
+
+fn batch_fixture() -> (
+    tempfile::TempDir,
+    Provider,
+    Vec<Arc<Row>>,
+    tempfile::TempDir,
+) {
+    let owner = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let root = owner.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = owner.path().to_path_buf();
+    for name in ["omem-a", "omy-b", "keep-c"] {
+        let project = root.join(name);
+        fs::create_dir_all(project.join("target")).unwrap();
+        fs::write(project.join("Cargo.toml"), b"[workspace]\nmembers=[]\n").unwrap();
+        fs::write(project.join("target/payload"), name.as_bytes()).unwrap();
+    }
+    let mut provider =
+        Provider::new(JunkSession::start(JunkSessionRequest::new(vec![root])).unwrap());
+    complete(&mut provider);
+    // This lower-layer fixture tests explicit native execution, not Temp classification.
+    // Bind controlled observed directories to the user-data policy without touching host Temp.
+    let rows = provider.rows.values().cloned().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let mut current = (*row.row).clone();
+        current.candidate.rule_id = "windows.user-temp".into();
+        current.candidate.execution_policy = JunkExecutionPolicy::RequireUserDataSelection;
+        current.candidate.project_context = None;
+        current.candidate.project_format = None;
+        provider.translate_event(
+            provider.revision,
+            JunkSessionEventKind::Candidate {
+                key: row.native_key,
+                state: JunkSessionCandidateState::Current,
+                rules_digest: [0; 32],
+                row: Arc::new(current),
+            },
+        );
+    }
+    let mut rows = provider.rows.values().cloned().collect::<Vec<_>>();
+    rows.sort_by_key(|row| row.row.observed_native_path().unwrap());
+    (owner, provider, rows, bin)
+}
+
+#[test]
+fn batch_confirmation_moves_only_selected_native_directories_and_keeps_other_payloads() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, rows, bin) = batch_fixture();
+    let selected = rows
+        .iter()
+        .filter(|row| !row.path().contains("keep-c"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let keys = selected
+        .iter()
+        .map(|row| row.key.clone())
+        .collect::<Vec<_>>();
+    assert!(
+        provider
+            .prepare_reviews(&[keys[0].clone(), keys[0].clone()])
+            .is_err()
+    );
+    let preview = provider.prepare_reviews(&keys).unwrap();
+    assert_eq!(preview.additional_paths.len(), 1);
+    assert!(!preview.incomplete);
+    let expected = selected
+        .iter()
+        .map(|row| {
+            fs::symlink_metadata(row.row.observed_native_path().unwrap().join("payload"))
+                .unwrap()
+                .len() as u128
+        })
+        .sum::<u128>();
+    assert_eq!(preview.bytes, sweepx_platform::known_u128(expected));
+    let destination = bin.path().to_path_buf();
+    provider
+        .confirm_reviews_with(preview.operation, move |row, cancel| {
+            let source = row.observed_native_path().unwrap();
+            let project = source.parent().unwrap().file_name().unwrap();
+            crate::trash_command::reviewed::trash_to_fixture(row, cancel, destination.join(project))
+        })
+        .unwrap();
+    assert!(provider.confirm_reviewed_trash(preview.operation).is_err());
+    wait_move(&mut provider).unwrap();
+    assert_eq!(
+        fs::read(bin.path().join("omem-a/payload")).unwrap(),
+        b"omem-a"
+    );
+    assert_eq!(
+        fs::read(bin.path().join("omy-b/payload")).unwrap(),
+        b"omy-b"
+    );
+    let retained = provider
+        .rows
+        .values()
+        .next()
+        .unwrap()
+        .row
+        .observed_native_path()
+        .unwrap();
+    assert_eq!(provider.rows.len(), 1);
+    assert_eq!(fs::read(retained.join("payload")).unwrap(), b"keep-c");
+    close(&mut provider);
+}
+
+#[test]
+fn blocked_cleanup_allows_unrelated_inspection_review_and_a_serial_second_job() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, rows, bin) = batch_fixture();
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let first = provider.preview_reviewed_trash(&rows[0].key).unwrap();
+    let first_destination = bin.path().join("first");
+    provider
+        .confirm_review_with(first.operation, move |row, cancel| {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            crate::trash_command::reviewed::trash_to_fixture(row, cancel, first_destination)
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        provider.poll_cleanup_progress(),
+        Some(JunkEvent::TrashProgress {
+            completed: 0,
+            total: 1,
+            phase: "validating",
+            ..
+        })
+    ));
+    drop(
+        provider
+            .inspect(&rows[1].key)
+            .expect("other directories remain browsable"),
+    );
+    assert!(
+        provider.inspect(&rows[0].key).is_err(),
+        "active target cannot be inspected"
+    );
+    let second = provider.preview_reviewed_trash(&rows[1].key).unwrap();
+    let second_destination = bin.path().join("second");
+    provider
+        .confirm_review_with(second.operation, move |row, cancel| {
+            crate::trash_command::reviewed::trash_to_fixture(row, cancel, second_destination)
+        })
+        .unwrap();
+    assert_eq!(provider.cleanup_queue.len(), 1);
+    assert!(rows[1].row.observed_native_path().unwrap().exists());
+    assert!(
+        provider.preview_reviewed_trash(&rows[1].key).is_err(),
+        "queued duplicate must be refused"
+    );
+    release_tx.send(()).unwrap();
+    wait_move(&mut provider).unwrap();
+    assert!(
+        bin.path().join("first/payload").exists() && bin.path().join("second/payload").exists()
+    );
+    assert!(provider.cleanup_targets.is_empty());
+    close(&mut provider);
+}
+
+#[test]
+fn cleanup_cancellation_preserves_not_submitted_targets_without_starting_a_scan() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, rows, _bin) = batch_fixture();
+    let revision = provider.revision;
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let preview = provider.preview_reviewed_trash(&rows[0].key).unwrap();
+    provider
+        .confirm_review_with(preview.operation, move |_, cancel| {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(cancel.is_cancelled());
+            Err("cancelled before OS submission".into())
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let second = provider.preview_reviewed_trash(&rows[1].key).unwrap();
+    provider
+        .confirm_review_with(second.operation, |_, _| {
+            panic!("cancelled queued job reached execution")
+        })
+        .unwrap();
+    provider.cancel();
+    assert!(
+        provider.review_ready,
+        "cancelling cleanup must not discard unrelated scan results"
+    );
+    release_tx.send(()).unwrap();
+    assert!(wait_move(&mut provider).is_err());
+    for row in rows {
+        assert!(
+            row.row
+                .observed_native_path()
+                .unwrap()
+                .join("payload")
+                .exists()
+        );
+    }
+    assert_eq!(provider.revision, revision);
+    close(&mut provider);
 }
 
 #[test]
@@ -273,5 +482,208 @@ fn reviewed_directory_move_preserves_descendant_links_without_touching_external_
         outside
     );
     assert_eq!(fs::read(&outside).unwrap(), b"preserve linked target");
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+fn explicit_permanent_mode_issues_a_new_binding_and_can_be_cancelled_without_removal() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    let recycle = provider.preview_reviewed_trash(&row.key).unwrap();
+    assert!(!recycle.permanent);
+    let permanent = provider
+        .preview_permanent_delete(std::slice::from_ref(&row.key))
+        .unwrap();
+    assert!(permanent.permanent);
+    assert_ne!(permanent.operation, recycle.operation);
+    assert!(provider.confirm_reviewed_trash(recycle.operation).is_err());
+    provider.dismiss_reviewed_trash(permanent.operation);
+    let source = row.row.observed_native_path().unwrap();
+    assert_eq!(
+        fs::read(source.join("payload")).unwrap(),
+        b"reviewed payload"
+    );
+    assert!(provider.cleanup_targets.is_empty());
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+fn confirmed_permanent_review_executes_native_removal_and_reconciles_the_view() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    let source = row.row.observed_native_path().unwrap();
+    provider.preview_reviewed_trash(&row.key).unwrap();
+    let preview = provider
+        .preview_permanent_delete(std::slice::from_ref(&row.key))
+        .unwrap();
+    provider.confirm_reviewed_trash(preview.operation).unwrap();
+    wait_move(&mut provider).unwrap();
+    assert!(!source.exists());
+    assert!(!provider.rows.contains_key(&row.key));
+    assert!(provider.confirm_reviewed_trash(preview.operation).is_err());
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+fn ordinary_native_object_count(path: &std::path::Path) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    let metadata = fs::symlink_metadata(path).unwrap();
+    if metadata.file_attributes() & 0x400 != 0 || !metadata.is_dir() {
+        return 1;
+    }
+    1 + fs::read_dir(path)
+        .unwrap()
+        .map(|entry| ordinary_native_object_count(&entry.unwrap().path()))
+        .sum::<u64>()
+}
+
+#[cfg(windows)]
+#[test]
+fn native_direct_delete_preserves_external_junction_targets_and_readonly_hardlink_metadata() {
+    use std::os::windows::process::CommandExt;
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, bin) = fixture();
+    let source = row.row.observed_native_path().unwrap();
+    let outside = bin.path().join("external");
+    fs::create_dir(&outside).unwrap();
+    let shared = outside.join("shared");
+    fs::write(&shared, b"keep external data").unwrap();
+    fs::hard_link(&shared, source.join("hardlink")).unwrap();
+    let original_permission = fs::metadata(&shared).unwrap().permissions();
+    let mut permission = original_permission.clone();
+    permission.set_readonly(true);
+    fs::set_permissions(&shared, permission).unwrap();
+    fs::create_dir_all(source.join("nested/empty")).unwrap();
+    fs::write(source.join("nested/file"), b"remove only selected data").unwrap();
+    let link = source.join("junction");
+    // A directory junction needs no symlink privilege. Only controlled fixture paths are
+    // passed as separate arguments; no deletion or moving is delegated to a shell.
+    let output = std::process::Command::new("cmd.exe")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&outside)
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "junction setup failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = ordinary_native_object_count(&source);
+    let count = std::cell::Cell::new(0);
+    sweepx_platform::windows::permanent::remove_selected_directory(
+        row.row.candidate.source_entry.as_ref().unwrap(),
+        &CancellationToken::new(),
+        |value| count.set(value),
+    )
+    .unwrap();
+    assert_eq!(count.get(), expected);
+    assert!(!source.exists());
+    assert_eq!(fs::read(&shared).unwrap(), b"keep external data");
+    assert!(
+        fs::metadata(&shared).unwrap().permissions().readonly(),
+        "unlinking the selected hardlink must not mutate external attributes"
+    );
+    fs::set_permissions(&shared, original_permission).unwrap();
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_direct_delete_rejects_same_path_replacement_and_cancellation_before_io() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (owner, mut provider, row, _bin) = fixture();
+    let source = row.row.observed_native_path().unwrap();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(
+        crate::trash_command::reviewed::delete_reviewed_candidate(&row.row, &cancelled).is_err()
+    );
+    let original = owner.path().join("preserved-original");
+    fs::rename(&source, &original).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("payload"), b"replacement must survive").unwrap();
+    assert!(
+        crate::trash_command::reviewed::delete_reviewed_candidate(
+            &row.row,
+            &CancellationToken::new()
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(source.join("payload")).unwrap(),
+        b"replacement must survive"
+    );
+    assert!(
+        sweepx_platform::windows::permanent::remove_selected_directory(
+            row.row.candidate.source_entry.as_ref().unwrap(),
+            &CancellationToken::new(),
+            |_| panic!("replacement was removed")
+        )
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(original.join("payload")).unwrap(),
+        b"reviewed payload"
+    );
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_direct_delete_streams_multiple_batches_and_reports_exact_removed_objects() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    let source = row.row.observed_native_path().unwrap();
+    for index in 0..3001 {
+        fs::write(
+            source.join(format!(
+                "long-directory-entry-for-multiple-native-batches-{index:05}"
+            )),
+            b"x",
+        )
+        .unwrap();
+    }
+    let expected = ordinary_native_object_count(&source);
+    let result = sweepx_platform::windows::permanent::remove_selected_directory(
+        row.row.candidate.source_entry.as_ref().unwrap(),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(result, expected);
+    assert!(!source.exists());
+    close(&mut provider);
+}
+
+#[cfg(windows)]
+#[test]
+fn native_direct_delete_cancellation_reports_partial_changes_without_removing_the_rest() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    let source = row.row.observed_native_path().unwrap();
+    for index in 0..20 {
+        fs::write(source.join(format!("fixture-{index}")), b"x").unwrap();
+    }
+    let before = ordinary_native_object_count(&source);
+    let cancel = CancellationToken::new();
+    let renamed = source.with_file_name("source-rename-must-be-refused");
+    assert!(!renamed.exists());
+    let result = sweepx_platform::windows::permanent::remove_selected_directory(
+        row.row.candidate.source_entry.as_ref().unwrap(),
+        &cancel,
+        |_| {
+            assert!(
+                fs::rename(&source, &renamed).is_err(),
+                "held native source must deny rename/replacement during deletion"
+            );
+            cancel.cancel();
+        },
+    );
+    assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(ordinary_native_object_count(&source), before - 1);
     close(&mut provider);
 }

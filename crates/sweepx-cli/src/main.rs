@@ -251,7 +251,11 @@ enum Commands {
     /// and the configured Hugging Face Hub cache. Temporary/diagnostic/model roots require
     /// separate user-data review; size alone never establishes disposability.
     /// In the junk TUI, v reviews one specific temporary/diagnostic/model/project directory;
-    /// Enter confirms whole-directory Trash and Esc cancels. Group/all selection cannot opt in.
+    /// Enter confirms whole-directory Trash and Esc cancels. / filters existing results (space-separated terms match any).
+    /// Filtered Temp directories support Space/a selection and d for one batch confirmation (up to 4096 directories).
+    /// Cleanup runs on a serial background queue with progress; unrelated directories remain browsable.
+    /// On Windows NTFS, p in the confirmation selects direct deletion; type DELETE and press Enter.
+    /// This irreversible mode is separate from recycling and is never a fallback.
     /// File inspection streams logical sizes; allocation and hard-link uniqueness may be unknown.
     /// Reports partial results when discovery or scan evidence is incomplete.
     /// macOS / includes verified System and Data volumes, sharing the ordinary scan's alias deduplication.
@@ -267,7 +271,7 @@ enum Commands {
         /// Enter expands groups or opens npx/pnpm packages and versions; i opens read-only files. Package cleanup uses d to preview and Enter to confirm.
         /// Space in file details records up to 32 review paths;
         /// q returns to candidates, and the latest review list is printed on exit without deleting.
-        /// Only freshly verified rows can be moved; c stops the current scan.
+        /// Only freshly verified rows can be moved; c requests cancellation of cleanup or the current scan.
         /// Dart and SvelteKit content-profile candidates remain report-only while ownership is unverified.
         /// On Linux, x previews selected temporary objects for quarantine with typed full-digest confirmation.
         #[arg(long, conflicts_with_all = ["timings", "trash", "clean_temp"])]

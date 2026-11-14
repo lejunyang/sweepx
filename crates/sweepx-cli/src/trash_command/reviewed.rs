@@ -37,6 +37,67 @@ pub(crate) fn trash_reviewed_candidate(
     trash_reviewed_with(row, cancel, TrashCandidate::submit)
 }
 
+/// Explicit irreversible mode for a separately confirmed native Windows directory. Never a fallback.
+pub(crate) fn delete_reviewed_candidate(
+    row: &JunkSessionCandidate,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if cancel.is_cancelled() {
+            return Err("cancelled before direct deletion".into());
+        }
+        if !can_review(&row.candidate) || row.directory_aggregate().is_none() {
+            return Err("direct deletion requires an explicitly selected native directory".into());
+        }
+        let entry = row
+            .candidate
+            .source_entry
+            .as_ref()
+            .ok_or("native directory unavailable")?;
+        if row.candidate.rule_id == "windows.user-temp"
+            && entry
+                .identity
+                .as_ref()
+                .is_none_or(|identity| identity.parent_id.is_none())
+        {
+            return Err("direct deletion of a scan/container root is refused".into());
+        }
+        let candidate =
+            TrashCandidate::from_scanned_entry(entry).map_err(|error| error.to_string())?;
+        if candidate.requires_confirmation() {
+            return Err(TrashError::ConfirmationRequired.to_string());
+        }
+        // The native adapter reopens every captured ancestor and root by ID, then pins
+        // exact objects against replacement. It does not enumerate a wide parent directory.
+        if row.candidate.execution_policy == JunkExecutionPolicy::NativeRevalidationRequired {
+            sweepx_core::junk::tool_cache::revalidate_for_trash(
+                &row.candidate.rule_id,
+                entry,
+                cancel,
+            )?;
+        }
+        super::progress::phase("deleting");
+        let removed = std::cell::Cell::new(0u64);
+        sweepx_platform::windows::permanent::remove_selected_directory(entry, cancel, |count| {
+            removed.set(count);
+            super::progress::deleted_objects(count);
+        }).map_err(|error| format!("direct deletion stopped after {} objects: {error}; completed removals are not restored", removed.get()))?;
+        if candidate.path().symlink_metadata().is_ok() {
+            return Err("selected directory name still exists after direct deletion; refresh before further action".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (row, cancel);
+        Err(
+            "interactive direct deletion is currently available for Windows NTFS directories only"
+                .into(),
+        )
+    }
+}
+
 pub(crate) fn trash_reviewed_with(
     row: &JunkSessionCandidate,
     cancel: &CancellationToken,
