@@ -428,17 +428,15 @@ impl JunkModel {
                 .collect();
             let recheck: Vec<_> = actionable
                 .iter()
-                .filter(|key| !self.eligible(key))
+                .filter(|key| !self.selectable(key))
                 .cloned()
                 .collect();
             if !recheck.is_empty() {
-                if actionable.len() > MAX_SELECTION {
+                let limit = self.selection_limit(&actionable);
+                if actionable.len() > limit {
                     self.diagnostic(
-                        self.text(
-                            "请展开后分批选择，每次最多 256 项",
-                            "Expand and select at most 256 items per batch",
-                        )
-                        .into(),
+                        self.text("请展开后分批选择", "Expand and select a smaller batch")
+                            .into(),
                     );
                     return;
                 }
@@ -475,7 +473,7 @@ impl JunkModel {
         }
         let eligible: Vec<_> = keys
             .iter()
-            .filter(|key| self.eligible(key))
+            .filter(|key| self.selectable(key))
             .cloned()
             .collect();
         if eligible.is_empty()
@@ -510,7 +508,7 @@ impl JunkModel {
                 selection.remove(ancestor);
             }
             for sibling in self.rows.keys() {
-                if self.eligible(sibling)
+                if self.selectable(sibling)
                     && inherited
                         .iter()
                         .any(|ancestor| contains(&view.parents, ancestor, sibling))
@@ -534,14 +532,16 @@ impl JunkModel {
             .into_iter()
             .cloned()
             .collect();
-        if selection.len() > MAX_SELECTION {
-            self.diagnostic(
+        let limit = self.selection_limit(&selection.iter().cloned().collect::<Vec<_>>());
+        if selection.len() > limit {
+            self.diagnostic(format!(
+                "{} {limit} {}",
+                self.text("每批最多", "Select at most"),
                 self.text(
-                    "所选组超过 256 项；请展开后分批选择",
-                    "Selection exceeds 256 items; expand and select a smaller batch",
+                    "项，请展开后分批选择",
+                    "items; expand and select a smaller batch"
                 )
-                .into(),
-            );
+            ));
             return;
         }
         self.marked = selection;
@@ -681,10 +681,6 @@ impl JunkModel {
                 self.rebuild_groups();
             }
             KeyCode::Char(' ') => {
-                if matches!(self.grouped.as_ref().unwrap().location, Location::Search) {
-                    self.select_filtered(self.grouped.as_ref().unwrap().focused_keys(), true);
-                    return true;
-                }
                 self.group_select_or_check(self.grouped.as_ref().unwrap().focused_keys(), provider)
             }
             KeyCode::Char('a') => {
@@ -696,15 +692,11 @@ impl JunkModel {
                     .iter()
                     .flat_map(|node| node.keys.clone())
                     .collect();
-                if matches!(self.grouped.as_ref().unwrap().location, Location::Search) {
-                    self.select_filtered(keys, false);
-                    return true;
-                }
                 let view = self.grouped.as_ref().unwrap();
-                if !keys.iter().any(|key| self.eligible(key))
+                if !keys.iter().any(|key| self.selectable(key))
                     || !keys
                         .iter()
-                        .filter(|key| self.eligible(key))
+                        .filter(|key| self.selectable(key))
                         .all(|key| effectively_selected(self, view, key))
                 {
                     self.group_select_or_check(keys, provider);
@@ -712,26 +704,26 @@ impl JunkModel {
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 let keys = self.chosen();
-                let filtered_batch =
-                    matches!(self.grouped.as_ref().unwrap().location, Location::Search)
-                        && keys.iter().all(|key| {
-                            self.eligible(key)
-                                || (self.can_review(key)
-                                    && self.rows[key].row.allows_batch_review())
-                        });
-                if filtered_batch
-                    || keys.iter().any(|key| {
-                        self.rows
-                            .get(key)
-                            .is_some_and(|row| row.row.allows_batch_review())
-                    })
-                {
-                    self.review_many(keys, provider);
+                if keys.iter().any(|key| {
+                    self.rows
+                        .get(key)
+                        .is_some_and(|row| row.row.allows_batch_review())
+                }) {
+                    let view = self.grouped.as_ref().unwrap();
+                    let selectable: Vec<_> = keys
+                        .into_iter()
+                        .filter(|key| self.selectable(key))
+                        .collect();
+                    let selectable = roots(&selectable, &view.parents)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                    self.review_many(selectable, provider);
                     return true;
                 }
                 let eligible: Vec<_> = keys
                     .iter()
-                    .filter(|key| self.eligible(key))
+                    .filter(|key| self.selectable(key))
                     .cloned()
                     .collect();
                 let view = self.grouped.as_ref().unwrap();
@@ -830,48 +822,6 @@ impl JunkModel {
         self.rebuild_groups();
         true
     }
-
-    fn select_filtered(&mut self, keys: Vec<String>, toggle: bool) {
-        let keys: Vec<_> = keys
-            .into_iter()
-            .filter(|key| {
-                !self.trash_pending.contains(key)
-                    && (self.eligible(key)
-                        || (self.can_review(key) && self.rows[key].row.allows_batch_review()))
-            })
-            .collect();
-        if keys.is_empty() {
-            self.diagnostic(
-                self.text("没有当前可确认的匹配项", "No current selectable matches")
-                    .into(),
-            );
-            return;
-        }
-        let mut selected = self.marked.clone();
-        for key in keys {
-            if toggle && selected.contains(&key) {
-                selected.remove(&key);
-            } else {
-                selected.insert(key);
-            }
-        }
-        let view = self.grouped.as_ref().unwrap();
-        let selected: BTreeSet<_> = roots(&selected.into_iter().collect::<Vec<_>>(), &view.parents)
-            .into_iter()
-            .cloned()
-            .collect();
-        if selected.len() > MAX_REVIEW_SELECTION {
-            self.diagnostic(
-                self.text(
-                    "每批最多 4096 个目录，请缩小筛选范围",
-                    "Select at most 4096 directories; narrow the filter",
-                )
-                .into(),
-            );
-            return;
-        }
-        self.marked = selected;
-    }
 }
 
 pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
@@ -951,16 +901,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             .iter()
             .filter(|key| effectively_selected(model, view, key))
             .count();
-        let eligible = node
-            .keys
-            .iter()
-            .filter(|key| {
-                model.eligible(key)
-                    || (matches!(view.location, Location::Search)
-                        && model.can_review(key)
-                        && model.rows[*key].row.allows_batch_review())
-            })
-            .count();
+        let eligible = node.keys.iter().filter(|key| model.selectable(key)).count();
         let check = if selected == 0 {
             "☐"
         } else if roots(&node.keys, &view.parents)
@@ -999,11 +940,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         "",
         model.text("分类 / 应用 / 清理项", "Category / application / item"),
         model.text("大小", "Size"),
-        if matches!(view.location, Location::Search) {
-            model.text("项目 / 可确认 / 已选", "Items / selectable / selected")
-        } else {
-            model.text("项目 / 可清理 / 已选", "Items / cleanable / selected")
-        },
+        model.text("项目 / 可选择 / 已选", "Items / selectable / selected"),
     ]))
     .row_highlight_style(Style::default().bg(Color::DarkGray))
     .block(Block::default().borders(Borders::ALL));
@@ -1055,7 +992,40 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         .block(Block::default().borders(Borders::ALL)),
         detail,
     );
-    frame.render_widget(Paragraph::new(if view.editing { model.text("搜索：空格分隔的词匹配任意一个，例如 omem- omy-\nEnter 应用 · Esc 取消编辑 · Backspace 删除字符 · Ctrl-U 清空", "Search: space-separated terms match any, e.g. omem- omy-\nEnter Apply · Esc Cancel editing · Backspace Erase · Ctrl-U Clear") } else { model.text("Enter 展开 · Space 选择 · d 清理预览 · v 审阅整个目录 · i 文件详情\n/ 搜索筛选 · a 全选匹配项 · u 清空 · Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 暂停 · q 退出", "Enter Open · Space Select · d Preview Trash · v Review directory · i Files\n/ Search · a Select matches · u Clear · Esc Back/Clear filter · f Update · r/R Refresh · c Pause · q Quit") }).wrap(Wrap { trim: true }).block(Block::default().borders(Borders::ALL)), help);
+    let help_text = if view.editing {
+        model.text("搜索路径或规则；空格分隔多个词，匹配任意一个\nEnter 应用 · Esc 取消编辑 · Backspace 删除字符 · Ctrl-U 清空搜索", "Search paths or rules; space-separated terms match any\nEnter Apply · Esc Cancel editing · Backspace Erase · Ctrl-U Clear search").to_owned()
+    } else {
+        format!(
+            "{}\n{}{}{}",
+            model.text(
+                "Enter 展开 · Space 选择 · d 清理确认 · i 文件详情",
+                "Enter Open · Space Select · d Confirm cleanup · i Files"
+            ),
+            if matches!(view.location, Location::Search) {
+                model.text("/ 搜索筛选 · a 全选匹配项", "/ Search · a Select matches")
+            } else {
+                model.text(
+                    "/ 搜索筛选 · a 全选当前列表",
+                    "/ Search · a Select current list",
+                )
+            },
+            if model.marked.is_empty() {
+                ""
+            } else {
+                model.text(" · u 清空选中", " · u Clear selection")
+            },
+            model.text(
+                " · Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 取消 · q 退出",
+                " · Esc Back/Clear filter · f Update · r/R Refresh · c Cancel · q Quit"
+            )
+        )
+    };
+    frame.render_widget(
+        Paragraph::new(help_text)
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL)),
+        help,
+    );
     if let Some((_, keys)) = &view.preview {
         let size =
             crate::byte_value_label_with_unit(&total(model, keys, &view.parents), model.unit);
@@ -1188,7 +1158,7 @@ mod tests {
             matches!(self.owner.as_str(), "Temp" | "Cache")
         }
         fn allows_batch_review(&self) -> bool {
-            self.owner == "Temp"
+            matches!(self.owner.as_str(), "Temp" | "Cache")
         }
         fn allows_permanent_delete(&self) -> bool {
             matches!(self.owner.as_str(), "Temp" | "Cache")
@@ -1414,9 +1384,12 @@ mod tests {
             add(&mut model, "selected", &[], owner, known(10), true);
             press(&mut model, &mut provider, KeyCode::Char('a'));
             press(&mut model, &mut provider, KeyCode::Char('d'));
-            assert!(model.grouped.as_ref().unwrap().preview.is_some());
-            press(&mut model, &mut provider, KeyCode::Char('p'));
             if owner == "Cache" {
+                assert!(model.review.is_some());
+                model.review_key(
+                    KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+                    &mut provider,
+                );
                 assert!(model.grouped.as_ref().unwrap().preview.is_none());
                 assert!(model.review.as_ref().unwrap().preview.permanent);
                 assert_eq!(provider.reviewed, [vec!["selected"], vec!["selected"]]);
@@ -1426,11 +1399,98 @@ mod tests {
                 );
             } else {
                 assert!(model.grouped.as_ref().unwrap().preview.is_some());
+                press(&mut model, &mut provider, KeyCode::Char('p'));
+                assert!(model.grouped.as_ref().unwrap().preview.is_some());
                 assert!(model.review.is_none());
                 assert!(provider.reviewed.is_empty());
             }
             assert!(provider.confirmed.is_empty());
             assert!(provider.trashed.is_empty());
+        }
+    }
+
+    #[test]
+    fn unfiltered_directories_select_and_confirm_as_one_batch_without_starting_a_review_first() {
+        for filtered in [false, true] {
+            let mut model = model();
+            let mut provider = Provider::default();
+            for key in ["scratch-a", "scratch-b"] {
+                add(&mut model, key, &[], "Temp", known(10), false);
+            }
+            if filtered {
+                search(&mut model, "scratch-");
+            }
+            press(&mut model, &mut provider, KeyCode::Char('a'));
+            assert_eq!(
+                model.marked,
+                BTreeSet::from(["scratch-a".into(), "scratch-b".into()])
+            );
+            assert!(provider.reviewed.is_empty() && provider.refreshed.is_empty());
+            assert!(model.review.is_none());
+            press(&mut model, &mut provider, KeyCode::Char('d'));
+            assert_eq!(provider.reviewed, [vec!["scratch-a", "scratch-b"]]);
+            assert!(provider.confirmed.is_empty());
+            model.review_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut provider,
+            );
+            assert_eq!(provider.confirmed, [1]);
+            assert!(provider.trashed.is_empty());
+        }
+    }
+
+    #[test]
+    fn help_uses_generic_search_and_shows_clear_selection_only_while_selected() {
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            let mut model = model();
+            model.locale = locale;
+            add(&mut model, "scratch", &[], "Temp", known(10), false);
+            let mut provider = Provider::default();
+            let screen = |model: &JunkModel| {
+                // TestBackend does not emulate a terminal overwriting the second cell of
+                // wide glyphs. Use a fresh terminal for independent frame-content assertions.
+                let mut terminal =
+                    Terminal::new(ratatui::backend::TestBackend::new(160, 28)).unwrap();
+                terminal.draw(|frame| render_junk(frame, model)).unwrap();
+                terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>()
+                    .split_whitespace()
+                    .collect::<String>()
+            };
+            let clear = model
+                .text("u 清空选中", "u Clear selection")
+                .split_whitespace()
+                .collect::<String>();
+            assert!(!screen(&model).contains(&clear));
+            press(&mut model, &mut provider, KeyCode::Char('a'));
+            assert!(screen(&model).contains(&clear));
+            model.marked.clear();
+            assert!(!screen(&model).contains(&clear));
+            assert!(model.search_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE)));
+            let search_help = screen(&model);
+            assert!(!search_help.contains("omem") && !search_help.contains("omy-"));
+            assert!(
+                search_help.contains(
+                    &model
+                        .text("搜索路径或规则", "Search paths or rules")
+                        .split_whitespace()
+                        .collect::<String>()
+                ),
+                "{locale:?}: {}",
+                search_help
+                    .chars()
+                    .rev()
+                    .take(500)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect::<String>()
+            );
         }
     }
 
@@ -1502,6 +1562,7 @@ mod tests {
             elapsed_seconds: 9,
             system_work: Some((2, 5)),
         });
+        assert!(model.cleanup_status.contains("Queued directories 1"));
         assert!(model.cleanup_status.contains("2/5 system work units"));
         let mut provider = Provider::default();
         model.review_many(vec!["omy-b".into()], &mut provider);

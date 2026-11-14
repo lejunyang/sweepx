@@ -62,9 +62,7 @@ impl Provider {
                 || !row.allows_reviewed_trash()
                 || self.cleanup_overlaps(row)
                 || (permanent && !row.allows_permanent_delete())
-                || (rows.len() > 1
-                    && !row.allows_batch_review()
-                    && !(row.report_allows_trash() && row.complete()))
+                || (rows.len() > 1 && !row.allows_batch_review())
             {
                 return Err(
                     "refresh this native directory or use its dedicated cleanup workflow".into(),

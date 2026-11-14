@@ -1,7 +1,7 @@
-# Filtered temporary-directory cleanup
+# Manual directory cleanup
 
-This workflow records an explicit user decision about whole temporary directories. A name
-such as `omem-` or `omy-` is a search term, not evidence that every matching object is disposable.
+This workflow records an explicit user decision about whole native directories. A matching
+search term is not evidence that every matching object is disposable.
 The existing rule service still identifies native Temp scopes. Classification, native identity
 validation and execution stay independent of terminal presentation.
 
@@ -13,12 +13,15 @@ separates alternatives. Input is limited to 256 UTF-8 bytes. It performs no file
 previous navigation location. Query changes clear marked rows so invisible old selections
 cannot enter a later plan. The underlying scan rows, identities and revision remain intact.
 
-In filtered results, `Space` and `a` can explicitly select current Temp directory observations
-for confirmation, including directories with incomplete descendant totals. Ordinary cache
-rows retain their existing complete-coverage policies. Historical/cancelled/failed observations
-do not gain authority. Other report-only analyses and specialized tool inventories do not
-inherit Temp's batch eligibility. Outside filtered results, ordinary group selection keeps
-its existing eligibility and 256-item bound.
+Normal grouped lists and filtered results share `Space`/`a` selection and one final `d`
+confirmation. Current native directory observations accepted by the existing whole-directory
+policy can be selected together, including incomplete descendant totals. Selection itself
+does not open a preview, inspect files or execute. Historical/cancelled/failed observations,
+scan-root Temp containers and specialized inventories do not gain batch authority. Native
+directory batches have the same 4,096-target bound in both views; other analyses retain their
+existing 256-item bound. `v` remains only a compatibility shortcut to the focused confirmation.
+The footer shows `u Clear selection` only while selections exist; search help uses no
+user-specific directory examples.
 
 `d` creates one confirmation for the explicit selection. It shows count, observed logical size,
 coverage caveats, whole-directory scope and all native paths. It does not perform an additional

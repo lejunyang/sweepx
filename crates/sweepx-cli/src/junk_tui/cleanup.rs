@@ -140,6 +140,9 @@ impl Provider {
                     let result = result.map_err(|error| format!("{}: {error}", job.row.path()));
                     if let Ok(mut state) = progress.lock() {
                         state.completed += 1;
+                        state.phase = "queued";
+                        state.path.clear();
+                        state.system_work = None;
                     }
                     if sender.send((job.row.key.clone(), result)).is_err() {
                         break;

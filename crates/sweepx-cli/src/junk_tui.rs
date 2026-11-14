@@ -176,8 +176,8 @@ impl JunkRow for Row {
         } else if !self.row.complete() {
             if self.allows_reviewed_trash() {
                 (
-                    "部分内容未读完，按 e 查看原因；v 可审阅整个目录后回收。",
-                    "Some contents were not read; e shows reasons, v reviews whole-directory Trash.",
+                    "部分内容未读完，按 e 查看原因；Space 选择，d 统一确认清理整个目录。",
+                    "Some contents were not read; e shows reasons, Space selects and d confirms whole-directory cleanup.",
                 )
             } else {
                 (
@@ -208,25 +208,25 @@ impl JunkRow for Row {
         } else {
             match candidate.execution_policy {
                 Policy::NativeRevalidationRequired => (
-                    "本目录检查完整后可选择清理；v 可审阅当前目录后回收，应用可能重新生成这些内容。",
-                    "Select after this directory's check completes, or v to review directory Trash; applications may rebuild these contents.",
+                    "Space 选择，d 确认清理；应用可能重新生成这些内容。",
+                    "Space selects and d confirms cleanup; applications may rebuild these contents.",
                 ),
                 Policy::NotChecked => ("尚未检查，请刷新。", "Not checked yet; refresh this item."),
                 Policy::RequireUserDataSelection => (
                     if self.allows_reviewed_trash() {
-                        "包含应用或用户数据；i 查看文件，v 审阅整个目录后回收。"
+                        "包含应用或用户数据；Space 选择，d 统一确认整个目录，i 查看文件。"
                     } else {
                         "包含应用或用户数据，需单独查看和选择。"
                     },
                     if self.allows_reviewed_trash() {
-                        "Contains application/user data; i opens files, v reviews whole-directory Trash."
+                        "Contains application/user data; Space selects, d confirms entire directories, i opens files."
                     } else {
                         "Contains application or user data requiring separate review and selection."
                     },
                 ),
                 Policy::ReportOnly | Policy::RequireProjectOwnershipAndActivity => (
-                    "项目可能仍需要这些内容；i 查看文件，v 审阅整个目录后回收。",
-                    "The project may still need these contents; i opens files, v reviews whole-directory Trash.",
+                    "项目可能仍需要这些内容；Space 选择，d 统一确认整个目录，i 查看文件。",
+                    "The project may still need these contents; Space selects, d confirms entire directories, i opens files.",
                 ),
             }
         };
@@ -255,15 +255,15 @@ impl JunkRow for Row {
                 })
     }
     fn allows_batch_review(&self) -> bool {
-        self.rule() == "windows.user-temp"
-            && self.allows_reviewed_trash()
-            && self
-                .row
-                .candidate
-                .source_entry
-                .as_ref()
-                .and_then(|entry| entry.identity.as_ref())
-                .is_some_and(|identity| identity.parent_id.is_some())
+        self.allows_reviewed_trash()
+            && (self.rule() != "windows.user-temp"
+                || self
+                    .row
+                    .candidate
+                    .source_entry
+                    .as_ref()
+                    .and_then(|entry| entry.identity.as_ref())
+                    .is_some_and(|identity| identity.parent_id.is_some()))
     }
     fn allows_permanent_delete(&self) -> bool {
         cfg!(windows)

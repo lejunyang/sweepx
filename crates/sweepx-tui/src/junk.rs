@@ -73,7 +73,7 @@ pub trait JunkRow: Send + Sync {
     fn allows_reviewed_trash(&self) -> bool {
         false
     }
-    /// Allows explicit batch confirmation of user-selected temporary directories. This does
+    /// Allows explicit batch confirmation of user-selected native directories. This does
     /// not classify them as disposable or grant automatic junk-cleaning authority.
     fn allows_batch_review(&self) -> bool {
         false
@@ -439,6 +439,8 @@ impl JunkModel {
             system_work,
         } = &event
         {
+            let waiting = total
+                .saturating_sub(*completed + usize::from(*phase != "queued" && completed < total));
             let phase = match *phase {
                 "validating" => self.text("核验目录身份", "Checking directory identity"),
                 "system" => self.text("系统回收中", "System recycling"),
@@ -460,7 +462,8 @@ impl JunkModel {
                 })
                 .unwrap_or_default();
             self.cleanup_status = format!(
-                "{completed}/{total} · {phase} · {elapsed_seconds}s{system} · {}",
+                "{completed}/{total} · {} {waiting} · {phase} · {elapsed_seconds}s{system} · {}",
+                self.text("排队目录", "Queued directories"),
                 path.chars().take(4096).collect::<String>()
             );
             return;
@@ -800,6 +803,25 @@ impl JunkModel {
             })
     }
 
+    fn selectable(&self, key: &str) -> bool {
+        self.eligible(key)
+            || (self.presentation == ResultPresentation::Junk
+                && self.can_review(key)
+                && self.rows[key].row.allows_batch_review())
+    }
+
+    fn selection_limit(&self, keys: &[String]) -> usize {
+        if keys.iter().any(|key| {
+            self.rows
+                .get(key)
+                .is_some_and(|row| row.row.allows_batch_review())
+        }) {
+            MAX_REVIEW_SELECTION
+        } else {
+            MAX_SELECTION
+        }
+    }
+
     fn selection_message(&self, keys: &[String]) -> &str {
         if self.busy {
             self.text(
@@ -812,8 +834,8 @@ impl JunkModel {
             })
         }) {
             self.text(
-                "这些目录需要逐项确认；展开到具体目录，按 v 审阅回收",
-                "Review these directories individually; focus a directory and press v to review Trash",
+                "请刷新当前目录后选择；i 查看文件，r 重新检查",
+                "Refresh this directory before selection; i opens files, r checks it again",
             )
         } else if keys.iter().any(|key| {
             self.rows
@@ -1102,6 +1124,23 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         "↑↓ Move · Enter Breakdown · Space Select · a Select all (≤256) · u Clear · r/R Refresh · c Cancel · d/Delete Trash · x Quarantine temporary objects · q Quit",
     )
     };
+    let hint = hint
+        .replace(
+            " · u 清空",
+            if model.marked.is_empty() {
+                ""
+            } else {
+                " · u 清空选中"
+            },
+        )
+        .replace(
+            " · u Clear",
+            if model.marked.is_empty() {
+                ""
+            } else {
+                " · u Clear selection"
+            },
+        );
     frame.render_widget(
         Paragraph::new(hint)
             .wrap(Wrap { trim: true })

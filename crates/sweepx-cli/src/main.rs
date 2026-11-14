@@ -250,9 +250,9 @@ enum Commands {
     /// Windows regular/deep scans also report shader caches, temporary data, crash diagnostics
     /// and the configured Hugging Face Hub cache. Temporary/diagnostic/model roots require
     /// separate user-data review; size alone never establishes disposability.
-    /// In the junk TUI, v reviews one specific temporary/diagnostic/model/project directory;
-    /// Enter confirms whole-directory Trash and Esc cancels. / filters existing results (space-separated terms match any).
-    /// Filtered Temp directories support Space/a selection and d for one batch confirmation (up to 4096 directories).
+    /// In the junk TUI, Space/a select current native directories in normal lists and search results;
+    /// d opens one final batch confirmation, Enter confirms whole-directory Trash and Esc cancels. / filters existing results (space-separated terms match any).
+    /// Native directory batches accept up to 4096 targets; no individual review is required.
     /// Cleanup runs on a serial background queue with progress; unrelated directories remain browsable.
     /// On Windows NTFS, p in the confirmation selects direct deletion; type DELETE and press Enter.
     /// This irreversible mode is separate from recycling and is never a fallback.

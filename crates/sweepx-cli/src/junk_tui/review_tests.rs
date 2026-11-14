@@ -210,6 +210,68 @@ fn blocked_cleanup_allows_unrelated_inspection_review_and_a_serial_second_job() 
 }
 
 #[test]
+fn confirmed_batches_execute_fifo_without_overlapping_or_restarting_the_scan() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, rows, bin) = batch_fixture();
+    let revision = provider.revision;
+    let first_path = rows[0].row.observed_native_path().unwrap();
+    let expected = rows
+        .iter()
+        .map(|row| row.row.observed_native_path().unwrap())
+        .collect::<Vec<_>>();
+    let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    let release = std::sync::Mutex::new(release_rx);
+    let first_order = Arc::clone(&order);
+    let destination = bin.path().to_path_buf();
+    let preview = provider
+        .prepare_reviews(&[rows[0].key.clone(), rows[1].key.clone()])
+        .unwrap();
+    provider
+        .confirm_reviews_with(preview.operation, move |row, cancel| {
+            let source = row.observed_native_path().unwrap();
+            first_order.lock().unwrap().push(source.clone());
+            if source == first_path {
+                started_tx.send(()).unwrap();
+                release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            let name = source.parent().unwrap().file_name().unwrap();
+            crate::trash_command::reviewed::trash_to_fixture(row, cancel, destination.join(name))
+        })
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let second_order = Arc::clone(&order);
+    let destination = bin.path().join("last");
+    let preview = provider.prepare_review(&rows[2].key).unwrap();
+    provider
+        .confirm_review_with(preview.operation, move |row, cancel| {
+            second_order
+                .lock()
+                .unwrap()
+                .push(row.observed_native_path().unwrap());
+            crate::trash_command::reviewed::trash_to_fixture(row, cancel, destination)
+        })
+        .unwrap();
+    assert_eq!(order.lock().unwrap().as_slice(), &expected[..1]);
+    assert_eq!(provider.cleanup_queue.len(), 1);
+    release_tx.send(()).unwrap();
+    wait_move(&mut provider).unwrap();
+    assert_eq!(*order.lock().unwrap(), expected);
+    assert_eq!(provider.revision, revision);
+    assert!(provider.cleanup_targets.is_empty());
+    assert!(
+        rows.iter()
+            .all(|row| !row.row.observed_native_path().unwrap().exists())
+    );
+    close(&mut provider);
+}
+
+#[test]
 fn cleanup_cancellation_preserves_not_submitted_targets_without_starting_a_scan() {
     let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
     let (_owner, mut provider, rows, _bin) = batch_fixture();

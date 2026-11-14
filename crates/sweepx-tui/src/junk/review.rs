@@ -1,4 +1,4 @@
-//! Explicit whole-directory decisions, including manually selected filtered Temp batches.
+//! One final whole-directory confirmation for explicitly selected native directories.
 
 use super::*;
 use crossterm::event::KeyEvent;
@@ -170,7 +170,7 @@ impl JunkModel {
                     {
                         provider.dismiss_reviewed_trash(view.preview.operation);
                         self.diagnostic(
-                            self.text("结果已变化，请重新审阅", "Results changed; review again")
+                            self.text("结果已变化，请重新确认", "Results changed; confirm again")
                                 .into(),
                         );
                     } else {
@@ -204,8 +204,8 @@ impl JunkModel {
         let Some(focused) = focused else {
             self.diagnostic(
                 self.text(
-                    "请展开到一个具体目录，再按 v 审阅",
-                    "Open a specific directory item, then press v to review",
+                    "请展开到具体目录，选择后按 d 确认清理",
+                    "Open directory items, select them and press d to confirm cleanup",
                 )
                 .into(),
             );
@@ -214,7 +214,7 @@ impl JunkModel {
         if !self.can_review(&focused) {
             self.diagnostic(
                 self.text(
-                    "此项不能在这里审阅回收；请完成检查或使用对应清理入口",
+                    "此项不能在这里清理；请完成检查或使用对应清理入口",
                     "Finish checking this item or use its dedicated cleanup workflow",
                 )
                 .into(),
@@ -311,7 +311,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                 "Permanently delete selected directories",
             )
         } else {
-            model.text("审阅后回收整个目录", "Review whole-directory Trash")
+            model.text("确认清理所选目录", "Confirm selected directory cleanup")
         },
         view.keys.len(),
         model.text("个目录", "directories"),
@@ -368,7 +368,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                     .title(if preview.permanent {
                         model.text("确认直接删除", "Confirm permanent deletion")
                     } else {
-                        model.text("审阅回收", "Reviewed Trash")
+                        model.text("清理确认", "Confirm cleanup")
                     }),
             ),
         frame.area(),
@@ -412,6 +412,9 @@ mod tests {
             false
         }
         fn allows_reviewed_trash(&self) -> bool {
+            true
+        }
+        fn allows_batch_review(&self) -> bool {
             true
         }
         fn retained_bytes(&self) -> usize {
@@ -515,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn review_is_single_directory_only_and_bulk_actions_cannot_select_it() {
+    fn directory_selection_uses_one_final_confirmation_without_extra_review() {
         let mut model = model(true);
         let mut provider = Provider::default();
         assert!(model.review_key(key(KeyCode::Char('v')), &mut provider));
@@ -533,18 +536,16 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            screen.contains("v Review directory"),
-            "review shortcut must fit an ordinary terminal"
+            screen.contains("d Confirm cleanup"),
+            "the final confirmation action must fit an ordinary terminal"
         );
-        for code in [KeyCode::Char('a'), KeyCode::Char(' '), KeyCode::Char('d')] {
+        for code in [KeyCode::Char('a'), KeyCode::Char('d')] {
             assert!(model.grouped_key(&mut key(code), &mut provider));
         }
-        assert!(model.marked.is_empty());
-        assert_eq!(provider.prepared, 0);
-        assert!(model.diagnostic.contains("v to review"));
-        assert!(!model.diagnostic.contains("not been fully checked"));
-        model.review_key(key(KeyCode::Char('v')), &mut provider);
+        assert_eq!(model.marked, BTreeSet::from(["review-target".into()]));
         assert_eq!(provider.prepared, 1);
+        assert_eq!(provider.confirmed, 0);
+        assert!(model.review.is_some());
         assert!(!model.eligible("review-target"));
         model.review_key(key(KeyCode::Esc), &mut provider);
         assert_eq!((provider.confirmed, provider.dismissed), (0, 1));

@@ -23,7 +23,7 @@ component reconstruction before observation, without canonicalization or followi
 
 Temporary roots include potentially valuable work. Diagnostic files may be needed for a bug
 report. Model caches may be actively used and can contain shared blobs and linked snapshots.
-All three remain visible with `user_data_requires_explicit_selection`; generic junk Trash
+All three remain visible with `user_data_requires_explicit_selection`; rule-driven `junk --trash`
 refuses them, including after historical candidate interpretation is refreshed. The interactive
 `v` action separately reviews one specific native directory and confirms whole-directory
 Trash; it does not change these classification policies. It does not label arbitrary
@@ -47,11 +47,12 @@ unknown and report-only, and is re-observed after filesystem-cache reuse.
 ## Explicit directory review in junk TUI
 
 On a specific temporary, diagnostic, Hub or project candidate, `v` opens an independent
-whole-directory review. Categories and application groups cannot use it. The preview shows
+whole-directory confirmation, also available through Space/a selection and d in ordinary
+lists or search results. Categories and application groups may select current native directories. The preview shows
 the lossless native path, logical size and missing coverage, and states that all contents,
 including source/models/unclassified or unread descendants, are included. `Enter` confirms;
-`Esc` cancels. Ordinary group selection, select-all and `junk --trash` retain their existing
-rule restrictions. npx/pnpm/OSDK/browser site-state inventories keep their dedicated workflows.
+`Esc` cancels. This is the final batch scope confirmation, with no prior individual-review
+step. `junk --trash` retains its rule restrictions. npx/pnpm/OSDK/browser site-state inventories keep their dedicated workflows.
 This action selects the entire Hub cache, not individual shared blobs or revisions; granular
 model/version cleanup still requires cache-aware tooling.
 
@@ -174,8 +175,9 @@ allocation, uniqueness and reclaimability remain unknown when only lengths were 
 The separate full-fact scanner mode retains its work cap and accounting contract. Inspection
 does not provide classification or execution authority, and its failure labels distinguish
 capacity, permission denial, changed identity and timeout. Review-only directory selection
-points to the existing single-directory `v` confirmation rather than suggesting that all
-descendant bytes must first become exact. Ordinary category/group selection still cannot opt in.
-Explicitly filtered Temp rows now support a bounded batch confirmation and serial queue.
+uses the same final batch confirmation as other native directory choices, without requiring
+all descendant bytes to become exact. Manual category/group selection can opt in; automatic
+rule-driven execution remains unchanged.
+Ordinary lists and filtered rows share bounded batch confirmation and a serial queue.
 Dedicated Windows recycling and separately confirmed NTFS direct deletion are described in
 [the batch cleanup contract](junk-batch-cleanup.md). Neither changes automatic classification.
