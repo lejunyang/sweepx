@@ -35,6 +35,9 @@ pub mod platform;
 mod quarantine_operation_tests;
 /// Worker-owned junk scans with bounded events and identity-bound refresh.
 pub mod session;
+/// Disk-backed, complete direct-directory inventories for explicit Windows Temp cleanup.
+#[cfg(windows)]
+pub mod temp_inventory;
 /// Native tool-cache formats and independent log-content checks shared by all junk entry points.
 pub mod tool_cache;
 

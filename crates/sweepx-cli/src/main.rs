@@ -33,6 +33,8 @@ mod managed_cache_tui;
 mod npx_command;
 mod pnpm_project;
 mod site_storage_command;
+#[cfg(windows)]
+mod temp_inventory_tui;
 mod trash_command;
 mod tui_adapter;
 use tui_adapter::tui_detail_rescan_provider;
@@ -261,6 +263,10 @@ enum Commands {
     /// macOS / includes verified System and Data volumes, sharing the ordinary scan's alias deduplication.
     /// Cargo target candidates report current manifests and bounded workspace/default output for a parent-cwd/no-CLI model; ownership and activity remain unverified.
     Junk {
+        /// Open the complete Windows Temp directory list, including small/unmeasured projects.
+        /// Search and select all matching directories across pages; confirm once before cleanup.
+        #[arg(long, requires = "tui", conflicts_with_all = ["deep", "rules", "roots", "quarantine_dir"])]
+        temp_items: bool,
         /// Open categories, applications/projects, and nested cleanup items. No roots defaults to
         /// regular cleanup; --deep traverses the system disk with all supported rules.
         /// Space selects eligible items; d previews the selection, Enter confirms. Moves selected
@@ -781,6 +787,7 @@ fn main() -> ProcessExitCode {
         },
         Commands::Junk {
             tui,
+            temp_items,
             timings,
             details,
             system,
@@ -813,6 +820,25 @@ fn main() -> ProcessExitCode {
                 ) {
                     eprintln!("{message}");
                     return ProcessExitCode::from(2);
+                }
+                if temp_items {
+                    #[cfg(windows)]
+                    {
+                        let scratch =
+                            match state_dir_from_explicit_or_default(cli.state_dir.as_deref()) {
+                                Ok(root) => root,
+                                Err(error) => {
+                                    eprintln!("{error}");
+                                    return ProcessExitCode::from(2);
+                                }
+                            };
+                        return temp_inventory_tui::run(scratch, context.locale(), size_unit, sort);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        eprintln!("--temp-items is available for Windows Temp directories only");
+                        return ProcessExitCode::from(2);
+                    }
                 }
                 let roots = match if deep {
                     Ok(default_full_scan_roots())
@@ -3051,6 +3077,27 @@ mod tests {
         assert!(validate_tui_environment(OutputFormat::Ndjson, true, true).is_err());
         assert!(validate_tui_environment(OutputFormat::Human, false, true).is_err());
         assert!(validate_tui_environment(OutputFormat::Human, true, false).is_err());
+    }
+
+    #[test]
+    fn complete_temp_inventory_requires_tui_and_rejects_other_scan_scopes() {
+        let cli = Cli::try_parse_from(["sweepx", "junk", "--tui", "--temp-items"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Junk {
+                tui: true,
+                temp_items: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["sweepx", "junk", "--temp-items"]).is_err());
+        assert!(
+            Cli::try_parse_from(["sweepx", "junk", "--tui", "--temp-items", "--deep"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["sweepx", "junk", "--tui", "--temp-items", "C:\\projects"])
+                .is_err()
+        );
     }
 
     #[test]

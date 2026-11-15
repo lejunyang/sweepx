@@ -426,6 +426,16 @@ impl PlatformJunkEvidence {
     pub fn for_rule(&self, rule: &PlatformJunkRule) -> Option<&PlatformRuleEvidence> {
         self.by_rule.get(&rule.id)
     }
+
+    /// Native layout anchor spellings observed for a rule in this invocation. These paths
+    /// narrow read-only discovery; they do not supply identity or cleanup authority.
+    pub fn native_rule_roots<'a>(&'a self, rule_id: &str) -> impl Iterator<Item = &'a Path> + 'a {
+        self.layout_roots
+            .get(rule_id)
+            .into_iter()
+            .flatten()
+            .map(|root| root.path.as_path())
+    }
 }
 
 /// Shared classifier over admitted project/platform rules and this invocation's evidence.

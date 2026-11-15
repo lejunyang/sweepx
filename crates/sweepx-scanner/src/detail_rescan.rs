@@ -23,9 +23,11 @@ use sweepx_platform::{
 use thiserror::Error;
 
 mod file_content;
+mod inventory;
 mod lookup;
 use crate::volume_scope::{self, VolumeScopeError};
 pub use file_content::{FileContentError, FileContentRequest};
+pub use inventory::DirectChildObservation;
 #[cfg(all(
     test,
     any(

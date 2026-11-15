@@ -125,6 +125,11 @@ the parent session, its revision, or its candidate registry.
 
 ## Windows Temp reporting scopes and recovery
 
+The candidate summary described below is not a complete selectable directory list. Windows
+interactive cleanup now provides a separate [complete Temp inventory](temp-inventory-selection.md)
+through `junk --tui --temp-items`, `t`, or Enter on Temp. Its disk-backed search/all-matches
+selection includes tiny and unmeasured direct project directories across every page.
+
 The native Temp anchor identifies a review scope, not automatic disposability. Closed-directory
 classification uses the existing aggregate and loaded rule service. It reports the parent and
 expands direct child workspaces with at least 16 MiB of actually observed logical data. Nested

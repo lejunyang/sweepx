@@ -56,6 +56,8 @@ pub(crate) fn run(
         ScanScope::Deep => ("deep", JunkSessionRequest::deep(roots)),
         ScanScope::Directories => ("custom", JunkSessionRequest::new(roots)),
     };
+    #[cfg(windows)]
+    let temp_scratch = cache_state_root.clone();
     if let Some(root) = cache_state_root {
         request.set_state_cache(root);
     }
@@ -72,6 +74,11 @@ pub(crate) fn run(
         }
     };
     let mut provider = Provider::new(session);
+    provider.locale = locale;
+    #[cfg(windows)]
+    {
+        provider.temp_scratch = temp_scratch;
+    }
     provider.scan_mode = scan_mode;
     provider.limits.bytes = candidate_byte_budget;
     #[cfg(target_os = "linux")]
@@ -298,6 +305,9 @@ impl Default for RetentionLimits {
 }
 
 struct Provider {
+    locale: Locale,
+    #[cfg(windows)]
+    temp_scratch: Option<PathBuf>,
     locations: BTreeMap<String, PathBuf>,
     pending_item_refresh: Option<PathBuf>,
     scan_mode: &'static str,
@@ -396,6 +406,9 @@ impl Provider {
 
     fn new(session: JunkSession) -> Self {
         Self {
+            locale: Locale::EnUs,
+            #[cfg(windows)]
+            temp_scratch: None,
             locations: BTreeMap::new(),
             pending_item_refresh: None,
             scan_mode: "custom",
@@ -911,6 +924,35 @@ impl Provider {
 }
 
 impl JunkProvider for Provider {
+    fn temp_inventory_available(&self) -> bool {
+        cfg!(windows)
+    }
+    fn open_temp_inventory(
+        &mut self,
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        #[cfg(windows)]
+        {
+            crate::temp_inventory_tui::provider(self.temp_scratch.clone(), self.locale).map(Some)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
+    }
+    fn temp_inventory_closed(&mut self) {
+        for row in self
+            .rows
+            .values()
+            .filter(|row| row.rule() == "windows.user-temp")
+        {
+            self.historical.insert(row.key.clone());
+            self.pending.push_back(JunkEvent::Invalidated {
+                revision: self.revision,
+                key: row.key.clone(),
+            });
+        }
+    }
     fn preview_reviewed_trash(
         &mut self,
         key: &str,

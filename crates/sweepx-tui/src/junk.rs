@@ -38,6 +38,7 @@ mod grouped;
 mod issues;
 pub use issues::JunkIssueKind;
 mod inspection;
+pub mod temp_inventory;
 pub use grouped::JunkGrouping;
 pub use inspection::JunkInspection;
 mod review;
@@ -200,6 +201,18 @@ pub enum JunkEvent {
 
 /// Nonblocking bridge to scanning and Trash workers. Implementations must not do native work here.
 pub trait JunkProvider {
+    /// Whether a complete, independent Windows Temp directory inventory is available.
+    fn temp_inventory_available(&self) -> bool {
+        false
+    }
+    /// Enqueue an independent complete Temp inventory; construction must not perform IO.
+    fn open_temp_inventory(
+        &mut self,
+    ) -> Result<Option<Box<dyn temp_inventory::TempInventoryProvider>>, String> {
+        Ok(None)
+    }
+    /// Mark parent observations stale after the independent inventory closes.
+    fn temp_inventory_closed(&mut self) {}
     /// Enables hierarchical junk presentation; other analyses retain their existing lists.
     fn grouped(&self) -> bool {
         false
@@ -346,6 +359,7 @@ pub struct JunkModel {
     /// Latest modal's display-only choices; at most 32 bounded paths, never provider Trash keys.
     review_paths: Vec<String>,
     inspection_text: Option<(String, u16)>,
+    temp_inventory_available: bool,
     trash_preview: Option<Vec<String>>,
     trash_preview_offset: u16,
     review: Option<review::ReviewView>,
@@ -389,6 +403,7 @@ impl JunkModel {
             quarantine: None,
             review_paths: Vec::new(),
             inspection_text: None,
+            temp_inventory_available: false,
             trash_preview: None,
             trash_preview_offset: 0,
             review: None,
@@ -1250,6 +1265,7 @@ pub fn run_junk_loop<
     provider: &mut P,
     termination: &T,
 ) -> Result<u8, BrowserError> {
+    model.temp_inventory_available = provider.temp_inventory_available();
     loop {
         if let Some(signal) = termination.termination_signal() {
             return Ok(128u8.saturating_add(signal));
@@ -1358,6 +1374,38 @@ pub fn run_junk_loop<
             continue;
         }
         if model.quarantine_key(key, provider) {
+            continue;
+        }
+        let focused = match &model.grouped {
+            Some(view) => view.focused_candidate(),
+            None => model.order.get(model.cursor).cloned(),
+        };
+        let focused_temp = key.code == KeyCode::Enter
+            && focused
+                .and_then(|key| model.rows.get(&key))
+                .is_some_and(|row| row.row.rule() == "windows.user-temp");
+        if model.temp_inventory_available && (key.code == KeyCode::Char('t') || focused_temp) {
+            match provider.open_temp_inventory() {
+                Ok(Some(mut child)) => {
+                    let result = temp_inventory::run_temp_inventory_loop(
+                        terminal,
+                        events,
+                        termination,
+                        child.as_mut(),
+                        model.locale,
+                        model.unit,
+                        model.sort,
+                    );
+                    child.close();
+                    provider.temp_inventory_closed();
+                    let code = result?;
+                    if code >= 128 {
+                        return Ok(code);
+                    }
+                }
+                Ok(None) => model.diagnostic("Temp inventory unavailable".into()),
+                Err(error) => model.diagnostic(error),
+            }
             continue;
         }
         if key.code == KeyCode::Char('e') && model.presentation == ResultPresentation::Junk {

@@ -1006,15 +1006,22 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             "{} · {} · {}\n{}{}\n{}",
             model.text("Enter 展开 · Space 选择", "Enter Open · Space Select"),
             if matches!(view.location, Location::Search) {
-                model.text("a 全选匹配项", "a Select matches")
+                model.text("a 全选已列匹配项", "a Select listed matches")
             } else {
                 model.text("a 全选当前列表", "a Select current list")
             },
             model.text("d 清理确认", "d Confirm cleanup"),
-            model.text(
-                "/ 搜索 · i 文件详情 · e 未检查项",
-                "/ Search · i Files · e Unchecked locations"
-            ),
+            if model.temp_inventory_available {
+                model.text(
+                    "/ 筛选已列候选 · t 全部Temp目录 · i 文件 · e 未检查",
+                    "/ Filter listed · t All Temp directories · i Files · e Unchecked",
+                )
+            } else {
+                model.text(
+                    "/ 筛选已列候选 · i 文件详情 · e 未检查项",
+                    "/ Filter listed candidates · i Files · e Unchecked locations",
+                )
+            },
             if model.marked.is_empty() {
                 ""
             } else {
