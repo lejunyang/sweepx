@@ -23,6 +23,16 @@ existing 256-item bound. `v` remains only a compatibility shortcut to the focuse
 The footer shows `u Clear selection` only while selections exist; search help uses no
 user-specific directory examples.
 
+Selection counts derive from current marked keys in the header, never a retained diagnostic
+snapshot. Accepted submissions immediately transfer only their confirmed keys from marked to
+pending state, preserving unrelated selections and earlier pending jobs. Cancelling or rejecting
+confirmation leaves selection intact. Completion/failure does not restore an old selection.
+
+Details contain content, coverage and whole-directory scope; keyboard shortcuts belong in the
+footer. Paths and descriptions are escaped independently before adding presentation line breaks,
+so a layout newline is not replaced as though it were an unsafe filename control character.
+Filename control characters still cannot reach the terminal unescaped.
+
 `d` creates one confirmation for the explicit selection. It shows count, observed logical size,
 coverage caveats, whole-directory scope and all native paths. It does not perform an additional
 content analysis. Source, models and unclassified/unread descendants are included in a confirmed

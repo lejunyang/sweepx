@@ -20,6 +20,63 @@ fn fixture() -> (tempfile::TempDir, Provider, Arc<Row>, tempfile::TempDir) {
     (owner, provider, row, bin)
 }
 
+#[test]
+fn row_context_reports_data_and_coverage_without_repeating_keyboard_shortcuts() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    for (rule, policy, complete) in [
+        (
+            "windows.user-temp",
+            JunkExecutionPolicy::RequireUserDataSelection,
+            false,
+        ),
+        (
+            "windows.user-temp",
+            JunkExecutionPolicy::RequireUserDataSelection,
+            true,
+        ),
+        (
+            "windows.nvidia-shader-cache",
+            JunkExecutionPolicy::NativeRevalidationRequired,
+            true,
+        ),
+        ("rust.target", JunkExecutionPolicy::ReportOnly, true),
+        ("tool.npm-npx", JunkExecutionPolicy::ReportOnly, true),
+        ("tool.npm-other-data", JunkExecutionPolicy::ReportOnly, true),
+        ("tool.unknown-cache", JunkExecutionPolicy::ReportOnly, true),
+    ] {
+        let mut observed = (*row.row).clone();
+        observed.candidate.rule_id = rule.into();
+        observed.candidate.execution_policy = policy;
+        match &mut observed.facts {
+            sweepx_core::junk::session::JunkSessionFacts::Directory(aggregate) => {
+                aggregate.coverage.complete = complete
+            }
+            #[cfg(target_os = "linux")]
+            sweepx_core::junk::session::JunkSessionFacts::LinuxTemporary { .. } => {
+                panic!("directory fixture required")
+            }
+        }
+        let visible = Row {
+            key: row.key.clone(),
+            native_key: row.native_key,
+            revision: row.revision,
+            current: true,
+            preview: false,
+            row: Arc::new(observed),
+        };
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            let context = visible.user_context(locale);
+            assert!(!context.is_empty());
+            for shortcut in ["Space", "Enter", "按 e", "按 d", "按 i", "press "] {
+                assert!(!context.contains(shortcut), "{rule}: {context}");
+            }
+            assert!(!context.contains('\n'));
+        }
+    }
+    close(&mut provider);
+}
+
 fn wait_move(provider: &mut Provider) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut result = None;

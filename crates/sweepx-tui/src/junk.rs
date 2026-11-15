@@ -429,6 +429,16 @@ impl JunkModel {
         self.diagnostic = message;
     }
 
+    fn cleanup_submitted(&mut self, keys: impl IntoIterator<Item = String>) {
+        // A queued target is no longer an editable selection. Keep unrelated selections and
+        // already running jobs independent; a rejected submission never reaches this method.
+        for key in keys {
+            self.marked.remove(&key);
+            self.trash_pending.insert(key);
+        }
+        self.dirty = true;
+    }
+
     fn apply(&mut self, event: JunkEvent) {
         if let JunkEvent::TrashProgress {
             completed,
@@ -1327,7 +1337,7 @@ pub fn run_junk_loop<
                     model.trash_preview = None;
                     if !model.busy && keys.iter().all(|key| model.eligible(key)) {
                         match provider.trash(&keys) {
-                            Ok(()) => model.trash_pending.extend(keys),
+                            Ok(()) => model.cleanup_submitted(keys),
                             Err(error) => model.diagnostic(error),
                         }
                     }
@@ -1545,7 +1555,7 @@ pub fn run_junk_loop<
                         continue;
                     }
                     match provider.trash(&keys) {
-                        Ok(()) => model.trash_pending.extend(keys),
+                        Ok(()) => model.cleanup_submitted(keys),
                         Err(error) => model.diagnostic(error),
                     }
                 } else {

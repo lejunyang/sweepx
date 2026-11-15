@@ -545,12 +545,6 @@ impl JunkModel {
             return;
         }
         self.marked = selection;
-        self.diagnostic(format!(
-            "{} {} {}",
-            self.text("已选择", "Selected"),
-            self.marked.len(),
-            self.text("项", "items")
-        ));
     }
 
     /// Returns true when the hierarchy consumed the key. Leaf inspection continues through the
@@ -596,7 +590,7 @@ impl JunkModel {
                         );
                     } else {
                         match provider.trash(&keys) {
-                            Ok(()) => self.trash_pending.extend(keys),
+                            Ok(()) => self.cleanup_submitted(keys),
                             Err(error) => self.diagnostic(error),
                         }
                     }
@@ -947,9 +941,9 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let mut state = TableState::default()
         .with_selected((!view.nodes.is_empty()).then_some(view.cursor.saturating_sub(start)));
     frame.render_stateful_widget(table, list, &mut state);
-    let description = view.nodes.get(view.cursor).map_or_else(
+    let description: Vec<String> = view.nodes.get(view.cursor).map_or_else(
         || {
-            if model.busy {
+            vec![if model.busy {
                 model
                     .text(
                         "正在扫描，结果会逐步出现",
@@ -966,57 +960,69 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             } else {
                 model
                     .text(
-                        "有位置未检查，按 e 查看原因",
-                        "Some locations were not checked. Press e for details",
+                        "有位置未检查，统计不完整",
+                        "Some locations were not checked; accounting is incomplete",
                     )
                     .into()
-            }
+            }]
         },
         |node| {
             node.candidate
                 .as_ref()
                 .and_then(|key| model.rows.get(key))
                 .map_or_else(
-                    || node.label.clone(),
-                    |row| format!("{}\n{}", row.row.path(), row.row.user_context(model.locale)),
+                    || vec![node.label.clone()],
+                    |row| {
+                        vec![
+                            row.row.path().to_owned(),
+                            row.row.user_context(model.locale),
+                        ]
+                    },
                 )
         },
     );
+    // Escape each external field before inserting our own line boundaries. Sanitizing the
+    // combined paragraph turns its layout newlines into replacement characters.
+    let mut detail_lines = model
+        .diagnostic
+        .lines()
+        .map(|line| ratatui::text::Line::raw(crate::live::sanitize_terminal_text(line)))
+        .collect::<Vec<_>>();
+    detail_lines.extend(
+        description
+            .iter()
+            .map(|field| ratatui::text::Line::raw(crate::live::sanitize_terminal_text(field))),
+    );
     frame.render_widget(
-        Paragraph::new(format!(
-            "{}\n{}",
-            crate::live::sanitize_terminal_text(&model.diagnostic),
-            crate::live::sanitize_terminal_text(&description)
-        ))
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(detail_lines)
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL)),
         detail,
     );
     let help_text = if view.editing {
         model.text("搜索路径或规则；空格分隔多个词，匹配任意一个\nEnter 应用 · Esc 取消编辑 · Backspace 删除字符 · Ctrl-U 清空搜索", "Search paths or rules; space-separated terms match any\nEnter Apply · Esc Cancel editing · Backspace Erase · Ctrl-U Clear search").to_owned()
     } else {
         format!(
-            "{}\n{}{}{}",
-            model.text(
-                "Enter 展开 · Space 选择 · d 清理确认 · i 文件详情",
-                "Enter Open · Space Select · d Confirm cleanup · i Files"
-            ),
+            "{} · {} · {}\n{}{}\n{}",
+            model.text("Enter 展开 · Space 选择", "Enter Open · Space Select"),
             if matches!(view.location, Location::Search) {
-                model.text("/ 搜索筛选 · a 全选匹配项", "/ Search · a Select matches")
+                model.text("a 全选匹配项", "a Select matches")
             } else {
-                model.text(
-                    "/ 搜索筛选 · a 全选当前列表",
-                    "/ Search · a Select current list",
-                )
+                model.text("a 全选当前列表", "a Select current list")
             },
+            model.text("d 清理确认", "d Confirm cleanup"),
+            model.text(
+                "/ 搜索 · i 文件详情 · e 未检查项",
+                "/ Search · i Files · e Unchecked locations"
+            ),
             if model.marked.is_empty() {
                 ""
             } else {
                 model.text(" · u 清空选中", " · u Clear selection")
             },
             model.text(
-                " · Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 取消 · q 退出",
-                " · Esc Back/Clear filter · f Update · r/R Refresh · c Cancel · q Quit"
+                "Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 取消 · q 退出",
+                "Esc Back/Clear filter · f Update · r/R Refresh · c Cancel · q Quit"
             )
         )
     };
@@ -1224,6 +1230,7 @@ mod tests {
         refreshed: Vec<Vec<String>>,
         reviewed: Vec<Vec<String>>,
         confirmed: Vec<u64>,
+        reject_confirmation: bool,
     }
     impl JunkProvider for Provider {
         fn poll(&mut self) -> Option<JunkEvent> {
@@ -1257,6 +1264,9 @@ mod tests {
             })
         }
         fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
+            if self.reject_confirmation {
+                return Err("queue is full".into());
+            }
             self.confirmed.push(operation);
             Ok(())
         }
@@ -1495,6 +1505,124 @@ mod tests {
     }
 
     #[test]
+    fn detail_fields_keep_separate_lines_and_escape_input_controls_without_corrupting_layout() {
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            for width in [80, 120] {
+                for unsafe_input in [false, true] {
+                    let mut model = model();
+                    model.locale = locale;
+                    let path = if unsafe_input {
+                        "C:\\Temp\\claude-项目\u{1b}[31m\nsuffix"
+                    } else {
+                        "C:\\Temp\\claude-项目"
+                    };
+                    model.apply(JunkEvent::Candidate {
+                        revision: 0,
+                        current: true,
+                        historical: false,
+                        row: Arc::new(Item {
+                            key: "item".into(),
+                            ancestors: vec![],
+                            owner: "Temp".into(),
+                            path: path.into(),
+                            bytes: known(10),
+                            allowed: false,
+                            complete: true,
+                        }),
+                    });
+                    model.reorder();
+                    let mut provider = Provider::default();
+                    for _ in 0..2 {
+                        press(&mut model, &mut provider, KeyCode::Enter);
+                    }
+                    let mut terminal =
+                        Terminal::new(ratatui::backend::TestBackend::new(width, 28)).unwrap();
+                    terminal.draw(|frame| render_junk(frame, &model)).unwrap();
+                    let lines = terminal
+                        .backend()
+                        .buffer()
+                        .content
+                        .chunks(usize::from(width))
+                        .map(|row| {
+                            row.iter()
+                                .map(|cell| cell.symbol())
+                                .collect::<String>()
+                                .replace(' ', "")
+                        })
+                        .collect::<Vec<_>>();
+                    let context_row = lines
+                        .iter()
+                        .position(|line| line == "│fixture│")
+                        .expect("context has its own line");
+                    assert!(
+                        lines[context_row - 1].contains(&crate::live::sanitize_terminal_text(path))
+                    );
+                    assert!(!lines.iter().any(|line| line.contains('\u{1b}')));
+                    if !unsafe_input {
+                        assert!(!lines.iter().any(|line| line.contains('\u{fffd}')));
+                    }
+                    let help = lines[lines.len() - 4..].join("");
+                    assert!(help.contains(model.text("e未检查项", "eUncheckedlocations")));
+                    assert!(help.contains(model.text("d清理确认", "dConfirmcleanup")));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accepted_confirmation_clears_only_submitted_selection_and_failed_or_cancelled_confirmation_keeps_it()
+     {
+        for result in [None, Some("interrupted".to_owned())] {
+            let mut model = model();
+            for key in ["first", "second"] {
+                add(&mut model, key, &[], "Temp", known(10), false);
+            }
+            let mut provider = Provider::default();
+            press(&mut model, &mut provider, KeyCode::Char('a'));
+            assert!(
+                model.diagnostic.is_empty(),
+                "selection counts belong to live header state"
+            );
+            let expected = BTreeSet::from(["first".into(), "second".into()]);
+            model.review_many(vec!["first".into()], &mut provider);
+            model.review_key(
+                KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+                &mut provider,
+            );
+            assert_eq!(model.marked, expected);
+            provider.reject_confirmation = true;
+            model.review_many(vec!["first".into()], &mut provider);
+            model.review_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut provider,
+            );
+            assert_eq!(model.marked, expected);
+            assert!(model.trash_pending.is_empty());
+            provider.reject_confirmation = false;
+            model.trash_pending.insert("already-running".into());
+            model.review_many(vec!["first".into()], &mut provider);
+            model.review_key(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                &mut provider,
+            );
+            assert_eq!(model.marked, BTreeSet::from(["second".into()]));
+            assert_eq!(
+                model.trash_pending,
+                BTreeSet::from(["already-running".into(), "first".into()])
+            );
+            model.apply(JunkEvent::TrashResult {
+                key: "first".into(),
+                error: result,
+            });
+            assert_eq!(model.marked, BTreeSet::from(["second".into()]));
+            assert_eq!(
+                model.trash_pending,
+                BTreeSet::from(["already-running".into()])
+            );
+        }
+    }
+
+    #[test]
     fn permanent_mode_requires_explicit_switch_and_typed_confirmation_for_the_same_batch() {
         let mut model = model();
         add(&mut model, "omem-a", &[], "Temp", known(10), false);
@@ -1545,6 +1673,10 @@ mod tests {
             "the original recycle operation ID must not be reused"
         );
         assert!(provider.trashed.is_empty());
+        assert!(
+            model.marked.is_empty(),
+            "confirmed permanent work is pending rather than selected"
+        );
     }
 
     #[test]
@@ -1600,6 +1732,7 @@ mod tests {
         press(&mut model, &mut provider, KeyCode::Char('d'));
         press(&mut model, &mut provider, KeyCode::Enter);
         assert_eq!(provider.trashed, ["second"]);
+        assert!(model.marked.is_empty());
         assert_eq!(
             model.trash_pending,
             BTreeSet::from(["first".into(), "second".into()])

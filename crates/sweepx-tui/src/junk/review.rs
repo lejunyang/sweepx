@@ -176,7 +176,7 @@ impl JunkModel {
                     } else {
                         match provider.confirm_reviewed_trash(view.preview.operation) {
                             Ok(()) => {
-                                self.trash_pending.extend(view.keys);
+                                self.cleanup_submitted(view.keys);
                             }
                             Err(error) => self.diagnostic(error),
                         }

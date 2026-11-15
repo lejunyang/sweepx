@@ -169,20 +169,17 @@ impl JunkRow for Row {
         use sweepx_core::junk::candidate::JunkExecutionPolicy as Policy;
         let candidate = &self.row.candidate;
         let (zh, en) = if self.preview || !self.current {
-            (
-                "等待本次检查，完成后可查看和选择。",
-                "Waiting for the current check before selection.",
-            )
+            ("等待本次检查。", "Waiting for the current check.")
         } else if !self.row.complete() {
             if self.allows_reviewed_trash() {
                 (
-                    "部分内容未读完，按 e 查看原因；Space 选择，d 统一确认清理整个目录。",
-                    "Some contents were not read; e shows reasons, Space selects and d confirms whole-directory cleanup.",
+                    "部分内容未读完，大小未完整统计；清理范围包含整个目录。",
+                    "Some contents were not read; size is incomplete. Cleanup includes the entire directory.",
                 )
             } else {
                 (
-                    "部分内容未能读取，按 e 查看位置和原因。",
-                    "Some contents could not be read; press e for locations and reasons.",
+                    "部分内容未能读取，统计不完整。",
+                    "Some contents could not be read; accounting is incomplete.",
                 )
             }
         } else if matches!(
@@ -190,43 +187,43 @@ impl JunkRow for Row {
             "tool.npm-npx" | "tool.pnpm-store"
         ) {
             (
-                "按 Enter 查看包、版本和清理选项。",
-                "Press Enter for packages, versions and cleanup options.",
+                "包含包、版本及引用信息，使用专用清理流程。",
+                "Contains package, version and reference information; uses a dedicated cleanup workflow.",
             )
         } else if candidate.rule_id == "tool.npm-other-data" {
             (
-                "npm 旧版或其他工具留下的数据。用途尚未确认，按 Enter 查看文件。",
-                "Legacy npm or other tool data. Purpose is unconfirmed; press Enter to inspect files.",
+                "npm 旧版或其他工具留下的数据，用途尚未确认。",
+                "Legacy npm or other tool data; purpose is unconfirmed.",
             )
         } else if candidate.rule_id.starts_with("tool.")
             && candidate.execution_policy != Policy::NativeRevalidationRequired
         {
             (
-                "暂时保留：部分内容的格式或用途尚未确认。按 Enter 查看文件。",
-                "Retained: the format or purpose of some contents is unconfirmed. Press Enter to inspect files.",
+                "部分内容的格式或用途尚未确认，当前保留。",
+                "Retained: the format or purpose of some contents is unconfirmed.",
             )
         } else {
             match candidate.execution_policy {
                 Policy::NativeRevalidationRequired => (
-                    "Space 选择，d 确认清理；应用可能重新生成这些内容。",
-                    "Space selects and d confirms cleanup; applications may rebuild these contents.",
+                    "应用可能重新生成这些缓存。",
+                    "Applications may rebuild these caches.",
                 ),
-                Policy::NotChecked => ("尚未检查，请刷新。", "Not checked yet; refresh this item."),
+                Policy::NotChecked => ("尚未检查。", "Not checked yet."),
                 Policy::RequireUserDataSelection => (
                     if self.allows_reviewed_trash() {
-                        "包含应用或用户数据；Space 选择，d 统一确认整个目录，i 查看文件。"
+                        "包含应用或用户数据，确认的清理范围是整个目录。"
                     } else {
-                        "包含应用或用户数据，需单独查看和选择。"
+                        "包含应用或用户数据，尚不满足通用清理条件。"
                     },
                     if self.allows_reviewed_trash() {
-                        "Contains application/user data; Space selects, d confirms entire directories, i opens files."
+                        "Contains application/user data; confirmation includes the entire directory."
                     } else {
-                        "Contains application or user data requiring separate review and selection."
+                        "Contains application or user data not admitted to generic cleanup."
                     },
                 ),
                 Policy::ReportOnly | Policy::RequireProjectOwnershipAndActivity => (
-                    "项目可能仍需要这些内容；Space 选择，d 统一确认整个目录，i 查看文件。",
-                    "The project may still need these contents; Space selects, d confirms entire directories, i opens files.",
+                    "项目可能仍需要这些内容，清理范围包含整个目录。",
+                    "The project may still need these contents; cleanup includes the entire directory.",
                 ),
             }
         };
