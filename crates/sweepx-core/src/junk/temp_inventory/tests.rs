@@ -218,6 +218,39 @@ fn late_size_failure_cannot_undo_a_confirmed_removal() {
 }
 
 #[test]
+fn late_original_scan_sizes_do_not_restore_certainty_after_a_partial_cleanup_failure() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("project")).unwrap();
+    let index = TempDirectoryIndex::build(
+        root,
+        Some(fixture.path()),
+        &CancellationToken::new(),
+        |_| {},
+    )
+    .unwrap();
+    let id = index.page("", 0).unwrap().rows[0].id;
+    let mut observations = index.observations().unwrap();
+    observations
+        .measured(id, &sweepx_platform::known_u128(123))
+        .unwrap();
+    observations
+        .cleaned(id, &Err("stopped after partial native work".into()))
+        .unwrap();
+    observations
+        .measured_batch(&[(id, sweepx_platform::known_u128(456))])
+        .unwrap();
+    observations
+        .measured(id, &sweepx_platform::known_u128(789))
+        .unwrap();
+    let row = observations.get(id).unwrap();
+    assert!(!row.removed);
+    assert!(matches!(row.bytes, EvidenceValue::NotChecked { .. }));
+    assert_eq!(row.error, "stopped after partial native work");
+}
+
+#[test]
 fn cancelled_enumeration_never_publishes_a_complete_index() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("root");

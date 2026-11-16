@@ -486,9 +486,20 @@ pub trait JunkClassifier {
 /// and rule decision have been admitted. This interface does not provide Git enrichment, a UI
 /// queue or execution authority. Cancellation uses the scan's existing token.
 pub trait ClassifiedScanObserver {
+    /// Observes an admitted scan root before optional root retention. Separate from non-root
+    /// entries so existing file/candidate observers keep their historical callback scope.
+    fn on_root(&mut self, _entry: &ScannedEntry) {}
     /// Observes each current entry before optional row retention or directory classification.
     /// A borrowed fact is not execution authorization; expensive work belongs off the UI thread.
     fn on_entry(&mut self, _entry: &ScannedEntry) {}
+
+    /// The directory's direct native enumeration finished without truncation or cancellation.
+    /// Descendant traversal may still be running; this never claims complete recursive size.
+    fn on_directory_enumerated(&mut self, _id: &ScanEntryId) {}
+
+    /// Final statistics for an observed directory, before classification or row retention.
+    /// Unclassified small directories have the same accounting contract as candidate rows.
+    fn on_directory_closed(&mut self, _entry: &ScannedEntry, _aggregate: &DirectoryAggregate) {}
 
     /// Requests current file metadata rather than logical-length-only cache reuse.
     /// Required for analyses consuming `on_entry` for every regular file, including backends
@@ -847,6 +858,9 @@ impl<'a> CollectingScanSink<'a> {
         aggregate: &DirectoryAggregate,
     ) -> Option<bool> {
         let entry = self.pending_directories.remove(id)?;
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_directory_closed(&entry, aggregate);
+        }
         let is_root = self.pending_root_ids.remove(id);
         let cost = Self::row_cost(&entry);
         let independent = self
@@ -973,6 +987,9 @@ impl<'a> CollectingScanSink<'a> {
 
 impl ScanSink for CollectingScanSink<'_> {
     fn push_root(&mut self, root: &Path, entry: ScannedEntry) -> Result<(), ScanError> {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_root(&entry);
+        }
         if self.classifier.is_some() {
             // Hold the root until its aggregate arrives; it is classified there like every
             // directory, then routed to `summary.roots`.
@@ -1324,6 +1341,9 @@ impl ScanSink for CollectingScanSink<'_> {
     }
 
     fn note_directory_enumerated(&mut self, id: &ScanEntryId) {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_directory_enumerated(id);
+        }
         if self.scoped && self.admit_metadata(128usize.saturating_add(id.as_str().len()), true) {
             self.enumerated_directories.insert(id.clone());
         }

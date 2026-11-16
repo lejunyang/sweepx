@@ -17,6 +17,18 @@ pub struct InventoryObservations {
     _directory: Arc<tempfile::TempDir>,
 }
 impl InventoryObservations {
+    /// Commits a bounded batch of ordinary-scan size observations. No transaction spans traversal.
+    pub fn measured_batch(&mut self, rows: &[(u64, ByteValue)]) -> Result<(), String> {
+        if rows.len() > 256 {
+            return Err("size batch exceeds bound".into());
+        }
+        let transaction = self.db.transaction().map_err(failure)?;
+        for (id, bytes) in rows {
+            transaction.execute("INSERT INTO observations(id,bytes) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE removed=0 AND dirty=0",
+                params![i64::try_from(*id).map_err(failure)?, serde_json::to_string(bytes).map_err(failure)?]).map_err(failure)?;
+        }
+        transaction.commit().map_err(failure)
+    }
     pub(super) fn open(directory: Arc<tempfile::TempDir>) -> Result<Self, String> {
         let path = directory.path().join("observations.sqlite");
         let db = Connection::open_with_flags(
@@ -32,7 +44,7 @@ impl InventoryObservations {
             .map_err(failure)?;
         // DELETE journals are bounded by the 64 MiB database. No long-lived transaction spans
         // filesystem observation or deletion; readers cannot keep an unbounded WAL alive.
-        db.execute_batch("PRAGMA max_page_count=16384; PRAGMA mmap_size=0; PRAGMA cache_size=-256; PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, bytes TEXT, removed INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '');").map_err(failure)?;
+        db.execute_batch("PRAGMA max_page_count=16384; PRAGMA mmap_size=0; PRAGMA cache_size=-256; PRAGMA trusted_schema=OFF; CREATE TABLE IF NOT EXISTS observations(id INTEGER PRIMARY KEY, bytes TEXT, removed INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', dirty INTEGER NOT NULL DEFAULT 0);").map_err(failure)?;
         Ok(Self {
             db,
             _directory: directory,
@@ -70,7 +82,7 @@ impl InventoryObservations {
 
     /// Records measured logical size without overriding a confirmed cleanup result.
     pub fn measured(&self, id: u64, bytes: &ByteValue) -> Result<(), String> {
-        self.db.execute("INSERT INTO observations(id,bytes) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE removed=0",
+        self.db.execute("INSERT INTO observations(id,bytes) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET bytes=excluded.bytes WHERE removed=0 AND dirty=0",
             params![i64::try_from(id).map_err(failure)?, serde_json::to_string(bytes).map_err(failure)?]).map_err(failure)?;
         Ok(())
     }
@@ -78,18 +90,20 @@ impl InventoryObservations {
     /// Records an unavailable size without undoing a concurrently confirmed removal.
     pub fn measurement_failed(&self, id: u64, error: &str) -> Result<(), String> {
         let error: String = error.chars().take(1024).collect();
-        self.db.execute("INSERT INTO observations(id,error) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET error=excluded.error WHERE removed=0",
+        self.db.execute("INSERT INTO observations(id,error) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET error=excluded.error WHERE removed=0 AND dirty=0",
             params![i64::try_from(id).map_err(failure)?, error]).map_err(failure)?;
         Ok(())
     }
 
     /// Records one explicit native result; failed/cancelled work never becomes removed.
+    /// Any attempted mutation invalidates old size evidence, including late results from the
+    /// original scan. Only a fresh scan generation may measure this uncertain directory again.
     pub fn cleaned(&self, id: u64, result: &Result<(), String>) -> Result<(), String> {
         let message: String = result
             .as_ref()
             .err()
             .map_or_else(String::new, |s| s.chars().take(1024).collect());
-        self.db.execute("INSERT INTO observations(id,removed,error) VALUES(?1,?2,?3) ON CONFLICT(id) DO UPDATE SET removed=excluded.removed,error=excluded.error",
+        self.db.execute("INSERT INTO observations(id,removed,error,dirty) VALUES(?1,?2,?3,1) ON CONFLICT(id) DO UPDATE SET removed=excluded.removed,error=excluded.error,bytes=NULL,dirty=1",
             params![i64::try_from(id).map_err(failure)?, result.is_ok(), message]).map_err(failure)?;
         Ok(())
     }

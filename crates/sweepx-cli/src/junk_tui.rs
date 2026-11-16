@@ -56,8 +56,6 @@ pub(crate) fn run(
         ScanScope::Deep => ("deep", JunkSessionRequest::deep(roots)),
         ScanScope::Directories => ("custom", JunkSessionRequest::new(roots)),
     };
-    #[cfg(windows)]
-    let temp_scratch = cache_state_root.clone();
     if let Some(root) = cache_state_root {
         request.set_state_cache(root);
     }
@@ -75,10 +73,6 @@ pub(crate) fn run(
     };
     let mut provider = Provider::new(session);
     provider.locale = locale;
-    #[cfg(windows)]
-    {
-        provider.temp_scratch = temp_scratch;
-    }
     provider.scan_mode = scan_mode;
     provider.limits.bytes = candidate_byte_budget;
     #[cfg(target_os = "linux")]
@@ -307,13 +301,16 @@ impl Default for RetentionLimits {
 struct Provider {
     locale: Locale,
     #[cfg(windows)]
-    temp_scratch: Option<PathBuf>,
+    temp_snapshot: Option<Arc<sweepx_core::junk::temp_inventory::TempInventorySnapshot>>,
     locations: BTreeMap<String, PathBuf>,
     pending_item_refresh: Option<PathBuf>,
     scan_mode: &'static str,
     session: JunkSession,
     rows: BTreeMap<String, Arc<Row>>,
     historical: BTreeSet<String>,
+    // A same-revision scan event captured before a manual cleanup cannot revive its old totals.
+    // Keys are bounded by the admitted registry and removed with their rows.
+    mutated_revision: BTreeMap<String, u64>,
     revision: u64,
     busy: bool,
     complete: bool,
@@ -365,6 +362,45 @@ pub(crate) fn mutation_permit() -> Result<MutationPermit, String> {
 }
 
 impl Provider {
+    fn result_provider(
+        &self,
+        key: Option<&str>,
+        query: &str,
+        scope: Option<&[String]>,
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        #[cfg(windows)]
+        {
+            if key.is_some_and(|key| !self.opens_directory_results(key)) {
+                return Ok(None);
+            }
+            let Some(snapshot) = &self.temp_snapshot else {
+                return Ok(None);
+            };
+            let other = if key.is_none() {
+                self.rows
+                    .values()
+                    .filter(|row| {
+                        row.current
+                            && !self.historical.contains(&row.key)
+                            && scope.is_none_or(|keys| keys.contains(&row.key))
+                            && row.rule() != "windows.user-temp"
+                    })
+                    .map(|row| row.row.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            crate::temp_inventory_tui::provider(snapshot.clone(), other, query.into(), self.locale)
+                .map(Some)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (key, query, scope);
+            Ok(None)
+        }
+    }
+
     fn location_event(
         &mut self,
         revision: u64,
@@ -408,13 +444,14 @@ impl Provider {
         Self {
             locale: Locale::EnUs,
             #[cfg(windows)]
-            temp_scratch: None,
+            temp_snapshot: None,
             locations: BTreeMap::new(),
             pending_item_refresh: None,
             scan_mode: "custom",
             session,
             rows: BTreeMap::new(),
             historical: BTreeSet::new(),
+            mutated_revision: BTreeMap::new(),
             revision: 0,
             busy: true,
             complete: false,
@@ -518,6 +555,7 @@ impl Provider {
     }
 
     fn remove_row(&mut self, key: &str) {
+        self.mutated_revision.remove(key);
         if let Some(row) = self.rows.remove(key) {
             self.retained = self.retained.saturating_sub(row.registry_cost());
         }
@@ -560,8 +598,13 @@ impl Provider {
             });
         }
         self.retained = retained;
-        if row.current {
+        let mutated = self
+            .mutated_revision
+            .get(&row.key)
+            .is_some_and(|revision| *revision >= row.revision);
+        if row.current && !mutated {
             self.historical.remove(&row.key);
+            self.mutated_revision.remove(&row.key);
         } else {
             self.historical.insert(row.key.clone());
         }
@@ -569,7 +612,7 @@ impl Provider {
         Some(JunkEvent::Candidate {
             revision: row.revision,
             current: row.current,
-            historical: row.preview,
+            historical: row.preview || mutated,
             row,
         })
     }
@@ -649,7 +692,43 @@ impl Provider {
     /// Translates one already-bounded worker event; no native observation runs here.
     fn translate_event(&mut self, revision: u64, kind: JunkSessionEventKind) -> Option<JunkEvent> {
         match kind {
+            #[cfg(windows)]
+            JunkSessionEventKind::TempInventory(snapshot) => {
+                let container = snapshot.container();
+                self.temp_snapshot = Some(snapshot);
+                return container.and_then(|(key, row)| {
+                    self.admit(Arc::new(Row {
+                        key: key.to_string(),
+                        native_key: key,
+                        revision,
+                        current: false,
+                        preview: false,
+                        row,
+                    }))
+                });
+            }
             JunkSessionEventKind::Started { scope } => {
+                #[cfg(windows)]
+                if self.temp_snapshot.as_ref().is_some_and(|snapshot| {
+                    let Some(temp) = snapshot.observed_root_path() else {
+                        return true;
+                    };
+                    match &scope {
+                        JunkSessionScope::All => true,
+                        JunkSessionScope::Directories(paths) => paths
+                            .iter()
+                            .any(|path| path.starts_with(&temp) || temp.starts_with(path)),
+                        JunkSessionScope::Selected(keys) => self
+                            .rows
+                            .values()
+                            .filter(|row| keys.contains(&row.native_key))
+                            .filter_map(|row| row.row.observed_native_path())
+                            .any(|path| path.starts_with(&temp) || temp.starts_with(path)),
+                    }
+                }) && let Some(snapshot) = self.temp_snapshot.take()
+                {
+                    snapshot.invalidate();
+                }
                 self.review_preview = None;
                 self.review_ready = false;
                 self.revision = revision;
@@ -924,28 +1003,90 @@ impl Provider {
 }
 
 impl JunkProvider for Provider {
-    fn temp_inventory_available(&self) -> bool {
-        cfg!(windows)
-    }
-    fn open_temp_inventory(
-        &mut self,
-    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
-    {
+    fn directory_results_available(&self) -> bool {
         #[cfg(windows)]
         {
-            crate::temp_inventory_tui::provider(self.temp_scratch.clone(), self.locale).map(Some)
+            self.temp_snapshot.is_some()
         }
         #[cfg(not(windows))]
         {
-            Ok(None)
+            false
         }
     }
-    fn temp_inventory_closed(&mut self) {
-        for row in self
-            .rows
-            .values()
-            .filter(|row| row.rule() == "windows.user-temp")
+    fn opens_directory_results(&self, key: &str) -> bool {
+        #[cfg(windows)]
         {
+            self.temp_snapshot.as_ref().is_some_and(|snapshot| {
+                self.rows.get(key).is_some_and(|row| {
+                    row.row.candidate.entry_id
+                        == snapshot
+                            .root()
+                            .identity
+                            .as_ref()
+                            .expect("sealed root")
+                            .entry_id
+                })
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = key;
+            false
+        }
+    }
+    fn open_directory_results(
+        &mut self,
+        key: Option<&str>,
+        query: &str,
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        self.result_provider(key, query, None)
+    }
+    fn open_directory_selection(
+        &mut self,
+        keys: &[String],
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        if !keys.iter().any(|key| self.opens_directory_results(key)) {
+            return Ok(None);
+        }
+        self.result_provider(None, "", Some(keys))
+    }
+    fn directory_results_closed(&mut self, changed: &[String]) {
+        if changed.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        let temp_changed = self.temp_snapshot.as_ref().is_some_and(|snapshot| {
+            changed.contains(
+                &snapshot
+                    .root()
+                    .identity
+                    .as_ref()
+                    .expect("snapshot identity")
+                    .entry_id
+                    .to_string(),
+            )
+        });
+        #[cfg(not(windows))]
+        let temp_changed = false;
+        #[cfg(windows)]
+        let temp_root = self
+            .temp_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.observed_root_path());
+        #[cfg(not(windows))]
+        let temp_root: Option<PathBuf> = None;
+        for row in self.rows.values().filter(|row| {
+            changed.contains(&row.row.candidate.entry_id.to_string())
+                || (temp_changed
+                    && temp_root.as_ref().is_some_and(|temp| {
+                        row.row
+                            .observed_native_path()
+                            .is_some_and(|path| path.starts_with(temp))
+                    }))
+        }) {
+            self.mutated_revision.insert(row.key.clone(), self.revision);
             self.historical.insert(row.key.clone());
             self.pending.push_back(JunkEvent::Invalidated {
                 revision: self.revision,

@@ -29,7 +29,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 use super::candidate::assemble_platform_candidate;
 use super::platform::PlatformJunkSetup;
 use super::session::{JunkSessionCandidate, JunkSessionFacts};
+mod builder;
 mod observations;
+pub use builder::{TempInventoryBuilder, TempInventorySnapshot};
 pub use observations::{InventoryObservation, InventoryObservations};
 
 /// Maximum rows returned by one page; does not limit total enumeration or matching selection.
@@ -110,6 +112,7 @@ struct CompactEntry {
 /// A fresh direct-directory index. Dropping its last reader removes its disposable storage.
 /// The root and rule context cannot be loaded from the database or inferred from display paths.
 pub struct TempDirectoryIndex {
+    current: Arc<std::sync::atomic::AtomicBool>,
     db: Connection,
     pin: Arc<File>,
     directory: Arc<tempfile::TempDir>,
@@ -214,6 +217,7 @@ impl TempDirectoryIndex {
     /// Confirms that the in-memory root is this invocation's native Temp anchor and that the
     /// catalog bytes still match. Every sealed row is a direct ordinary child of this root.
     pub fn validate_temp_purpose(&self, setup: &PlatformJunkSetup) -> Result<(), String> {
+        self.ensure_current()?;
         let digest: [u8; 32] =
             Sha256::digest(sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes())
                 .into();
@@ -238,206 +242,47 @@ impl TempDirectoryIndex {
         cancel: &CancellationToken,
         mut progress: impl FnMut(u64),
     ) -> Result<Self, String> {
-        let directory = Arc::new(
-            match scratch {
-                Some(base) => tempfile::Builder::new()
-                    .prefix("sweepx-temp-index-")
-                    .tempdir_in(base),
-                None => tempfile::Builder::new()
-                    .prefix("sweepx-temp-index-")
-                    .tempdir(),
-            }
-            .map_err(failure)?,
-        );
-        let scan_id = ScanId::new(format!(
-            "temp-inventory-{}-{}",
+        let scan = ScanId::new(format!(
+            "temp-fixture-{}-{}",
             std::process::id(),
-            directory
-                .path()
-                .file_name()
-                .ok_or("scratch name unavailable")?
-                .to_string_lossy()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(failure)?
+                .as_nanos()
         ));
         let scanner = scanner();
-        let root = Arc::new(
-            scanner
-                .observe_root(root, &scan_id, cancel)
-                .map_err(|e| format!("Temp root admission: {e}"))?,
-        );
-        let control_scan_id = ScanId::new(format!("{scan_id}-control"));
-        let own_root = scanner
-            .observe_root(directory.path().to_path_buf(), &control_scan_id, cancel)
-            .map_err(|e| format!("inventory storage admission: {e}"))?;
-        let path = directory.path().join("directories.sqlite");
-        let mut db = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(failure)?;
-        // Session-only facts are discarded after interruption. No WAL/rollback can grow beside
-        // the 512 MiB file quota, and SQLite's page cache remains independent of row count.
-        db.execute_batch("PRAGMA page_size=4096; PRAGMA max_page_count=131072; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA mmap_size=0; PRAGMA cache_size=-512; PRAGMA temp_store=FILE; PRAGMA trusted_schema=OFF; CREATE TABLE entries(id INTEGER PRIMARY KEY, search TEXT NOT NULL, data BLOB NOT NULL);").map_err(failure)?;
-        let mut ids = DetailEntryIdAllocator::new(scan_id).map_err(failure)?;
-        let mut count = 0u64;
-        let mut hash = Sha256::new();
-        let mut issues = Vec::new();
-        let mut issue_count = 0u64;
+        let root = scanner.observe_root(root, &scan, cancel).map_err(failure)?;
+        let mut builder = TempInventoryBuilder::new(root.clone(), scratch, cancel)?;
+        let mut ids = DetailEntryIdAllocator::new(scan).map_err(failure)?;
         let mut sink_error = None;
-        let transaction = db.transaction().map_err(failure)?;
-        let mut statement = transaction
-            .prepare("INSERT INTO entries VALUES(?1,?2,?3)")
-            .map_err(failure)?;
-        let walked =
-            scanner.stream_direct_children(request(&root)?, &mut ids, cancel, |observation| {
-                let entry = match observation {
-                    DirectChildObservation::Entry(entry) => entry,
-                    DirectChildObservation::Boundary(boundary) => {
-                        issue_count += 1;
-                        if issues.len() < 32 {
-                            issues.push(
-                                format!("{}: {:?}", boundary.path.display(), boundary.kind)
-                                    .chars()
-                                    .take(1024)
-                                    .collect(),
-                            );
-                        }
-                        return Ok(());
-                    }
-                    DirectChildObservation::Error(error) => {
-                        issue_count += 1;
-                        if issues.len() < 32 {
-                            issues.push(
-                                format!("{}: {:?}", error.path.display(), error.kind)
-                                    .chars()
-                                    .take(1024)
-                                    .collect(),
-                            );
-                        }
-                        return Ok(());
-                    }
-                };
-                if entry.object_type != ObjectType::Directory {
-                    return Ok(());
-                }
-                if entry.identity.as_ref().map(|i| &i.platform_file_identity)
-                    == own_root
-                        .identity
-                        .as_ref()
-                        .map(|i| &i.platform_file_identity)
-                {
-                    return Ok(()); // This invocation's active control files are never cleanup items.
-                }
-                let result = (|| -> Result<(), String> {
-                    let component = entry
-                        .validated_native_locator()
-                        .map_err(failure)?
-                        .ok_or("missing native locator")?
-                        .entry
-                        .clone();
-                    let compact = CompactEntry {
-                        component,
-                        logical: entry.logical_bytes.clone(),
-                        allocated: entry.allocated_bytes.clone(),
-                        links: entry.hard_link_count.clone(),
-                    };
-                    let payload = serde_json::to_vec(&compact).map_err(failure)?;
-                    if payload.len() > MAX_PAYLOAD {
-                        return Err("native directory record exceeds inventory bound".into());
-                    }
-                    count = count.checked_add(1).ok_or("directory count overflow")?;
-                    let search = entry.display_path.to_lowercase();
-                    if search.len() > MAX_SEARCH_BYTES {
-                        return Err("inventory search record exceeds bound".into());
-                    }
-                    statement
-                        .execute(params![
-                            i64::try_from(count).map_err(failure)?,
-                            search,
-                            payload
-                        ])
-                        .map_err(failure)?;
-                    digest_record(&mut hash, count, &search, &payload);
-                    if count.is_multiple_of(256) {
-                        progress(count);
-                    }
-                    Ok(())
-                })();
-                result.map_err(|error| {
-                    sink_error = Some(error);
-                    DetailRescanError::ResourceLimit
-                })
-            });
-        drop(statement);
-        if let Some(error) = sink_error {
-            return Err(error);
-        }
-        walked.map_err(|e| format!("Temp direct enumeration: {e}"))?;
         scanner
-            .revalidate_directory(request(&root)?, cancel)
-            .map_err(|e| format!("Temp anchor changed during enumeration: {e}"))?;
-        transaction.commit().map_err(failure)?;
-        drop(db);
-        // Windows denies modification/rename while any reader owns this pin. Compare the entire
-        // ordered content with the in-memory digest before accepting a separately opened reader.
-        let pin = Arc::new(
-            OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(&path)
-                .map_err(failure)?,
-        );
-        if pin.metadata().map_err(failure)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("inventory file became a reparse point".into());
-        }
-        let db = open_readonly(&path)?;
-        let mut verified = Sha256::new();
-        let mut statement = db
-            .prepare("SELECT id,length(search),length(data),search,data FROM entries ORDER BY id")
-            .map_err(failure)?;
-        let mut rows = statement.query([]).map_err(failure)?;
-        while let Some(row) = rows.next().map_err(failure)? {
-            if cancel.is_cancelled() {
-                return Err("inventory cancelled".into());
-            }
-            let length: i64 = row.get(2).map_err(failure)?;
-            if !(0..=MAX_PAYLOAD as i64).contains(&length) {
-                return Err("inventory payload bound".into());
-            }
-            let search_length: i64 = row.get(1).map_err(failure)?;
-            if !(0..=MAX_SEARCH_BYTES as i64).contains(&search_length) {
-                return Err("inventory search record bound".into());
-            }
-            let id = u64::try_from(row.get::<_, i64>(0).map_err(failure)?).map_err(failure)?;
-            let search: String = row.get(3).map_err(failure)?;
-            let payload: Vec<u8> = row.get(4).map_err(failure)?;
-            digest_record(&mut verified, id, &search, &payload);
-        }
-        if hash.finalize() != verified.finalize() {
-            return Err("inventory changed before sealing".into());
-        }
-        drop(rows);
-        drop(statement);
-        progress(count);
-        Ok(Self {
-            db,
-            pin,
-            directory,
-            root,
-            issue_count,
-            issues,
-            rule_digest: Sha256::digest(
-                sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes(),
-            )
-            .into(),
-        })
+            .stream_direct_children(request(&root)?, &mut ids, cancel, |fact| {
+                match fact {
+                    DirectChildObservation::Entry(entry) => {
+                        if let Err(error) = builder.observe(&entry) {
+                            sink_error = Some(error);
+                            return Err(DetailRescanError::ResourceLimit);
+                        }
+                        if builder.count().is_multiple_of(256) {
+                            progress(builder.count());
+                        }
+                    }
+                    DirectChildObservation::Boundary(b) => builder.unavailable(&b.path, &b.detail),
+                    DirectChildObservation::Error(e) => {
+                        builder.unavailable(&e.path, &format!("{:?}", e.kind))
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| sink_error.unwrap_or_else(|| e.to_string()))?;
+        progress(builder.count());
+        builder.finish(cancel)
     }
 
     /// Creates an independent bounded reader while retaining the immutable-file pin.
     pub fn reader(&self) -> Result<Self, String> {
         Ok(Self {
+            current: self.current.clone(),
             db: open_readonly(&self.directory.path().join("directories.sqlite"))?,
             pin: self.pin.clone(),
             directory: self.directory.clone(),
@@ -507,6 +352,30 @@ impl TempDirectoryIndex {
             offset,
             rows,
         })
+    }
+
+    /// Tests whether one captured ID is in a query, without reopening its native directory.
+    /// Used to collapse same-scan diagnostic/cache rows only when their Temp container matches.
+    pub fn entry_matches(&self, query: &str, id: u64) -> Result<bool, String> {
+        let terms = Self::terms(query)?;
+        let predicate = Self::predicate(&terms);
+        let parameter = terms.len() + 1;
+        let mut values = terms
+            .into_iter()
+            .map(rusqlite::types::Value::Text)
+            .collect::<Vec<_>>();
+        values.push(rusqlite::types::Value::Integer(
+            i64::try_from(id).map_err(failure)?,
+        ));
+        self.db
+            .query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM entries WHERE id=?{parameter} AND ({predicate}))"
+                ),
+                params_from_iter(values),
+                |row| row.get(0),
+            )
+            .map_err(failure)
     }
 
     /// Streams matching, explicitly selected IDs without retaining a complete result vector.
@@ -652,7 +521,7 @@ impl TempDirectoryIndex {
                 .map_err(failure)?;
         let identity = ScanObjectIdentity {
             entry_id: component.entry_id.clone(),
-            scan_root_id: root_identity.entry_id.clone(),
+            scan_root_id: root_identity.scan_root_id.clone(),
             parent_id: component.parent_id.clone(),
             platform_file_identity: component.platform_file_identity.clone(),
             filesystem_object_domain_identity: component.filesystem_object_domain_identity.clone(),
@@ -661,7 +530,11 @@ impl TempDirectoryIndex {
         let locator = NativeLocatorEvidence {
             scan_root: parent_locator.scan_root.clone(),
             scan_root_absolute_path: parent_locator.scan_root_absolute_path.clone(),
-            parent_reopen_recipe: vec![parent_locator.entry.clone()],
+            parent_reopen_recipe: {
+                let mut ancestors = parent_locator.parent_reopen_recipe.clone();
+                ancestors.push(parent_locator.entry.clone());
+                ancestors
+            },
             entry: component.clone(),
         };
         locator
@@ -686,6 +559,7 @@ impl TempDirectoryIndex {
         id: u64,
         setup: &PlatformJunkSetup,
     ) -> Result<JunkSessionCandidate, String> {
+        self.ensure_current()?;
         let digest: [u8; 32] =
             Sha256::digest(sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes())
                 .into();
@@ -701,6 +575,17 @@ impl TempDirectoryIndex {
         if setup.evidence.temporary_scope_depth(rule, &entry) != Some(1) {
             return Err("directory is not a direct child of the current native Temp anchor".into());
         }
+        Self::interpreted_directory(entry, setup)
+    }
+    fn interpreted_directory(
+        entry: ScannedEntry,
+        setup: &PlatformJunkSetup,
+    ) -> Result<JunkSessionCandidate, String> {
+        let rule = setup
+            .rules
+            .iter()
+            .find(|rule| rule.id == "windows.user-temp")
+            .ok_or("Temp rule unavailable")?;
         let identity = entry
             .identity
             .as_ref()

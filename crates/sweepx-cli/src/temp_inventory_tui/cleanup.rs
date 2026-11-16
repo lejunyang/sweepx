@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) struct Context<'a> {
-    pub index: &'a TempDirectoryIndex,
+    pub index: &'a Results,
     pub observations: &'a InventoryObservations,
     pub preview: &'a Preview,
     pub cancel: &'a CancellationToken,
@@ -58,6 +58,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let index =
             TempDirectoryIndex::build(root.clone(), Some(fixture.path()), &cancel, |_| {}).unwrap();
+        let index = Results::new(index, Vec::new());
         let observations = index.observations().unwrap();
         let preview = Preview {
             operation: 1,
@@ -141,6 +142,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let index =
             TempDirectoryIndex::build(root.clone(), Some(fixture.path()), &cancel, |_| {}).unwrap();
+        let index = Results::new(index, Vec::new());
         let observations = index.observations().unwrap();
         let preview = Preview {
             operation: 1,

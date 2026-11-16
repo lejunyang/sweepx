@@ -1,6 +1,5 @@
 //! Complete Temp-directory selection. All filesystem work belongs to bounded owned workers.
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,20 +10,16 @@ use sweepx_core::junk::temp_inventory::{
     InventoryObservations, InventorySelection, TempDirectoryIndex,
 };
 use sweepx_i18n::Locale;
-use sweepx_model::{ByteValue, DecimalU128, EvidenceValue, HumanSizeUnit, ReasonCode, ScanSort};
-use sweepx_scanner::DetailEntryIdAllocator;
+use sweepx_model::{ByteValue, DecimalU128, EvidenceValue, ReasonCode};
 use sweepx_tui::junk::{JunkInspection, temp_inventory::*};
 mod cleanup;
+mod results;
+use results::Results;
+use sweepx_core::junk::session::JunkSessionCandidate;
+use sweepx_core::junk::temp_inventory::TempInventorySnapshot;
 
 const MAX_WORKERS: usize = 4;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
-static SIZE_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
-struct SizeLease;
-impl Drop for SizeLease {
-    fn drop(&mut self) {
-        SIZE_WORKER_ACTIVE.store(false, Ordering::Release);
-    }
-}
 struct Lease;
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -32,8 +27,30 @@ impl Drop for Lease {
     }
 }
 struct Shared {
+    cleanup_cancel: Mutex<Option<CancellationToken>>,
+    changed: Mutex<std::collections::BTreeSet<String>>,
     page: Mutex<Option<TempInventoryPage>>,
     progress: Mutex<Option<TempInventoryEvent>>,
+}
+impl Shared {
+    fn bind_target(&self, cancel: &CancellationToken, key: String) -> Result<(), String> {
+        let mut changed = self
+            .changed
+            .lock()
+            .map_err(|_| "cleanup reconciliation unavailable")?;
+        if cancel.is_cancelled() {
+            return Err("cancelled before native action".into());
+        }
+        changed.insert(key);
+        Ok(())
+    }
+    fn cancel_cleanup(&self) {
+        if let Ok(slot) = self.cleanup_cancel.lock()
+            && let Some(cancel) = &*slot
+        {
+            cancel.cancel();
+        }
+    }
 }
 struct Provider {
     commands: SyncSender<TempInventoryRequest>,
@@ -42,6 +59,13 @@ struct Provider {
     cancel: CancellationToken,
 }
 impl TempInventoryProvider for Provider {
+    fn changed_keys(&self) -> Vec<String> {
+        self.shared
+            .changed
+            .lock()
+            .map(|keys| keys.iter().cloned().collect())
+            .unwrap_or_default()
+    }
     fn poll(&mut self) -> Option<TempInventoryEvent> {
         self.events
             .try_recv()
@@ -57,12 +81,16 @@ impl TempInventoryProvider for Provider {
             .or_else(|| self.shared.progress.lock().ok()?.take())
     }
     fn request(&mut self, request: TempInventoryRequest) -> Result<(), String> {
+        if matches!(request, TempInventoryRequest::CancelCleanup) {
+            self.shared.cancel_cleanup();
+        }
         self.commands
             .try_send(request)
             .map_err(|_| "Temp worker is busy; retry this action".into())
     }
     fn close(&mut self) {
         self.cancel.cancel();
+        self.shared.cancel_cleanup();
     }
 }
 impl Drop for Provider {
@@ -72,7 +100,9 @@ impl Drop for Provider {
 }
 
 pub(crate) fn provider(
-    scratch: Option<PathBuf>,
+    snapshot: Arc<TempInventorySnapshot>,
+    other: Vec<Arc<JunkSessionCandidate>>,
+    query: String,
     locale: Locale,
 ) -> Result<Box<dyn TempInventoryProvider>, String> {
     WORKERS
@@ -84,6 +114,8 @@ pub(crate) fn provider(
     let (commands, receiver) = sync_channel(16);
     let (sender, events) = sync_channel(8);
     let shared = Arc::new(Shared {
+        cleanup_cancel: Mutex::new(None),
+        changed: Mutex::new(std::collections::BTreeSet::new()),
         page: Mutex::new(None),
         progress: Mutex::new(None),
     });
@@ -94,8 +126,12 @@ pub(crate) fn provider(
         .name("sweepx-temp-inventory".into())
         .spawn(move || {
             let result = worker(
-                scratch,
-                locale,
+                Input {
+                    snapshot,
+                    other,
+                    query,
+                    locale,
+                },
                 receiver,
                 &sender,
                 work_shared,
@@ -113,23 +149,6 @@ pub(crate) fn provider(
         shared,
         cancel,
     }))
-}
-
-pub(crate) fn run(
-    scratch: Option<PathBuf>,
-    locale: Locale,
-    unit: HumanSizeUnit,
-    sort: ScanSort,
-) -> std::process::ExitCode {
-    match provider(scratch, locale)
-        .and_then(|p| run_temp_inventory_browser(p, locale, unit, sort).map_err(|e| e.to_string()))
-    {
-        Ok(code) => std::process::ExitCode::from(code),
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::ExitCode::from(8)
-        }
-    }
 }
 
 fn text<'a>(locale: Locale, zh: &'a str, en: &'a str) -> &'a str {
@@ -162,9 +181,8 @@ struct Cleanup {
     failures: Arc<AtomicUsize>,
 }
 struct Worker {
-    scratch: Option<PathBuf>,
     cancel: CancellationToken,
-    index: TempDirectoryIndex,
+    index: Results,
     observations: InventoryObservations,
     setup: Arc<PlatformJunkSetup>,
     shared: Arc<Shared>,
@@ -174,71 +192,52 @@ struct Worker {
     selected: u64,
     preview: Option<Preview>,
     operation: u64,
-    measurement: Option<Background>,
-    measure_requested: bool,
     cleanup: Option<Cleanup>,
     locale: Locale,
     lease: Arc<Lease>,
     status: String,
 }
-fn worker(
-    scratch: Option<PathBuf>,
+struct Input {
+    snapshot: Arc<TempInventorySnapshot>,
+    other: Vec<Arc<JunkSessionCandidate>>,
+    query: String,
     locale: Locale,
+}
+fn worker(
+    input: Input,
     commands: Receiver<TempInventoryRequest>,
     events: &SyncSender<TempInventoryEvent>,
     shared: Arc<Shared>,
     cancel: CancellationToken,
     lease: Arc<Lease>,
 ) -> Result<(), String> {
-    let setup = Arc::new(PlatformJunkSetup::discover_known_with_cancel(
-        &["windows.user-temp".into()],
-        cancel.clone(),
-    )?);
-    let root = TempDirectoryIndex::system_root(&setup)?;
-    let scratch = scratch.filter(|p| p.is_dir());
-    let index = TempDirectoryIndex::build(root, scratch.as_deref(), &cancel, |count| {
-        if let Ok(mut slot) = shared.page.lock() {
-            *slot = Some(TempInventoryPage {
-                query: String::new(),
-                offset: 0,
-                matches: 0,
-                selected: 0,
-                discovered: count,
-                rows: Vec::new(),
-                enumeration_finished: false,
-                issues: 0,
-                status: text(
-                    locale,
-                    "正在枚举全部直接子目录…",
-                    "Enumerating all direct directories…",
-                )
-                .into(),
-            });
-        }
-    })?;
+    let Input {
+        snapshot,
+        other,
+        query,
+        locale,
+    } = input;
+    let setup = snapshot.setup.clone();
+    let index = Results::new(snapshot.open()?, other);
     let observations = index.observations()?;
     let mut worker = Worker {
-        scratch,
         cancel: cancel.clone(),
         index,
         observations,
         setup,
         shared,
-        query: String::new(),
+        query,
         offset: 0,
         selection: InventorySelection::default(),
         selected: 0,
         preview: None,
         operation: 0,
-        measurement: None,
-        measure_requested: true,
         cleanup: None,
         locale,
         lease,
         status: String::new(),
     };
     worker.publish()?;
-    worker.start_measurement()?;
     let mut last_update = Instant::now();
     while !cancel.is_cancelled() {
         match commands.recv_timeout(Duration::from_millis(100)) {
@@ -257,9 +256,6 @@ fn worker(
             worker.publish()?;
             last_update = Instant::now();
         }
-    }
-    if let Some(job) = &worker.measurement {
-        job.cancel.cancel();
     }
     if let Some(job) = &worker.cleanup {
         job.background.cancel.cancel();
@@ -282,25 +278,26 @@ impl Worker {
                 text(self.locale, "已清理", "Removed")
             } else if !observed.error.is_empty() {
                 text(self.locale, "有失败记录", "Has failure")
+            } else if !self.index.selectable(row.id) {
+                text(self.locale, "需专用入口", "Dedicated workflow")
             } else {
                 ""
             };
             rows.push(TempInventoryRow {
                 id: row.id,
                 path: row.path,
-                bytes: observed.bytes,
-                selected: self.selection.contains(row.id) && !observed.removed,
+                bytes: self.index.display_bytes(row.id, observed.bytes),
+                selected: self.selection.contains(row.id)
+                    && !observed.removed
+                    && self.index.selectable(row.id),
                 status: status.into(),
-                detail: observed.error,
+                detail: if observed.error.is_empty() && !self.index.selectable(row.id) {
+                    text(self.locale,"此项保留原有专用清理或仅报告限制；可返回分类中展开。","This item retains its dedicated-cleanup/report-only policy; open it from its category.").into()
+                } else { observed.error },
             });
         }
-        let status = if self.measurement.is_some() {
-            text(
-                self.locale,
-                "正在后台统计大小；可继续搜索、选择和确认清理。",
-                "Measuring sizes in background; search, selection and cleanup remain available.",
-            )
-            .to_string()
+        let status = if self.status.is_empty() {
+            text(self.locale,"复用本轮扫描结果；大小随原扫描更新，未知大小也可选择。","Reusing this scan; sizes follow its observations. Unknown sizes remain selectable.").to_string()
         } else {
             self.status.clone()
         };
@@ -313,7 +310,7 @@ impl Worker {
                 discovered,
                 rows,
                 enumeration_finished: true,
-                issues: self.index.issue_count,
+                issues: self.index.temp.issue_count,
                 status,
             });
         }
@@ -340,17 +337,16 @@ impl Worker {
                     self.selection.clear();
                     self.selected = 0;
                     self.preview = None;
-                    if let Some(job) = &self.measurement {
-                        job.cancel.cancel();
-                    }
-                    self.measure_requested = true;
                 }
                 self.query = query;
                 self.offset = offset;
             }
             TempInventoryRequest::Toggle(id) => {
                 let page = self.index.page(&self.query, self.offset)?;
-                if !page.rows.iter().any(|r| r.id == id) || self.observations.get(id)?.removed {
+                if !page.rows.iter().any(|r| r.id == id)
+                    || self.observations.get(id)?.removed
+                    || !self.index.selectable(id)
+                {
                     return Err("select a current visible directory".into());
                 }
                 self.preview = None;
@@ -381,30 +377,9 @@ impl Worker {
                 )
                 .into();
             }
-            TempInventoryRequest::Measure => self.start_measurement()?,
             TempInventoryRequest::Refresh => {
-                if self.cleanup.is_some() {
-                    return Err("finish or cancel cleanup before refreshing the native list".into());
-                }
-                if let Some(job) = self.measurement.take() {
-                    job.cancel.cancel();
-                }
                 self.preview = None;
-                self.selection.clear();
-                self.selected = 0;
-                self.offset = 0;
-                let setup = Arc::new(PlatformJunkSetup::discover_known_with_cancel(
-                    &["windows.user-temp".into()],
-                    self.cancel.clone(),
-                )?);
-                let root = TempDirectoryIndex::system_root(&setup)?;
-                let index =
-                    TempDirectoryIndex::build(root, self.scratch.as_deref(), &self.cancel, |_| {})?;
-                let observations = index.observations()?;
-                self.index = index;
-                self.observations = observations;
-                self.setup = setup;
-                self.measure_requested = true;
+                self.recount()?; // Read the same scan results; never re-enumerate here.
             }
             TempInventoryRequest::Inspect(id) => {
                 let directory = self.index.entry(id)?;
@@ -502,65 +477,16 @@ impl Worker {
                     }
                 },
                 unmeasured,
-                unavailable: self.index.issue_count,
+                unavailable: self.index.temp.issue_count,
                 examples,
             }))
             .map_err(|_| "view closed")?;
         Ok(())
     }
-    fn start_measurement(&mut self) -> Result<(), String> {
-        if self.measurement.is_some() || self.cleanup.is_some() {
-            return Ok(());
-        }
-        if SIZE_WORKER_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            self.measure_requested = true;
-            return Ok(());
-        }
-        let size_lease = SizeLease;
-        let index = self.index.reader()?;
-        let observations = index.observations()?;
-        let query = self.query.clone();
-        let cancel = CancellationToken::new();
-        let work_cancel = cancel.clone();
-        let (sender, result) = sync_channel(1);
-        let lease = self.lease.clone();
-        std::thread::Builder::new()
-            .name("sweepx-temp-sizes".into())
-            .spawn(move || {
-                let _size_lease = size_lease;
-                let _lease = lease;
-                let result = (|| {
-                    let mut ids = DetailEntryIdAllocator::new(index.root().scan_id.clone())
-                        .map_err(|e| e.to_string())?;
-                    index.selected(&query, &InventorySelection::all(), &work_cancel, |id| {
-                        let previous = observations.get(id)?;
-                        if previous.removed || matches!(previous.bytes, EvidenceValue::Known { .. })
-                        {
-                            return Ok(());
-                        }
-                        match index.measure(id, &mut ids, &work_cancel) {
-                            Ok(aggregate) => {
-                                observations.measured(id, &aggregate.apparent_logical_bytes)?
-                            }
-                            Err(error) if !work_cancel.is_cancelled() => observations
-                                .measurement_failed(id, &format!("size observation: {error}"))?,
-                            Err(_) => return Err("size observation cancelled".into()),
-                        }
-                        Ok(())
-                    })?;
-                    Ok("Size observation finished".to_string())
-                })();
-                let _ = sender.send(result);
-            })
-            .map_err(|e| e.to_string())?;
-        self.measurement = Some(Background { cancel, result });
-        self.measure_requested = false;
-        Ok(())
-    }
     fn confirm(&mut self, operation: u64) -> Result<(), String> {
+        if self.cancel.is_cancelled() {
+            return Err("view closed".into());
+        }
         if self.cleanup.is_some() {
             return Err("cleanup is running".into());
         }
@@ -578,6 +504,14 @@ impl Worker {
         let observations = index.observations()?;
         let setup = self.setup.clone();
         let cancel = CancellationToken::new();
+        *self
+            .shared
+            .cleanup_cancel
+            .lock()
+            .map_err(|_| "cleanup cancellation unavailable")? = Some(cancel.clone());
+        if self.cancel.is_cancelled() {
+            cancel.cancel();
+        }
         let work_cancel = cancel.clone();
         let progress = Arc::new(Mutex::new(crate::trash_command::progress::Snapshot {
             path: String::new(),
@@ -590,6 +524,7 @@ impl Worker {
         let work_progress = progress.clone();
         let failures = Arc::new(AtomicUsize::new(0));
         let work_failures = failures.clone();
+        let changed = self.shared.clone();
         let (sender, result) = sync_channel(1);
         let lease = self.lease.clone();
         let locale = self.locale;
@@ -618,6 +553,7 @@ impl Worker {
                                     state.phase = "validating";
                                     state.system_work = None;
                                 }
+                                changed.bind_target(&work_cancel, index.change_key(id))?;
                                 if preview.permanent {
                                     crate::trash_command::reviewed::delete_reviewed_candidate(
                                         &row,
@@ -647,9 +583,6 @@ impl Worker {
                 let _ = sender.send(result);
             })
             .map_err(|e| e.to_string())?;
-        if let Some(measurement) = &self.measurement {
-            measurement.cancel.cancel();
-        }
         self.cleanup = Some(Cleanup {
             background: Background { cancel, result },
             progress,
@@ -660,22 +593,6 @@ impl Worker {
         Ok(())
     }
     fn poll_background(&mut self, events: &SyncSender<TempInventoryEvent>) -> Result<(), String> {
-        if let Some(job) = &self.measurement {
-            match job.result.try_recv() {
-                Ok(result) => {
-                    self.measurement = None;
-                    self.status = result.unwrap_or_else(|e| e);
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.measurement = None;
-                    self.status = "size worker stopped unexpectedly".into();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if self.measure_requested && self.measurement.is_none() && self.cleanup.is_none() {
-            self.start_measurement()?;
-        }
         if let Some(job) = &self.cleanup {
             let result = job.background.result.try_recv();
             if matches!(
@@ -684,6 +601,9 @@ impl Worker {
             ) {
                 let result = result.unwrap_or_else(|_| Err("cleanup worker stopped unexpectedly; inspect recorded results before retrying".into()));
                 self.cleanup = None;
+                if let Ok(mut slot) = self.shared.cleanup_cancel.lock() {
+                    *slot = None;
+                }
                 if let Ok(mut progress) = self.shared.progress.lock() {
                     *progress = None;
                 }
@@ -715,137 +635,34 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
-    #[ignore = "explicit read-only host inventory; never sends a cleanup confirmation"]
-    fn host_complete_temp_selection_preview_is_read_only() {
-        use std::os::windows::fs::MetadataExt;
-        let query = std::env::var("SWEEPX_HOST_TEMP_QUERY").expect("set the host query explicitly");
-        let output = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|path| path.parent())
-            .unwrap()
-            .join("target")
-            .join("temp-index-validation");
-        std::fs::create_dir_all(&output).unwrap();
-        let independent = || {
-            let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
-            std::fs::read_dir(std::env::temp_dir())
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .metadata()
-                        .is_ok_and(|info| info.is_dir() && info.file_attributes() & 0x400 == 0)
-                        && (terms.is_empty()
-                            || terms.iter().any(|term| {
-                                entry.path().to_string_lossy().to_lowercase().contains(term)
-                            }))
-                })
-                .count() as u64
+    fn closing_a_busy_result_view_cancels_native_work_before_collecting_changed_keys() {
+        let native = CancellationToken::new();
+        let shared = Arc::new(Shared {
+            cleanup_cancel: Mutex::new(Some(native.clone())),
+            changed: Mutex::new(std::collections::BTreeSet::new()),
+            page: Mutex::new(None),
+            progress: Mutex::new(None),
+        });
+        shared
+            .bind_target(&native, "already in flight".into())
+            .unwrap();
+        let (commands, _requests) = sync_channel(1);
+        let (_events, events) = sync_channel(1);
+        let mut provider = Provider {
+            commands,
+            events,
+            shared: shared.clone(),
+            cancel: CancellationToken::new(),
         };
-        let before = independent();
-        let mut provider = provider(Some(output.clone()), Locale::ZhCn).unwrap();
-        let start = Instant::now();
-        let mut stage = 0;
-        let mut matches = 0;
-        let mut first_operation = 0;
-        let mut reported = 0;
-        let mut report = None;
-        while start.elapsed() < Duration::from_secs(240) {
-            while let Some(event) = provider.poll() {
-                match event {
-                    TempInventoryEvent::Error(error) => panic!("host inventory failed: {error}"),
-                    TempInventoryEvent::Page(page) if !page.enumeration_finished => {
-                        if page.discovered >= reported + 16_384 {
-                            reported = page.discovered;
-                            println!(
-                                "enumerated={reported} elapsed={:.1}s",
-                                start.elapsed().as_secs_f64()
-                            );
-                        }
-                    }
-                    TempInventoryEvent::Page(page) if stage == 0 && page.enumeration_finished => {
-                        println!(
-                            "enumeration finished: {} directories at {:.1}s",
-                            page.discovered,
-                            start.elapsed().as_secs_f64()
-                        );
-                        provider
-                            .request(TempInventoryRequest::Query {
-                                query: query.clone(),
-                                offset: 0,
-                            })
-                            .unwrap();
-                        stage = 1;
-                    }
-                    TempInventoryEvent::Page(page) if stage == 1 && page.query == query => {
-                        matches = page.matches;
-                        println!(
-                            "query matches={matches} at {:.1}s",
-                            start.elapsed().as_secs_f64()
-                        );
-                        provider.request(TempInventoryRequest::SelectAll).unwrap();
-                        stage = 2;
-                    }
-                    TempInventoryEvent::Page(page) if stage == 2 && page.selected == matches => {
-                        println!(
-                            "selected={} at {:.1}s",
-                            page.selected,
-                            start.elapsed().as_secs_f64()
-                        );
-                        provider
-                            .request(TempInventoryRequest::Preview { permanent: false })
-                            .unwrap();
-                        stage = 3;
-                    }
-                    TempInventoryEvent::Preview(preview) if stage == 3 => {
-                        assert!(!preview.permanent);
-                        assert_eq!(preview.count, matches);
-                        first_operation = preview.operation;
-                        provider
-                            .request(TempInventoryRequest::Preview { permanent: true })
-                            .unwrap();
-                        stage = 4;
-                    }
-                    TempInventoryEvent::Preview(preview) if stage == 4 => {
-                        assert!(preview.permanent);
-                        assert_eq!(preview.count, matches);
-                        assert_ne!(preview.operation, first_operation);
-                        report = Some(
-                            serde_json::json!({"query":query,"matchingDirectories":matches,
-                            "selectedDirectories":preview.count,"displayExamples":preview.examples.len(),
-                            "unmeasuredDirectories":preview.unmeasured,"unavailableLocations":preview.unavailable,
-                            "readOnly":true,"cleanupConfirmed":false,"elapsedSeconds":start.elapsed().as_secs_f64()}),
-                        );
-                        stage = 5;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if stage == 5 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         provider.close();
-        drop(provider);
-        let after = independent();
-        let mut report = report.expect("bounded host enumeration/preview did not finish");
-        report["independentCountBefore"] = before.into();
-        report["independentCountAfter"] = after.into();
-        if before == after {
-            assert_eq!(
-                matches, before,
-                "stable ordinary metadata count disagrees with the native index"
-            );
-        }
-        std::fs::write(
-            output.join("host-readonly-preview.json"),
-            serde_json::to_vec_pretty(&report).unwrap(),
-        )
-        .unwrap();
-        println!("{report}");
+        assert!(native.is_cancelled());
+        assert!(provider.cancel.is_cancelled());
+        assert!(
+            shared
+                .bind_target(&native, "must never start".into())
+                .is_err()
+        );
+        assert_eq!(provider.changed_keys(), ["already in flight"]);
     }
 }

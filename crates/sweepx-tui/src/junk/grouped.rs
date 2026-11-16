@@ -55,6 +55,25 @@ pub(super) struct GroupedView {
 }
 
 impl GroupedView {
+    pub(super) fn is_confirming(&self) -> bool {
+        self.preview.is_some()
+    }
+    pub(super) fn listed_keys(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .flat_map(|node| node.keys.iter().cloned())
+            .collect()
+    }
+    pub(super) fn finish_external_search(&mut self) {
+        self.editing = false;
+        self.query.clear();
+        let (location, cursor) = self
+            .before_search
+            .take()
+            .unwrap_or((Location::Categories, 0));
+        self.location = location;
+        self.cursor = cursor;
+    }
     pub(super) fn focused_candidate(&self) -> Option<String> {
         self.nodes
             .get(self.cursor)
@@ -758,6 +777,19 @@ impl JunkModel {
 }
 
 impl JunkModel {
+    pub(super) fn submitted_search(&self, key: crossterm::event::KeyEvent) -> Option<String> {
+        if !self.directory_results_available
+            || self.review.is_some()
+            || self.inspection_text.is_some()
+            || self.coverage_cursor.is_some()
+        {
+            return None;
+        }
+        self.grouped
+            .as_ref()
+            .filter(|view| view.editing && key.code == KeyCode::Enter && !view.query.is_empty())
+            .map(|view| view.query.clone())
+    }
     pub(super) fn search_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
         if self.review.is_some() || self.inspection_text.is_some() || self.coverage_cursor.is_some()
         {
@@ -1006,15 +1038,15 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             "{} · {} · {}\n{}{}\n{}",
             model.text("Enter 展开 · Space 选择", "Enter Open · Space Select"),
             if matches!(view.location, Location::Search) {
-                model.text("a 全选已列匹配项", "a Select listed matches")
+                model.text("a 全选匹配项", "a Select matches")
             } else {
                 model.text("a 全选当前列表", "a Select current list")
             },
             model.text("d 清理确认", "d Confirm cleanup"),
-            if model.temp_inventory_available {
+            if model.directory_results_available {
                 model.text(
-                    "/ 筛选已列候选 · t 全部Temp目录 · i 文件 · e 未检查",
-                    "/ Filter listed · t All Temp directories · i Files · e Unchecked",
+                    "/ 搜索本轮全部结果 · i 文件 · e 未检查",
+                    "/ Search this scan · i Files · e Unchecked",
                 )
             } else {
                 model.text(

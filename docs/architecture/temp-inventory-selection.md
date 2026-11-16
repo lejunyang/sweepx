@@ -1,76 +1,87 @@
-# Complete Windows Temp directory selection
+# Complete Temp results from the ordinary scan
 
-Regular junk candidates are a bounded classification summary. The existing 16 MiB Temp
-reporting granularity can hide hundreds of thousands of individually small project roots.
-Filtering that summary cannot establish complete cleanup coverage. The complete Temp view
-therefore owns an independent native direct-directory inventory, opened with
-`junk --tui --temp-items`, `t`, or Enter on the Temp candidate. Existing report fields and
-automatic cleanup policies retain their meanings.
+Windows regular and deep junk sessions capture every ordinary direct Temp directory during
+that session’s existing native traversal. The compact candidate summary may retain its existing
+reporting granularity; it is no longer the inventory searched or selected by the interactive view.
+There is no separate CLI flag or shortcut for this analysis.
 
-## Observation and selection
+## One observation stream
 
-`DetailRescanner::observe_root` captures an independently identified native root without
-traversing it. `stream_direct_children` reuses bounded platform batches and native child
-inspection, including current-batch Windows tokens, no-follow and mount checks. It streams
-ordinary child facts and explicit boundaries; sink errors/cancellation cannot publish a
-finished index. A final root identity check precedes publication. Directory enumeration
-is not an atomic snapshot and does not include future creations.
+The classified scanner exposes admitted roots, entries, successful direct-enumeration terminals
+and closed-directory aggregates before optional classification retention. `session::Capture`
+recognizes the native Temp anchor through the existing loaded rule evidence and writes its direct
+children into `TempInventoryBuilder`. Native batches, no-follow/mount boundaries, permissions,
+scan IDs, ancestor recipes and source identities are preserved. No discovery probe, directory
+enumeration or recursive size traversal is started by expansion, search or selection.
 
-`TempDirectoryIndex` stores compact native child components separately from its in-memory
-root. SQLite's index file is limited to 512 MiB with a 512 KiB page cache and disabled mmap;
-entry payloads are limited to 16 KiB. Its disposable transaction uses no journal. The completed
-file is opened with a Windows read-only, no-follow pin denying writes and renames. An ordered
-streaming digest verifies it against the builder's in-memory digest before accepting it.
-Readonly SQLite readers use `immutable=1` so mutable journal/WAL sidecars cannot override the
-sealed main file. This is session storage, never persistent replay or execution authorization.
-The current invocation's control directory is excluded by native identity if it is inside Temp.
+A complete native direct enumeration seals the source index before recursive sizes need to finish.
+A failed, truncated or cancelled enumeration cannot publish a complete inventory. Denied or linked
+locations remain explicit exclusions. A selected scan’s shallow ancestors cannot publish a full
+inventory: its scope must contain the entire Temp anchor. An ordinary recursive scan still runs
+once; original progress and closed-directory aggregates update the separate observations database.
+Unknown sizes remain unknown and lower bounds remain lower bounds. Allocation, uniqueness and
+reclaimable space are not inferred from logical lengths.
 
-The view retains at most 256 rows. Literal case-folded query terms are bounded to 256 characters
-and 16 terms. Search queries the entire index. All-matching selection retains the predicate
-over that immutable index, with at most 4,096 explicit exclusions; manual selections have the
-same bounded key allowance. Page changes preserve selection; query changes clear it. Selection
-counts refer to all matching pages, not visible rows. Files, links and denied locations do not
-become ordinary directory targets. Unavailable locations remain explicit.
+The source database has a 512 MiB file allowance, 512 KiB SQLite cache, disabled mmap and bounded
+record lengths. Its append transaction is disposable and contains only scan facts. Before readers
+are admitted, a Windows no-follow pin denies writes/renames and a streaming digest verifies all
+records and the native-ID index. Readers use `immutable=1` and cannot acquire changed facts through
+journal/WAL sidecars. Original root facts and loaded rule context stay in memory. Compact children
+retain the original scan-root ID and the complete original ancestor recipe, including when Temp
+is nested inside a full-disk scan root. Storage prefers an existing state directory or LocalAppData
+outside Temp; the invocation’s own control directory is never a cleanup item.
 
-## Sizes and execution
+Mutable size and execution observations use a separate 64 MiB database and bounded cache/journal.
+Size updates are committed in batches of at most 256, with no status transaction spanning native
+traversal or mutation. A late measurement cannot undo a confirmed removal. Complete-selection
+accounting uses a bounded join rather than one file-lock transaction for every directory.
 
-An independent worker uses the existing logical-size traversal. A size is unknown until
-observed; lower bounds remain lower bounds. NTFS size requests first reuse the existing
-read-only native ancestor validator and compare object/filesystem/mount identities before
-admitting the same child as a separate read-only size root. This avoids re-enumerating the
-entire Temp parent for every project. Only an explicit unsupported-filesystem response allows
-the original detail scanner fallback. This root promotion never changes the original cleanup
-binding. Session size observations are not claims that contents remain unchanged.
+## Presentation and selection
 
-Mutable size and execution results live in a separate 64 MiB SQLite database with a bounded
-page cache and rollback journal. A late size result cannot undo confirmed removal. No transaction
-spans filesystem traversal or a native mutation. Native execution success is counted before
-recording its result; failure to record remaining results stops further mutation. After 32
-consecutive native failures, unprocessed directories remain untouched and the terminal result
-states the early stop. Filesystem allocation and reclaimable bytes remain unknown.
+Enter/Right on the Temp container opens a page over that same scan snapshot. Enter on an individual
+project continues to inspect its files. The ordinary search command queries all Temp directories
+and merges the scan’s other current, bounded native candidates; overlapping non-Temp candidates
+are reduced to their matching outermost directories. Group selection that includes the Temp
+container uses the same projection, including all pages. No small-directory or size-known predicate
+limits the complete Temp set. Files and no-follow boundaries are not fabricated as ordinary directories.
 
-The existing loaded platform Temp rule and native anchor establish manual whole-directory
-purpose. Names and size do not establish disposability. A preview binds the query, immutable
-selection, full count and explicit deletion mode to a one-shot backend token; it displays bounded
-path examples and says that other selected paths are included. Mode changes replace the token.
-Trash is default; permanent mode additionally requires typed `DELETE`. The worker streams selected
-IDs into the existing reviewed Trash/direct-delete adapters, obtaining fresh native identity and
-no-follow/volume checks for every target. No recycled failure becomes permanent deletion.
+A view retains at most 256 rows. Literal case-folded alternative query terms are bounded to 256
+characters and 16 terms. All-matches selection stores a predicate over the fixed snapshot with at
+most 4,096 explicit exclusions; manual keys have the same allowance. Page changes preserve selection;
+query changes clear it. Later filesystem creations cannot silently join frozen intent. Other candidates
+are a bounded snapshot of the current rows when the view opens; unobserved locations are never
+asserted absent. Expanded `r` updates display from these observations; only an explicit parent-view
+refresh starts another scan. The terminal bridge revokes the shared old snapshot when applying
+a source-scope refresh, including existing readers' preview/execution authority. Other Core API
+consumers own the same revision-event/invalidation contract. Pure browsing does not invalidate
+the original result.
 
-## Concurrency and navigation
+The expanded view drains and applies the original scan’s bounded events before polling its own
+results. Consequently sibling candidates and final scan/error events cannot block the scan while
+its Temp page is open. Returning keeps the parent categories, roots and scan identities. Cleanup
+invalidates only the original source IDs it touched, plus Temp accounting when a Temp directory
+was processed. Reliable failures and terminal results remain distinct from coalesced page/progress.
 
-The UI only enqueues bounded commands and consumes bounded events. Pages and progress have
-separate coalesced slots; previews, failures and terminal outcomes use a reliable bounded queue.
-There are at most four retained inventory worker leases, one size worker and the existing shared
-mutation permit. Blocked native workers keep their permits until they return. Cancellation and
-view closure never join filesystem work on the UI thread; background ownership cancels remaining
-work on all exit paths. Cleanup runs independently of queries and file inspection. A running
-batch must finish/cancel before another batch is confirmed.
+## Explicit cleanup
 
-Returning preserves the parent scan roots and marks its Temp summary historical. A fresh direct
-enumeration (`r`) rediscovers the native anchor and replaces the index/observations together;
-it never resumes old selection authority. Ordinary candidate filtering is explicitly labeled
-as filtering listed summaries. The complete Temp page is the route for full matching selection.
+A preview binds the full query, selection, directory count and deletion mode to a one-shot token,
+and discloses incomplete sizes, exclusions and bounded path examples. Trash remains default;
+permanent mode requires a separate choice and typed `DELETE`. Native rule/purpose, root generation,
+identity, no-follow, mount and protected-directory checks remain in the existing reviewed adapters.
+Each target is revalidated immediately before execution; display paths never grant authority.
+A refusal, cancellation or uncertain Trash outcome never falls back to permanent deletion.
 
-Dated host evidence, regression commands and platform-runtime limits are recorded in the
-[2026-11-16 validation](../development/temp-inventory-validation-2026-11-16.md).
+Execution streams the selection on a worker with the existing shared mutation permit. At most four
+result workers are retained; blocked work keeps its lease until it returns. View closure cancels
+remaining work without joining on the UI thread. Confirmed native successes are counted before
+status recording; recording failure stops further mutation. After 32 consecutive native failures,
+remaining targets are left untouched and the terminal outcome explains the stop. Only one batch
+runs at a time; browsing/search remain available while it executes. This index is invocation-local
+storage, not a persistent filesystem cache or an automatic disposability rule.
+
+Historical independent-entry measurements are preserved in the
+[2026-11-16 record](../development/temp-inventory-validation-2026-11-16.md); its old entry points
+and second-walk behavior are superseded by this design.
+
+Current native regressions, commands, fixture corrections and runtime limits are recorded in the
+[2026-11-17 integration validation](../development/ordinary-temp-integration-validation-2026-11-17.md).

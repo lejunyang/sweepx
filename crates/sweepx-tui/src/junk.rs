@@ -201,18 +201,32 @@ pub enum JunkEvent {
 
 /// Nonblocking bridge to scanning and Trash workers. Implementations must not do native work here.
 pub trait JunkProvider {
-    /// Whether a complete, independent Windows Temp directory inventory is available.
-    fn temp_inventory_available(&self) -> bool {
+    /// Whether this scan has a disk-backed complete directory result available.
+    fn directory_results_available(&self) -> bool {
         false
     }
-    /// Enqueue an independent complete Temp inventory; construction must not perform IO.
-    fn open_temp_inventory(
+    /// Opens already observed scan results. None selects global search; a key expands one source.
+    /// Implementations must not discover or enumerate directories here.
+    fn open_directory_results(
         &mut self,
+        _key: Option<&str>,
+        _query: &str,
     ) -> Result<Option<Box<dyn temp_inventory::TempInventoryProvider>>, String> {
         Ok(None)
     }
-    /// Mark parent observations stale after the independent inventory closes.
-    fn temp_inventory_closed(&mut self) {}
+    /// Expands a grouped selection through the same scan results, including all Temp pages.
+    fn open_directory_selection(
+        &mut self,
+        _keys: &[String],
+    ) -> Result<Option<Box<dyn temp_inventory::TempInventoryProvider>>, String> {
+        Ok(None)
+    }
+    /// Whether the focused row is the container represented by the complete directory result.
+    fn opens_directory_results(&self, _key: &str) -> bool {
+        false
+    }
+    /// Reconciles original scan-entry IDs touched by separately confirmed native actions.
+    fn directory_results_closed(&mut self, _changed: &[String]) {}
     /// Enables hierarchical junk presentation; other analyses retain their existing lists.
     fn grouped(&self) -> bool {
         false
@@ -359,7 +373,7 @@ pub struct JunkModel {
     /// Latest modal's display-only choices; at most 32 bounded paths, never provider Trash keys.
     review_paths: Vec<String>,
     inspection_text: Option<(String, u16)>,
-    temp_inventory_available: bool,
+    directory_results_available: bool,
     trash_preview: Option<Vec<String>>,
     trash_preview_offset: u16,
     review: Option<review::ReviewView>,
@@ -403,7 +417,7 @@ impl JunkModel {
             quarantine: None,
             review_paths: Vec::new(),
             inspection_text: None,
-            temp_inventory_available: false,
+            directory_results_available: false,
             trash_preview: None,
             trash_preview_offset: 0,
             review: None,
@@ -1252,6 +1266,62 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
     }
 }
 
+fn run_scan_results<
+    B: Backend,
+    E: BrowserEventSource,
+    P: JunkProvider + ?Sized,
+    T: TerminationFlag,
+>(
+    terminal: &mut Terminal<B>,
+    events: &mut E,
+    termination: &T,
+    model: &mut JunkModel,
+    parent: &mut P,
+    child: &mut dyn temp_inventory::TempInventoryProvider,
+) -> Result<u8, BrowserError> {
+    struct Pump<'a, P: JunkProvider + ?Sized> {
+        parent: &'a mut P,
+        model: &'a mut JunkModel,
+        child: &'a mut dyn temp_inventory::TempInventoryProvider,
+    }
+    impl<P: JunkProvider + ?Sized> temp_inventory::TempInventoryProvider for Pump<'_, P> {
+        fn poll(&mut self) -> Option<temp_inventory::TempInventoryEvent> {
+            // Keep the original bounded scan queue draining while the expanded result is open.
+            // Otherwise a reliable sibling event could stall the very scan supplying its sizes.
+            for _ in 0..128 {
+                let Some(event) = self.parent.poll() else {
+                    break;
+                };
+                self.model.apply(event);
+            }
+            self.child.poll()
+        }
+        fn request(&mut self, request: temp_inventory::TempInventoryRequest) -> Result<(), String> {
+            self.child.request(request)
+        }
+        fn close(&mut self) {
+            self.child.close();
+        }
+    }
+    let locale = model.locale;
+    let unit = model.unit;
+    let sort = model.sort;
+    model.marked.clear();
+    temp_inventory::run_temp_inventory_loop(
+        terminal,
+        events,
+        termination,
+        &mut Pump {
+            parent,
+            model,
+            child,
+        },
+        locale,
+        unit,
+        sort,
+    )
+}
+
 /// Runs with injectable terminal/events for independent rendering and interaction tests.
 pub fn run_junk_loop<
     B: Backend,
@@ -1265,7 +1335,6 @@ pub fn run_junk_loop<
     provider: &mut P,
     termination: &T,
 ) -> Result<u8, BrowserError> {
-    model.temp_inventory_available = provider.temp_inventory_available();
     loop {
         if let Some(signal) = termination.termination_signal() {
             return Ok(128u8.saturating_add(signal));
@@ -1290,6 +1359,7 @@ pub fn run_junk_loop<
         if model.rejected && model.busy {
             provider.cancel();
         }
+        model.directory_results_available = provider.directory_results_available();
         model.reorder();
         terminal.draw(|frame| render_junk(frame, model))?;
         // A bounded producer can temporarily run out of queued events before this batch fills.
@@ -1313,6 +1383,37 @@ pub fn run_junk_loop<
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(130);
+        }
+        let scan_query = model.submitted_search(key);
+        if let Some(query) = &scan_query {
+            match provider.open_directory_results(None, query) {
+                Ok(Some(mut child)) => {
+                    if let Some(view) = &mut model.grouped {
+                        view.finish_external_search();
+                    }
+                    let result = run_scan_results(
+                        terminal,
+                        events,
+                        termination,
+                        model,
+                        provider,
+                        child.as_mut(),
+                    );
+                    child.close();
+                    let changed = child.changed_keys();
+                    provider.directory_results_closed(&changed);
+                    let code = result?;
+                    if code >= 128 {
+                        return Ok(code);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    model.diagnostic(error);
+                    continue;
+                }
+            }
         }
         if model.search_key(key) {
             continue;
@@ -1380,31 +1481,70 @@ pub fn run_junk_loop<
             Some(view) => view.focused_candidate(),
             None => model.order.get(model.cursor).cloned(),
         };
-        let focused_temp = key.code == KeyCode::Enter
+        let focused_temp = matches!(key.code, KeyCode::Enter | KeyCode::Right)
             && focused
-                .and_then(|key| model.rows.get(&key))
-                .is_some_and(|row| row.row.rule() == "windows.user-temp");
-        if model.temp_inventory_available && (key.code == KeyCode::Char('t') || focused_temp) {
-            match provider.open_temp_inventory() {
+                .as_deref()
+                .is_some_and(|key| provider.opens_directory_results(key));
+        let selection_keys = if model.review.is_none()
+            && model
+                .grouped
+                .as_ref()
+                .is_none_or(|view| !view.is_confirming())
+        {
+            model.grouped.as_ref().and_then(|view| match key.code {
+                KeyCode::Char('a') => Some(view.listed_keys()),
+                KeyCode::Char(' ') => Some(view.focused_keys()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if let Some(keys) = selection_keys {
+            match provider.open_directory_selection(&keys) {
                 Ok(Some(mut child)) => {
-                    let result = temp_inventory::run_temp_inventory_loop(
+                    if let Err(error) =
+                        child.request(temp_inventory::TempInventoryRequest::SelectAll)
+                    {
+                        model.diagnostic(error);
+                        continue;
+                    }
+                    let result = run_scan_results(
                         terminal,
                         events,
                         termination,
+                        model,
+                        provider,
                         child.as_mut(),
-                        model.locale,
-                        model.unit,
-                        model.sort,
                     );
                     child.close();
-                    provider.temp_inventory_closed();
+                    let changed = child.changed_keys();
+                    provider.directory_results_closed(&changed);
                     let code = result?;
                     if code >= 128 {
                         return Ok(code);
                     }
+                    continue;
                 }
-                Ok(None) => model.diagnostic("Temp inventory unavailable".into()),
-                Err(error) => model.diagnostic(error),
+                Ok(None) => {}
+                Err(error) => {
+                    model.diagnostic(error);
+                    continue;
+                }
+            }
+        }
+        if focused_temp {
+            let focused = match &model.grouped {
+                Some(view) => view.focused_candidate(),
+                None => model.order.get(model.cursor).cloned(),
+            };
+            match provider.open_directory_results(focused.as_deref(), "") {
+                Ok(Some(mut child)) => {
+                    let result=run_scan_results(terminal, events, termination, model, provider, child.as_mut());
+                    child.close(); let changed=child.changed_keys(); provider.directory_results_closed(&changed);
+                    let code=result?; if code>=128 { return Ok(code); }
+                }
+                Ok(None)=>model.diagnostic("完整目录结果尚未就绪；扫描完成后重试，不会另起扫描 / Directory results not ready; no new scan was started".into()),
+                Err(error)=>model.diagnostic(error),
             }
             continue;
         }

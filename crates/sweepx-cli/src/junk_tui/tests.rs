@@ -10,6 +10,164 @@ static SESSION_FIXTURE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[path = "review_tests.rs"]
 mod review_tests;
 
+#[cfg(windows)]
+#[test]
+fn ordinary_temp_results_expand_search_select_and_reopen_without_rescanning() {
+    use sweepx_tui::junk::temp_inventory::{
+        TempInventoryEvent as Ev, TempInventoryProvider, TempInventoryRequest as Req,
+    };
+    const MARKER: &str = "SWEEPX_TEMP_RESULTS_FIXTURE_ROOT";
+    if std::env::var_os(MARKER).is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+        fs::create_dir(base.join("Temp")).unwrap();
+        for n in 0..560 {
+            fs::create_dir(base.join("Temp").join(format!("small-{n:04}"))).unwrap();
+        }
+        fs::write(base.join("Temp/small-0000/payload"), b"original").unwrap();
+        fs::create_dir(base.join("Temp/wsl-crashes")).unwrap();
+        fs::write(base.join("Temp/wsl-crashes/payload"), b"crash").unwrap();
+        fs::create_dir(base.join("D3DSCache")).unwrap();
+        fs::write(base.join("D3DSCache/payload"), b"other candidate").unwrap();
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","junk_tui::tests::ordinary_temp_results_expand_search_select_and_reopen_without_rescanning","--nocapture"])
+            .env(MARKER,base).env("TEMP",base.join("Temp")).env("TMP",base.join("Temp")).env("LOCALAPPDATA",base).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("controlled child regression timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read(base.join("Temp/small-0000/payload")).unwrap(),
+            b"changed after ordinary scan"
+        );
+        assert!(base.join("D3DSCache/payload").exists());
+        return;
+    }
+    fn receive(provider: &mut dyn TempInventoryProvider, predicate: impl Fn(&Ev) -> bool) -> Ev {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(event) = provider.poll() {
+                if let Ev::Error(error) = &event {
+                    panic!("{error}");
+                }
+                if predicate(&event) {
+                    return event;
+                }
+            }
+            assert!(Instant::now() < deadline, "result request timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let base = PathBuf::from(std::env::var_os(MARKER).unwrap());
+    let mut request = JunkSessionRequest::system();
+    request.platform_rule_ids = vec![
+        "windows.user-temp".into(),
+        "windows.directx-shader-cache".into(),
+        "windows.crash-diagnostics".into(),
+    ];
+    let mut parent = Provider::new(JunkSession::start(request).unwrap());
+    complete(&mut parent);
+    let snapshot = parent
+        .temp_snapshot
+        .as_ref()
+        .expect("ordinary scan must publish the complete Temp index")
+        .clone();
+    let key = parent
+        .rows
+        .values()
+        .find(|row| {
+            row.row.candidate.entry_id == snapshot.root().identity.as_ref().unwrap().entry_id
+        })
+        .unwrap()
+        .key
+        .clone();
+    let scan = snapshot.root().scan_id.clone();
+    let revision = parent.revision;
+    fs::write(
+        base.join("Temp/small-0000/payload"),
+        b"changed after ordinary scan",
+    )
+    .unwrap();
+    fs::create_dir(base.join("Temp/created-after-scan")).unwrap();
+    for (scope, query, total, bytes) in [
+        (Some(key.as_str()), "", 561, 13),
+        (Some(key.as_str()), "small-", 560, 8),
+        (None, "small- windows.directx-shader-cache", 561, 23),
+        (None, "windows.crash-diagnostics", 1, 5),
+        (Some(key.as_str()), "small-", 560, 8),
+    ] {
+        let mut results = parent
+            .open_directory_results(scope, query)
+            .unwrap()
+            .unwrap();
+        let page = receive(
+            results.as_mut(),
+            |e| matches!(e,Ev::Page(p)if p.enumeration_finished),
+        );
+        assert!(matches!(page,Ev::Page(p)if p.matches==total));
+        results.request(Req::SelectAll).unwrap();
+        receive(
+            results.as_mut(),
+            |e| matches!(e,Ev::Page(p)if p.selected==total),
+        );
+        results.request(Req::Preview { permanent: false }).unwrap();
+        let preview = receive(results.as_mut(), |e| matches!(e, Ev::Preview(_)));
+        let Ev::Preview(preview) = preview else {
+            unreachable!()
+        };
+        assert_eq!(preview.count, total);
+        assert_eq!(
+            preview.bytes,
+            sweepx_platform::known_u128(bytes),
+            "reuse scan-time sizes, including the other candidate"
+        );
+        assert!(results.changed_keys().is_empty());
+        results.close();
+    }
+    let reader = snapshot.open().unwrap();
+    assert_eq!(reader.page("created-after-scan", 0).unwrap().total, 0);
+    assert_eq!(reader.root().scan_id, scan);
+    assert_eq!(parent.revision, revision);
+    let keys = parent.rows.keys().cloned().collect::<Vec<_>>();
+    let mut selected = parent.open_directory_selection(&keys).unwrap().unwrap();
+    selected.request(Req::SelectAll).unwrap();
+    receive(
+        selected.as_mut(),
+        |e| matches!(e,Ev::Page(p)if p.selected==562),
+    );
+    selected.close();
+    let late = parent.rows[&key].clone();
+    parent.directory_results_closed(&[snapshot
+        .root()
+        .identity
+        .as_ref()
+        .unwrap()
+        .entry_id
+        .to_string()]);
+    let event = parent.admit(late).unwrap();
+    assert!(
+        matches!(
+            event,
+            JunkEvent::Candidate {
+                historical: true,
+                ..
+            }
+        ),
+        "late same-scan events must not revive cleaned accounting"
+    );
+    assert!(parent.historical.contains(&key));
+    parent.close();
+}
+
 #[test]
 fn directory_inspection_drills_native_children_without_promoting_project_trash() {
     use sweepx_tui::{

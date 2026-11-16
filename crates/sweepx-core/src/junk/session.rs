@@ -11,6 +11,8 @@ mod discovery;
 mod linux_temp;
 mod mailbox;
 mod presentation;
+#[cfg(windows)]
+mod temp_inventory;
 mod watch;
 
 use super::candidate::JunkCandidate;
@@ -265,6 +267,9 @@ impl JunkSessionFailure {
 /// Event payload. Base/current updates share a stable key; completion explicitly commits removal.
 #[derive(Debug, Clone)]
 pub enum JunkSessionEventKind {
+    /// Complete direct-directory facts from this traversal; recursive sizes may still update.
+    #[cfg(windows)]
+    TempInventory(Arc<super::temp_inventory::TempInventorySnapshot>),
     /// Begin replacement of a scope; existing UI evidence in this scope becomes historical.
     Started { scope: JunkSessionScope },
     /// Worker advanced to the next phase.
@@ -912,6 +917,7 @@ impl Worker {
         } else {
             (PlatformJunkSetup::default(), Vec::new())
         };
+        let platform = Arc::new(platform);
         let mut partial = platform.evidence.discovery_incomplete();
         if let Some(reason) = platform.evidence.layout_failure() {
             writer.failure(JunkSessionFailure::new(
@@ -1052,6 +1058,12 @@ impl Worker {
         }
         let supplementary_pass = writer.supplementary_pass;
         let mut observer = Observer {
+            #[cfg(windows)]
+            temp: temp_inventory::Capture::new(
+                platform.clone(),
+                self.request.cache_state_root.clone(),
+                paths.clone(),
+            ),
             service: &service,
             platform: &platform,
             writer,
@@ -1108,6 +1120,10 @@ impl Worker {
             )
         }
         .map_err(|error| JunkSessionFailure::new("scan_failed", error.to_string()))?;
+        #[cfg(windows)]
+        if let Err(error) = observer.temp.flush() {
+            observer.temp.failure(error, observer.writer);
+        }
         partial |= !scanned.summary.boundaries.iter().all(|boundary| {
             matches!(
                 boundary.kind,
@@ -1287,6 +1303,8 @@ impl Worker {
 }
 
 struct Observer<'a> {
+    #[cfg(windows)]
+    temp: temp_inventory::Capture,
     service: &'a JunkService,
     platform: &'a PlatformJunkSetup,
     writer: &'a mut Writer,
@@ -1302,6 +1320,30 @@ struct Observer<'a> {
     observed: u64,
 }
 impl ClassifiedScanObserver for Observer<'_> {
+    #[cfg(windows)]
+    fn on_root(&mut self, entry: &ScannedEntry) {
+        self.on_entry(entry);
+    }
+    #[cfg(windows)]
+    fn on_entry(&mut self, entry: &ScannedEntry) {
+        if let Err(error) = self.temp.entry(entry, &self.writer.shared.cancel_token()) {
+            self.temp.failure(error, self.writer);
+        }
+    }
+    #[cfg(windows)]
+    fn on_directory_enumerated(&mut self, id: &sweepx_model::ScanEntryId) {
+        if let Err(error) = self.temp.enumerated(id, self.writer) {
+            self.temp.failure(error, self.writer);
+        }
+    }
+    #[cfg(windows)]
+    fn on_directory_closed(&mut self, entry: &ScannedEntry, aggregate: &DirectoryAggregate) {
+        if let Some(path) = native_path(entry)
+            && let Err(error) = self.temp.aggregate(&path, aggregate)
+        {
+            self.temp.failure(error, self.writer);
+        }
+    }
     fn on_progress(&mut self, _: &Path, event: &ProgressEvent) {
         if let ProgressEvent::EntryObserved { path, .. } = event {
             #[cfg(test)]
@@ -1321,6 +1363,8 @@ impl ClassifiedScanObserver for Observer<'_> {
         }
     }
     fn on_boundary(&mut self, boundary: &sweepx_platform::BoundaryRecord) {
+        #[cfg(windows)]
+        self.temp.boundary(boundary);
         self.writer.coverage_incomplete |= !matches!(
             boundary.kind,
             sweepx_platform::BoundaryKind::Symlink | sweepx_platform::BoundaryKind::RootSymlink
@@ -1351,6 +1395,10 @@ impl ClassifiedScanObserver for Observer<'_> {
         }
     }
     fn on_directory_progress(&mut self, path: &Path, aggregate: &DirectoryAggregate) {
+        #[cfg(windows)]
+        if let Err(error) = self.temp.aggregate(path, aggregate) {
+            self.temp.failure(error, self.writer);
+        }
         if self.paths.is_some_and(|paths| {
             !paths
                 .iter()
@@ -1462,7 +1510,7 @@ fn normalize_discovered_roots(roots: Vec<PathBuf>) -> Result<Vec<PathBuf>, JunkS
         .map_err(|error| JunkSessionFailure::new("root_invalid", error.to_string()))
 }
 
-fn candidate_key(candidate: &JunkCandidate, path: &Path) -> Option<JunkCandidateKey> {
+pub(super) fn candidate_key(candidate: &JunkCandidate, path: &Path) -> Option<JunkCandidateKey> {
     let row = candidate.source_entry.as_ref()?;
     let id = row.validated_identity().ok()??;
     let IdentityEvidence::Known { value: object } = &id.platform_file_identity else {

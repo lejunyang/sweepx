@@ -75,6 +75,8 @@ fn native_closed_candidate_reaches_session_mailbox_before_unrelated_subtree() {
     let mut presentations = PresentationIndex::default();
     let mut probe = Probe {
         inner: Observer {
+            #[cfg(windows)]
+            temp: temp_inventory::Capture::new(Arc::new(PlatformJunkSetup::default()), None, None),
             service: &service,
             platform: &platform,
             writer: &mut writer,
@@ -134,6 +136,246 @@ fn native_closed_candidate_reaches_session_mailbox_before_unrelated_subtree() {
     assert_eq!(row.logical_bytes(), &sweepx_platform::known_u128(logical));
     assert!(row.complete());
     assert!(pending.contains_key(&key));
+    session.close();
+}
+
+#[cfg(windows)]
+#[test]
+fn ordinary_scan_captures_all_temp_items_and_reuses_native_facts_after_source_changes() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().to_path_buf();
+    let temp = root.join("Temp");
+    fs::create_dir(&temp).unwrap();
+    for n in 0..17_021 {
+        fs::create_dir(temp.join(format!("small-{n:05}"))).unwrap();
+    }
+    fs::write(temp.join("small-00000/payload"), b"small").unwrap();
+    let expected = fs::read_dir(&temp)
+        .unwrap()
+        .map(|e| e.unwrap().path().display().to_string())
+        .collect::<BTreeSet<_>>();
+    let rules =
+        super::super::platform::select_platform_rules(&["windows.user-temp".into()]).unwrap();
+    let setup = PlatformJunkSetup {
+        evidence: super::super::platform::PlatformJunkEvidence::precompute_with_layout(
+            &rules,
+            |_| None,
+            Vec::new(),
+            Default::default(),
+            CancellationToken::new(),
+            |_| Some(temp.clone()),
+        ),
+        rules,
+    };
+    let mut worker = controlled_worker(&root);
+    worker.request.include_platform_rules = true;
+    worker.request.limits.max_candidates = 16;
+    let shared = Arc::new(Shared::new(worker.request.limits));
+    let job = Job {
+        revision: JunkSessionRevision(1),
+        selected: None,
+        paths: None,
+        cancel: shared.cancel_token(),
+    };
+    let session = JunkSession {
+        shared: shared.clone(),
+    };
+    let events = std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            let mut writer = Writer::new(shared.clone(), job.revision, job.cancel.clone());
+            worker
+                .run_with_discovery(&job, &mut writer, |_| Ok((setup, Vec::new())))
+                .unwrap();
+        });
+        let events = drain_with_timeout(&session, job.revision, Duration::from_secs(90));
+        task.join().unwrap();
+        events
+    });
+    assert!(
+        matches!(
+            events.last().unwrap().kind,
+            JunkSessionEventKind::Completed {
+                outcome: JunkSessionOutcome::Complete,
+                ..
+            }
+        ),
+        "{events:?}"
+    );
+    let snapshots = events
+        .iter()
+        .filter_map(|event| {
+            if let JunkSessionEventKind::TempInventory(snapshot) = &event.kind {
+                Some(snapshot.clone())
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(snapshots.len(), 1);
+    let snapshot = &snapshots[0];
+    let index = snapshot.open().unwrap();
+    let mut actual = BTreeSet::new();
+    let mut offset = 0;
+    loop {
+        let page = index.page("", offset).unwrap();
+        assert_eq!(page.total, 17_021);
+        if page.rows.is_empty() {
+            break;
+        }
+        offset += page.rows.len() as u64;
+        actual.extend(page.rows.into_iter().map(|r| r.path));
+    }
+    assert_eq!(actual, expected);
+    let id = index.page("small-00000", 0).unwrap().rows[0].id;
+    let source = index.entry(id).unwrap();
+    assert_eq!(source.scan_id, snapshot.root().scan_id);
+    assert_ne!(
+        source.identity.as_ref().unwrap().scan_root_id,
+        snapshot.root().identity.as_ref().unwrap().entry_id,
+        "Temp is nested under the ordinary scan root"
+    );
+    source.validated_native_locator().unwrap().unwrap();
+    sweepx_platform::windows::permanent::validate_selected_directory(
+        &source,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    let before = index.observations().unwrap().get(id).unwrap().bytes;
+    assert_eq!(before, sweepx_platform::known_u128(5));
+    fs::write(temp.join("small-00000/payload"), b"changed after the scan").unwrap();
+    fs::create_dir(temp.join("later-directory")).unwrap();
+    for _ in 0..3 {
+        let reader = snapshot.open().unwrap();
+        assert_eq!(reader.page("", 0).unwrap().total, 17_021);
+        assert_eq!(
+            reader.page("later-directory", 0).unwrap().total,
+            0,
+            "opening/searching must not rescan"
+        );
+        assert_eq!(
+            reader.observations().unwrap().get(id).unwrap().bytes,
+            before,
+            "opening must not measure again"
+        );
+        assert_eq!(
+            reader
+                .selected(
+                    "small-",
+                    &super::super::temp_inventory::InventorySelection::all(),
+                    &CancellationToken::new(),
+                    |_| Ok(())
+                )
+                .unwrap(),
+            17_021
+        );
+    }
+    let (container_key, container) = snapshot.container().unwrap();
+    assert_eq!(
+        container_key,
+        current(&events).keys().copied().next().unwrap()
+    );
+    assert!(
+        matches!(
+            container.logical_bytes(),
+            sweepx_model::EvidenceValue::NotChecked { .. }
+        ),
+        "the early container must not invent recursive sizes"
+    );
+    snapshot.invalidate();
+    assert!(snapshot.open().is_err());
+    assert!(index.validate_temp_purpose(&snapshot.setup).is_err());
+    assert!(
+        index.candidate(id, &snapshot.setup).is_err(),
+        "previous readers cannot mint fresh cleanup candidates after a refresh"
+    );
+    assert_eq!(
+        fs::read(temp.join("small-00000/payload")).unwrap(),
+        b"changed after the scan"
+    );
+    session.close();
+}
+
+#[cfg(windows)]
+#[test]
+fn selected_temp_child_does_not_publish_shallow_ancestor_as_a_complete_inventory() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().to_path_buf();
+    let temp = root.join("Temp");
+    let chosen = temp.join("chosen");
+    fs::create_dir_all(&chosen).unwrap();
+    fs::create_dir(temp.join("unselected")).unwrap();
+    fs::write(chosen.join("file"), b"selected payload").unwrap();
+    let rules =
+        super::super::platform::select_platform_rules(&["windows.user-temp".into()]).unwrap();
+    let setup = PlatformJunkSetup {
+        evidence: super::super::platform::PlatformJunkEvidence::precompute_with_layout(
+            &rules,
+            |_| None,
+            Vec::new(),
+            Default::default(),
+            CancellationToken::new(),
+            |_| Some(temp.clone()),
+        ),
+        rules,
+    };
+    let mut worker = controlled_worker(&root);
+    worker.request.include_platform_rules = true;
+    // This is a selected refresh of an already established scope, not a first full revision.
+    worker.scan_roots = vec![root.clone()];
+    let observed = Arc::new(Mutex::new(BTreeSet::new()));
+    let observed_in_worker = observed.clone();
+    worker.presentations.observe_path = Some(Box::new(move |path| {
+        observed_in_worker
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf());
+    }));
+    let payload = chosen.join("file");
+    let shared = Arc::new(Shared::new(worker.request.limits));
+    let job = Job {
+        revision: JunkSessionRevision(1),
+        selected: None,
+        paths: Some(vec![chosen]),
+        cancel: shared.cancel_token(),
+    };
+    let session = JunkSession {
+        shared: shared.clone(),
+    };
+    let events = std::thread::scope(|scope| {
+        let task = scope.spawn(|| {
+            let mut writer = Writer::new(shared.clone(), job.revision, job.cancel.clone());
+            worker
+                .run_with_discovery(&job, &mut writer, |_| Ok((setup, Vec::new())))
+                .unwrap();
+        });
+        let events = drain(&session, job.revision);
+        task.join().unwrap();
+        events
+    });
+    assert!(
+        matches!(
+            events.last().unwrap().kind,
+            JunkSessionEventKind::Completed {
+                outcome: JunkSessionOutcome::Complete,
+                ..
+            }
+        ),
+        "{events:?}"
+    );
+    assert!(
+        observed.lock().unwrap().contains(&payload),
+        "the selected subtree must actually be observed"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, JunkSessionEventKind::TempInventory(_)))
+    );
+    assert_eq!(
+        fs::read_dir(temp).unwrap().count(),
+        2,
+        "scope observation must not mutate siblings"
+    );
     session.close();
 }
 
@@ -1802,7 +2044,14 @@ fn own_layout_markers_are_reobserved_on_selected_and_full_refresh() {
     shutdown(&session);
 }
 fn drain(session: &JunkSession, revision: JunkSessionRevision) -> Vec<JunkSessionEvent> {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    drain_with_timeout(session, revision, Duration::from_secs(10))
+}
+fn drain_with_timeout(
+    session: &JunkSession,
+    revision: JunkSessionRevision,
+    timeout: Duration,
+) -> Vec<JunkSessionEvent> {
+    let deadline = Instant::now() + timeout;
     let mut events = Vec::new();
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());

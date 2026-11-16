@@ -79,9 +79,7 @@ pub enum TempInventoryRequest {
     CancelCleanup,
     /// Open independent native file inspection.
     Inspect(u64),
-    /// Start or resume recursive size observations in the background.
-    Measure,
-    /// Re-enumerate direct directories; discard the previous query's native observation set.
+    /// Updates display/accounting from the same ordinary scan; never enumerates or measures.
     Refresh,
 }
 
@@ -109,6 +107,10 @@ pub enum TempInventoryEvent {
 
 /// Worker bridge for complete Temp inventories. Methods on the UI thread must not perform IO.
 pub trait TempInventoryProvider {
+    /// Original source-entry IDs touched by cleanup, bounded independently of Temp item count.
+    fn changed_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Return one available event without blocking.
     fn poll(&mut self) -> Option<TempInventoryEvent>;
     /// Enqueue bounded work or explicitly report a full queue.
@@ -207,7 +209,7 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
     let text = |zh, en| view.text(locale, zh, en);
     let header = format!(
         "{} · {} {} · {} {} · {} {} · {} {}\n{}: {}\n{}",
-        text("Temp 全部项目目录", "All Temp project directories"),
+        text("本轮扫描目录结果", "Current scan directory results"),
         text("已发现", "Discovered"),
         view.page.discovered,
         text("匹配（本次清单）", "Snapshot matches"),
@@ -220,8 +222,8 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
         view.query,
         if view.page.enumeration_finished {
             text(
-                "目录枚举完成；大小在后台统计，未知大小也可选择",
-                "Enumeration finished; sizes update in background. Unknown sizes remain selectable",
+                "目录枚举完成；容量复用原扫描统计，未知大小也可选择",
+                "Enumeration finished; sizes follow the original scan. Unknown sizes remain selectable",
             )
         } else {
             text(
@@ -310,7 +312,7 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
     if view.page.selected > 0 {
         help.push_str(text(" · u 清空选中", " · u Clear selection"));
     }
-    help.push_str(text("\n↑↓ 移动 · PgUp/PgDn 翻页 · Enter 查看文件 · f 补齐大小 · r 重列目录 · c 取消清理 · ←/Esc/q 返回", "\n↑↓ Move · PgUp/PgDn Pages · Enter Browse files · f Fill missing sizes · r Refresh list · c Cancel cleanup · ←/Esc/q Back"));
+    help.push_str(text("\n↑↓ 移动 · PgUp/PgDn 翻页 · Enter 查看文件 · r 更新结果 · c 取消清理 · ←/Esc/q 返回", "\n↑↓ Move · PgUp/PgDn Pages · Enter Browse files · r Update results · c Cancel cleanup · ←/Esc/q Back"));
     frame.render_widget(
         Paragraph::new(help).block(Block::default().borders(Borders::ALL)),
         chunks[3],
@@ -423,6 +425,9 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
             };
             match event {
                 TempInventoryEvent::Page(page) => {
+                    if !view.editing {
+                        view.query = page.query.clone();
+                    }
                     view.page = page;
                     view.cursor = view.cursor.min(view.page.rows.len().saturating_sub(1));
                 }
@@ -586,7 +591,6 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
                 view.submit(provider, TempInventoryRequest::Preview { permanent: false })
             }
             KeyCode::Char('c') => view.submit(provider, TempInventoryRequest::CancelCleanup),
-            KeyCode::Char('f') => view.submit(provider, TempInventoryRequest::Measure),
             KeyCode::Char('r') => view.submit(provider, TempInventoryRequest::Refresh),
             KeyCode::Char(' ') | KeyCode::Enter => {
                 if let Some(row) = view.page.rows.get(view.cursor) {

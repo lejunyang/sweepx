@@ -1,5 +1,7 @@
 # Complete Temp inventory validation, 2026-11-16
 
+Historical independent-entry implementation. The current [ordinary-scan integration](../architecture/temp-inventory-selection.md) supersedes its CLI entry, separate enumeration and size-worker behavior. The measurements below remain historical evidence only.
+
 This is a dated Windows host record for the
 [complete Temp directory selection](../architecture/temp-inventory-selection.md), not a
 claim about other machines, physical allocation or future cache behavior.
