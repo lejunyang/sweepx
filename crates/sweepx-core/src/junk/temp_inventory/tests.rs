@@ -174,6 +174,46 @@ fn readers_pin_native_facts_against_modification_and_replacements_are_rejected()
 }
 
 #[test]
+fn a_selection_reader_releases_observations_before_visiting_each_page() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("temp");
+    fs::create_dir(&root).unwrap();
+    for n in 0..300 {
+        fs::create_dir(root.join(n.to_string())).unwrap();
+    }
+    let cancel = CancellationToken::new();
+    let index = TempDirectoryIndex::build(root, Some(fixture.path()), &cancel, |_| {}).unwrap();
+    let observations = index.reader().unwrap().observations().unwrap();
+    let (start, ready) = sync_channel(1);
+    let (finished, result) = sync_channel(1);
+    // A writer must be able to finish while the browsing callback is still active.
+    let writer = std::thread::spawn(move || {
+        let id = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        finished.send(observations.cleaned(id, &Ok(()))).unwrap();
+    });
+    let mut first = true;
+    index
+        .selected_observations("", &InventorySelection::all(), &cancel, |id, _| {
+            if first {
+                first = false;
+                start.send(id).unwrap();
+                result.recv_timeout(Duration::from_secs(5)).unwrap()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(
+        index
+            .selected_observations("", &InventorySelection::all(), &cancel, |_, _| Ok(()))
+            .unwrap(),
+        299
+    );
+}
+
+#[test]
 fn late_size_failure_cannot_undo_a_confirmed_removal() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("root");

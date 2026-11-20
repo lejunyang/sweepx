@@ -1326,7 +1326,7 @@ impl ClassifiedScanObserver for Observer<'_> {
     }
     #[cfg(windows)]
     fn on_entry(&mut self, entry: &ScannedEntry) {
-        if let Err(error) = self.temp.entry(entry, &self.writer.shared.cancel_token()) {
+        if let Err(error) = self.temp.entry(entry, &self.writer.cancel) {
             self.temp.failure(error, self.writer);
         }
     }

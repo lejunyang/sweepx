@@ -38,7 +38,16 @@ impl Capture {
         entry: &ScannedEntry,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
-        if self.failed {
+        if self.failed
+            || self.index.is_some()
+            || entry.object_type != sweepx_model::ObjectType::Directory
+        {
+            return Ok(());
+        }
+        if let Some(builder) = &mut self.builder {
+            // The admitted root fixes the scan and parent ID. The builder checks both
+            // before validating a direct child's native locator.
+            builder.observe(entry)?;
             return Ok(());
         }
         let Some(rule) = self
@@ -49,28 +58,20 @@ impl Capture {
         else {
             return Ok(());
         };
-        match self.setup.evidence.temporary_scope_depth(rule, entry) {
-            Some(0) if self.builder.is_none() && self.index.is_none() => {
-                // Scoped ancestors enumerate rule markers, not necessarily every native child.
-                // Only a scope containing the whole Temp anchor may publish a full inventory.
-                if self.paths.as_ref().is_some_and(|paths| {
-                    native_path(entry)
-                        .is_none_or(|root| !paths.iter().any(|path| root.starts_with(path)))
-                }) {
-                    return Ok(());
-                }
-                let builder =
-                    TempInventoryBuilder::new(entry.clone(), self.scratch.as_deref(), cancel)?;
-                self.root = native_path(entry);
-                self.observations = Some(builder.observations()?);
-                self.builder = Some(builder);
+        if self.setup.evidence.temporary_scope_depth(rule, entry) == Some(0) {
+            // Scoped ancestors enumerate rule markers, not necessarily every native child.
+            // Only a scope containing the whole Temp anchor may publish a full inventory.
+            if self.paths.as_ref().is_some_and(|paths| {
+                native_path(entry)
+                    .is_none_or(|root| !paths.iter().any(|path| root.starts_with(path)))
+            }) {
+                return Ok(());
             }
-            Some(1) => {
-                if let Some(builder) = &mut self.builder {
-                    builder.observe(entry)?;
-                }
-            }
-            _ => {}
+            let builder =
+                TempInventoryBuilder::new(entry.clone(), self.scratch.as_deref(), cancel)?;
+            self.root = native_path(entry);
+            self.observations = Some(builder.observations()?);
+            self.builder = Some(builder);
         }
         Ok(())
     }
@@ -94,7 +95,7 @@ impl Capture {
             .builder
             .take()
             .ok_or("inventory writer unavailable")?
-            .finish(&writer.shared.cancel_token())?;
+            .finish(&writer.cancel)?;
         index.validate_temp_purpose(&self.setup)?;
         let snapshot = index.snapshot(self.setup.clone());
         writer

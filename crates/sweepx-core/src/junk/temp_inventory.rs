@@ -114,6 +114,7 @@ struct CompactEntry {
 pub struct TempDirectoryIndex {
     current: Arc<std::sync::atomic::AtomicBool>,
     db: Connection,
+    observations: InventoryObservations,
     pin: Arc<File>,
     directory: Arc<tempfile::TempDir>,
     root: Arc<ScannedEntry>,
@@ -149,14 +150,21 @@ fn request(entry: &ScannedEntry) -> Result<DetailRescanRequest<'_>, String> {
         max_rows: PAGE_SIZE,
     })
 }
-fn digest_record(hash: &mut Sha256, id: u64, search: &str, payload: &[u8]) {
+// This catalog is embedded immutable data in the running binary.
+static RULE_DIGEST: std::sync::LazyLock<[u8; 32]> = std::sync::LazyLock::new(|| {
+    Sha256::digest(sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes()).into()
+});
+
+fn digest_record(hash: &mut Sha256, id: u64, search: &str, payload: &[u8], native_id: &str) {
     hash.update(id.to_le_bytes());
     hash.update((search.len() as u64).to_le_bytes());
     hash.update(search.as_bytes());
     hash.update((payload.len() as u64).to_le_bytes());
     hash.update(payload);
+    hash.update((native_id.len() as u64).to_le_bytes());
+    hash.update(native_id.as_bytes());
 }
-fn readonly_uri(path: &Path, immutable: bool) -> Result<String, String> {
+fn readonly_uri(path: &Path) -> Result<String, String> {
     let path = path
         .to_str()
         .ok_or("inventory storage requires a lossless path")?
@@ -174,18 +182,14 @@ fn readonly_uri(path: &Path, immutable: bool) -> Result<String, String> {
             write!(uri, "%{byte:02X}").map_err(failure)?;
         }
     }
-    uri.push_str(if immutable {
-        "?mode=ro&immutable=1"
-    } else {
-        "?mode=ro"
-    });
+    uri.push_str("?mode=ro&immutable=1");
     Ok(uri)
 }
 fn open_readonly(path: &Path) -> Result<Connection, String> {
     // The retained Windows pin guarantees immutability. SQLite must ignore mutable journals
     // and WAL sidecars, including sidecars created after the main file was sealed.
     let db = Connection::open_with_flags(
-        readonly_uri(path, true)?,
+        readonly_uri(path)?,
         OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -218,15 +222,12 @@ impl TempDirectoryIndex {
     /// catalog bytes still match. Every sealed row is a direct ordinary child of this root.
     pub fn validate_temp_purpose(&self, setup: &PlatformJunkSetup) -> Result<(), String> {
         self.ensure_current()?;
-        let digest: [u8; 32] =
-            Sha256::digest(sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes())
-                .into();
         let rule = setup
             .rules
             .iter()
             .find(|r| r.id == "windows.user-temp")
             .ok_or("Temp rule unavailable")?;
-        if digest != self.rule_digest
+        if *RULE_DIGEST != self.rule_digest
             || setup.evidence.temporary_scope_depth(rule, &self.root) != Some(0)
         {
             return Err("Temp anchor or loaded rules changed; rebuild the inventory".into());
@@ -284,6 +285,7 @@ impl TempDirectoryIndex {
         Ok(Self {
             current: self.current.clone(),
             db: open_readonly(&self.directory.path().join("directories.sqlite"))?,
+            observations: self.observations.clone(),
             pin: self.pin.clone(),
             directory: self.directory.clone(),
             root: self.root.clone(),
@@ -300,7 +302,7 @@ impl TempDirectoryIndex {
 
     /// Opens bounded session-only size and cleanup observations, separate from sealed identity.
     pub fn observations(&self) -> Result<InventoryObservations, String> {
-        InventoryObservations::open(self.directory.clone())
+        Ok(self.observations.clone())
     }
 
     fn terms(query: &str) -> Result<Vec<String>, String> {
@@ -388,10 +390,27 @@ impl TempDirectoryIndex {
         mut visit: impl FnMut(u64) -> Result<(), String>,
     ) -> Result<u64, String> {
         let terms = Self::terms(query)?;
+        if !selection.all && selection.ids.is_empty() {
+            return Ok(0);
+        }
+        // Manual selection is bounded; use the primary key to avoid visiting unrelated rows.
+        let filter = if !selection.all {
+            format!(
+                "id IN ({}) AND ",
+                selection
+                    .ids
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        } else {
+            String::new()
+        };
         let mut statement = self
             .db
             .prepare(&format!(
-                "SELECT id FROM entries WHERE {} ORDER BY id",
+                "SELECT id FROM entries WHERE {filter}({}) ORDER BY id",
                 Self::predicate(&terms)
             ))
             .map_err(failure)?;
@@ -410,10 +429,8 @@ impl TempDirectoryIndex {
         Ok(count)
     }
 
-    /// Streams selected, not-yet-removed display facts with one read transaction. This avoids
-    /// acquiring a separate SQLite file lock for every unknown size in a very large selection.
-    /// The mutable observations affect display/accounting only, never native identity authority.
-    /// Callbacks must not mutate observations or perform filesystem work under the read snapshot.
+    /// Streams selection with current display observations in bounded pages. No mutable
+    /// database lock spans a callback or a search through the sealed directory index.
     pub fn selected_observations(
         &self,
         query: &str,
@@ -421,66 +438,29 @@ impl TempDirectoryIndex {
         cancel: &CancellationToken,
         mut visit: impl FnMut(u64, ByteValue) -> Result<(), String>,
     ) -> Result<u64, String> {
-        let attached: i64 = self
-            .db
-            .query_row(
-                "SELECT count(*) FROM pragma_database_list WHERE name='observed'",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(failure)?;
-        if attached == 0 {
-            drop(self.observations()?);
-            self.db
-                .execute(
-                    "ATTACH DATABASE ?1 AS observed",
-                    [readonly_uri(
-                        &self.directory.path().join("observations.sqlite"),
-                        false,
-                    )?],
-                )
-                .map_err(failure)?;
-            self.db
-                .execute_batch("PRAGMA observed.cache_size=-256; PRAGMA observed.mmap_size=0;")
-                .map_err(failure)?;
-        }
-        let terms = Self::terms(query)?;
-        let ids = selection
-            .ids
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let selected = match (selection.all, ids.is_empty()) {
-            (true, true) => "1".to_string(),
-            (false, true) => "0".to_string(),
-            (true, false) => format!("e.id NOT IN ({ids})"),
-            (false, false) => format!("e.id IN ({ids})"),
+        let mut count = 0;
+        let mut flush = |ids: &[u64]| -> Result<(), String> {
+            for (&id, fact) in ids.iter().zip(self.observations.page(ids)?) {
+                if cancel.is_cancelled() {
+                    return Err("cancelled".into());
+                }
+                if !fact.removed {
+                    visit(id, fact.bytes)?;
+                    count += 1;
+                }
+            }
+            Ok(())
         };
-        let sql = format!(
-            "SELECT e.id,length(s.bytes),s.bytes FROM entries e LEFT JOIN observed.observations s ON s.id=e.id WHERE ({}) AND ({selected}) AND coalesce(s.removed,0)=0 ORDER BY e.id",
-            Self::predicate(&terms)
-        );
-        let mut statement = self.db.prepare(&sql).map_err(failure)?;
-        let mut rows = statement.query(params_from_iter(&terms)).map_err(failure)?;
-        let mut count = 0u64;
-        while let Some(row) = rows.next().map_err(failure)? {
-            if cancel.is_cancelled() {
-                return Err("cancelled".into());
+        let mut ids = Vec::with_capacity(PAGE_SIZE);
+        self.selected(query, selection, cancel, |id| {
+            ids.push(id);
+            if ids.len() == PAGE_SIZE {
+                flush(&ids)?;
+                ids.clear();
             }
-            let length: Option<i64> = row.get(1).map_err(failure)?;
-            if length.is_some_and(|n| !(0..=4096).contains(&n)) {
-                return Err("size observation exceeds bound".into());
-            }
-            let id = u64::try_from(row.get::<_, i64>(0).map_err(failure)?).map_err(failure)?;
-            let encoded: Option<String> = row.get(2).map_err(failure)?;
-            let bytes = encoded
-                .map(|s| serde_json::from_str(&s).map_err(failure))
-                .transpose()?
-                .unwrap_or_else(unknown);
-            visit(id, bytes)?;
-            count += 1;
-        }
+            Ok(())
+        })?;
+        flush(&ids)?;
         Ok(count)
     }
 
@@ -560,10 +540,7 @@ impl TempDirectoryIndex {
         setup: &PlatformJunkSetup,
     ) -> Result<JunkSessionCandidate, String> {
         self.ensure_current()?;
-        let digest: [u8; 32] =
-            Sha256::digest(sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes())
-                .into();
-        if digest != self.rule_digest {
+        if *RULE_DIGEST != self.rule_digest {
             return Err("Temp rules changed; rebuild the inventory".into());
         }
         let entry = self.entry(id)?;

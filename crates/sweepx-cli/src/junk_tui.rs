@@ -346,6 +346,13 @@ struct Provider {
 // an unbounded succession of replacement workers. Trash and quarantine share this slot.
 static MUTATION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) struct MutationPermit;
+#[cfg(windows)]
+impl MutationPermit {
+    /// Advisory availability for deferred previews. Execution still acquires its own permit.
+    pub(crate) fn active() -> bool {
+        MUTATION_WORKER_ACTIVE.load(Ordering::Acquire)
+    }
+}
 impl Drop for MutationPermit {
     fn drop(&mut self) {
         MUTATION_WORKER_ACTIVE.store(false, Ordering::Release);

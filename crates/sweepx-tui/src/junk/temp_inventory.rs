@@ -159,7 +159,8 @@ struct View {
     message: String,
     preview: Option<TempInventoryPreview>,
     confirmation: String,
-    cleaning: bool,
+    progress: String,
+    preview_requested: bool,
     preview_offset: u16,
 }
 impl View {
@@ -182,7 +183,8 @@ impl View {
             message: String::new(),
             preview: None,
             confirmation: String::new(),
-            cleaning: false,
+            progress: String::new(),
+            preview_requested: false,
             preview_offset: 0,
         }
     }
@@ -190,7 +192,19 @@ impl View {
         if locale == Locale::ZhCn { zh } else { en }
     }
     fn submit(&mut self, provider: &mut dyn TempInventoryProvider, request: TempInventoryRequest) {
+        if matches!(request, TempInventoryRequest::Preview { permanent: false }) {
+            if self.preview_requested {
+                return;
+            }
+            self.preview_requested = true;
+        } else if !matches!(
+            request,
+            TempInventoryRequest::Inspect(_) | TempInventoryRequest::Query { .. }
+        ) {
+            self.preview_requested = false;
+        }
         if let Err(error) = provider.request(request) {
+            self.preview_requested = false;
             self.message = error;
         }
     }
@@ -202,7 +216,7 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
         .constraints([
             Constraint::Length(5),
             Constraint::Min(5),
-            Constraint::Length(6),
+            Constraint::Length(7),
             Constraint::Length(4),
         ])
         .split(frame.area());
@@ -287,18 +301,23 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
         .get(view.cursor)
         .map_or("", |row| row.detail.as_str());
     let detail = format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         crate::live::sanitize_terminal_text(path),
         crate::live::sanitize_terminal_text(if row_detail.is_empty() {
             &view.page.status
         } else {
             row_detail
         }),
-        view.message
-            .lines()
-            .map(crate::live::sanitize_terminal_text)
-            .collect::<Vec<_>>()
-            .join("\n")
+        if view.preview_requested {
+            text("已请求清理预览", "Cleanup preview requested")
+        } else {
+            &view.message
+        }
+        .lines()
+        .map(crate::live::sanitize_terminal_text)
+        .collect::<Vec<_>>()
+        .join("\n"),
+        crate::live::sanitize_terminal_text(&view.progress)
     );
     frame.render_widget(
         Paragraph::new(detail).block(Block::default().borders(Borders::ALL)),
@@ -432,17 +451,23 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
                     view.cursor = view.cursor.min(view.page.rows.len().saturating_sub(1));
                 }
                 TempInventoryEvent::Preview(preview) => {
+                    if view.editing {
+                        // Enter in the search field must never confirm a deferred cleanup.
+                        view.submit(provider, TempInventoryRequest::DismissPreview);
+                        continue;
+                    }
+                    view.preview_requested = false;
                     view.preview = Some(preview);
                     view.confirmation.clear();
                     view.preview_offset = 0;
                 }
                 TempInventoryEvent::Error(message) => {
                     view.message = message;
-                    view.cleaning = false;
+                    view.preview_requested = false;
                 }
                 TempInventoryEvent::Finished(message) => {
                     view.message = message;
-                    view.cleaning = false;
+                    view.progress.clear();
                 }
                 TempInventoryEvent::Progress {
                     completed,
@@ -451,9 +476,8 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
                     objects,
                     path,
                 } => {
-                    view.cleaning = true;
-                    view.message = format!(
-                        "{} {completed}/{total} · {} {failed}{}\n{}",
+                    view.progress = format!(
+                        "{} {completed}/{total} · {} {failed}{} · {}",
                         view.text(locale, "已处理目录", "Processed directories"),
                         view.text(locale, "失败", "Failed"),
                         objects.map_or_else(String::new, |n| format!(
@@ -514,9 +538,11 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
                 }
                 KeyCode::PageDown => view.preview_offset = view.preview_offset.saturating_add(10),
                 KeyCode::PageUp => view.preview_offset = view.preview_offset.saturating_sub(10),
-                KeyCode::Enter if !preview.permanent || view.confirmation == "DELETE" => {
+                KeyCode::Enter
+                    if key.kind == KeyEventKind::Press
+                        && (!preview.permanent || view.confirmation == "DELETE") =>
+                {
                     view.preview = None;
-                    view.cleaning = true;
                     view.submit(provider, TempInventoryRequest::Confirm(operation));
                 }
                 _ => {}
@@ -528,6 +554,9 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
                 KeyCode::Enter => {
                     view.editing = false;
                     view.cursor = 0;
+                    if view.query != view.page.query {
+                        view.preview_requested = false;
+                    }
                     view.submit(
                         provider,
                         TempInventoryRequest::Query {
@@ -558,7 +587,12 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
                 provider.close();
                 return Ok(0);
             }
-            KeyCode::Char('/') => view.editing = true,
+            KeyCode::Char('/') => {
+                if view.preview_requested {
+                    view.submit(provider, TempInventoryRequest::DismissPreview);
+                }
+                view.editing = true;
+            }
             KeyCode::Down => {
                 view.cursor = (view.cursor + 1).min(view.page.rows.len().saturating_sub(1))
             }
@@ -772,6 +806,32 @@ mod tests {
         assert_eq!(confirmations, [2]);
         assert_eq!(provider.selected, 0);
         assert!(provider.closed);
+    }
+
+    #[test]
+    fn repeated_preview_keys_wait_for_one_response_and_edits_allow_a_new_request() {
+        let mut view = View::new();
+        let mut provider = Fake::new();
+        for _ in 0..40 {
+            view.submit(
+                &mut provider,
+                TempInventoryRequest::Preview { permanent: false },
+            );
+        }
+        assert_eq!(provider.calls.len(), 1);
+        view.submit(&mut provider, TempInventoryRequest::ClearSelection);
+        view.submit(&mut provider, TempInventoryRequest::SelectAll);
+        view.submit(
+            &mut provider,
+            TempInventoryRequest::Preview { permanent: false },
+        );
+        assert_eq!(provider.calls.len(), 4);
+        assert!(
+            !provider
+                .calls
+                .iter()
+                .any(|request| matches!(request, TempInventoryRequest::Confirm(_)))
+        );
     }
 
     #[test]

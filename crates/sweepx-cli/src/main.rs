@@ -256,6 +256,7 @@ enum Commands {
     /// d opens one final batch confirmation, Enter confirms whole-directory Trash and Esc cancels. / filters existing results (space-separated terms match any).
     /// Native directory batches accept up to 4096 targets; no individual review is required.
     /// Cleanup runs on a serial background queue with progress; unrelated directories remain browsable.
+    /// In Windows Temp results, d during cleanup opens the next preview after the active batch finishes.
     /// On Windows NTFS, p in the confirmation selects direct deletion; type DELETE and press Enter.
     /// This irreversible mode is separate from recycling and is never a fallback.
     /// File inspection streams logical sizes; allocation and hard-link uniqueness may be unknown.

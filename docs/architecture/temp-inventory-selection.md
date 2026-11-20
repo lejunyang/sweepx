@@ -34,7 +34,10 @@ outside Temp; the invocation’s own control directory is never a cleanup item.
 Mutable size and execution observations use a separate 64 MiB database and bounded cache/journal.
 Size updates are committed in batches of at most 256, with no status transaction spanning native
 traversal or mutation. A late measurement cannot undo a confirmed removal. Complete-selection
-accounting uses a bounded join rather than one file-lock transaction for every directory.
+accounting reads up to 256 mutable observations at a time through one connection shared by the
+scanner, browser and cleanup worker. The guard is released before invoking callbacks. The private
+observation store has process lifetime and requires no crash recovery. Page refreshes reuse
+immutable membership and query totals while reading current sizes and cleanup outcomes.
 
 ## Presentation and selection
 
@@ -76,8 +79,15 @@ result workers are retained; blocked work keeps its lease until it returns. View
 remaining work without joining on the UI thread. Confirmed native successes are counted before
 status recording; recording failure stops further mutation. After 32 consecutive native failures,
 remaining targets are left untouched and the terminal outcome explains the stop. Only one batch
-runs at a time; browsing/search remain available while it executes. This index is invocation-local
-storage, not a persistent filesystem cache or an automatic disposability rule.
+runs at a time. Pressing `d` during cleanup requests a preview after its terminal result. The
+worker recalculates that preview against the recorded removals and waits for fresh confirmation.
+Changing the selection or query, refreshing the page, cancelling cleanup or closing the view
+discards the pending review. The Windows recycle adapter submits each directory as one Shell
+item. Explicit permanent deletion traverses nonempty directories through checked handles.
+The index lasts for the invocation.
+
+The [2026-11-20 batch validation](../development/temp-batch-validation-2026-11-20.md) records
+concurrent observation tests and small-file scan measurements.
 
 Historical independent-entry measurements are preserved in the
 [2026-11-16 record](../development/temp-inventory-validation-2026-11-16.md); its old entry points

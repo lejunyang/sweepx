@@ -5,6 +5,7 @@ use super::*;
 /// Only a successful direct-enumeration terminal may publish its sealed snapshot.
 pub struct TempInventoryBuilder {
     db: Connection,
+    observations: InventoryObservations,
     directory: Arc<tempfile::TempDir>,
     root: Arc<ScannedEntry>,
     control: ScannedEntry,
@@ -63,6 +64,7 @@ impl TempInventoryBuilder {
         db.execute_batch("PRAGMA page_size=4096; PRAGMA max_page_count=131072; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA mmap_size=0; PRAGMA cache_size=-512; PRAGMA temp_store=FILE; PRAGMA trusted_schema=OFF; CREATE TABLE entries(id INTEGER PRIMARY KEY, search TEXT NOT NULL, data BLOB NOT NULL, native_id TEXT NOT NULL UNIQUE); BEGIN;").map_err(failure)?;
         Ok(Self {
             db,
+            observations: InventoryObservations::open(directory.clone())?,
             directory,
             root: Arc::new(root),
             control,
@@ -81,17 +83,15 @@ impl TempInventoryBuilder {
         self.count
     }
     pub(crate) fn observations(&self) -> Result<InventoryObservations, String> {
-        InventoryObservations::open(self.directory.clone())
+        Ok(self.observations.clone())
     }
     pub(crate) fn id_for_entry(&self, entry_id: &str) -> Result<Option<u64>, String> {
         use rusqlite::OptionalExtension;
         let id: Option<i64> = self
             .db
-            .query_row(
-                "SELECT id FROM entries WHERE native_id=?1",
-                [entry_id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT id FROM entries WHERE native_id=?1")
+            .map_err(failure)?
+            .query_row([entry_id], |r| r.get(0))
             .optional()
             .map_err(failure)?;
         id.map(|n| u64::try_from(n).map_err(failure)).transpose()
@@ -141,17 +141,16 @@ impl TempInventoryBuilder {
             .checked_add(1)
             .ok_or("inventory count overflow")?;
         self.db
-            .execute(
-                "INSERT INTO entries VALUES(?1,?2,?3,?4)",
-                params![
-                    i64::try_from(self.count).map_err(failure)?,
-                    search,
-                    payload,
-                    native_id
-                ],
-            )
+            .prepare_cached("INSERT INTO entries VALUES(?1,?2,?3,?4)")
+            .map_err(failure)?
+            .execute(params![
+                i64::try_from(self.count).map_err(failure)?,
+                search,
+                payload,
+                native_id
+            ])
             .map_err(failure)?;
-        digest_record(&mut self.hash, self.count, &search, &payload);
+        digest_record(&mut self.hash, self.count, &search, &payload, &native_id);
         Ok(true)
     }
     /// Retains bounded examples of unavailable direct locations, independently of sizes.
@@ -193,27 +192,31 @@ impl TempInventoryBuilder {
         }
         let db = open_readonly(&path)?;
         let mut verified = Sha256::new();
-        let mut statement = db.prepare("SELECT id,length(search),length(data),search,data,native_id FROM entries ORDER BY id").map_err(failure)?;
+        let mut statement = db
+            .prepare("SELECT id,search,data,native_id FROM entries ORDER BY id")
+            .map_err(failure)?;
         let mut rows = statement.query([]).map_err(failure)?;
         while let Some(row) = rows.next().map_err(failure)? {
             if cancel.is_cancelled() {
                 return Err("inventory cancelled".into());
             }
-            let length: i64 = row.get(2).map_err(failure)?;
-            let search_length: i64 = row.get(1).map_err(failure)?;
-            if !(0..=MAX_PAYLOAD as i64).contains(&length)
-                || !(0..=MAX_SEARCH_BYTES as i64).contains(&search_length)
+            // Compare all sealed columns to the original stream, including the native ID
+            // derived from its validated component. Borrow SQLite's row without decoding JSON.
+            let id = u64::try_from(row.get::<_, i64>(0).map_err(failure)?).map_err(failure)?;
+            let search = row.get_ref(1).map_err(failure)?.as_str().map_err(failure)?;
+            let payload = row
+                .get_ref(2)
+                .map_err(failure)?
+                .as_blob()
+                .map_err(failure)?;
+            let native_id = row.get_ref(3).map_err(failure)?.as_str().map_err(failure)?;
+            if search.len() > MAX_SEARCH_BYTES
+                || payload.len() > MAX_PAYLOAD
+                || native_id.len() > MAX_PAYLOAD
             {
                 return Err("inventory record bound".into());
             }
-            let id = u64::try_from(row.get::<_, i64>(0).map_err(failure)?).map_err(failure)?;
-            let search: String = row.get(3).map_err(failure)?;
-            let payload: Vec<u8> = row.get(4).map_err(failure)?;
-            let compact: CompactEntry = serde_json::from_slice(&payload).map_err(failure)?;
-            if row.get::<_, String>(5).map_err(failure)? != compact.component.entry_id.as_str() {
-                return Err("inventory identity index mismatch".into());
-            }
-            digest_record(&mut verified, id, &search, &payload);
+            digest_record(&mut verified, id, search, payload, native_id);
         }
         if self.hash.finalize() != verified.finalize() {
             return Err("inventory changed before sealing".into());
@@ -223,20 +226,18 @@ impl TempInventoryBuilder {
         Ok(TempDirectoryIndex {
             current: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             db,
+            observations: self.observations,
             pin,
             directory: self.directory,
             root: self.root,
             issue_count: self.issue_count,
             issues: self.issues,
-            rule_digest: Sha256::digest(
-                sweepx_catalog::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes(),
-            )
-            .into(),
+            rule_digest: *RULE_DIGEST,
         })
     }
 }
 
-/// Shared session facts. Cloning carries no SQLite connection and performs no filesystem IO.
+/// Shared session facts. Cloning retains storage without opening a connection or performing IO.
 /// Opening a reader belongs on a worker. This is never a cross-scan cache or clean authority.
 pub struct TempInventorySnapshot {
     container: Option<(
@@ -244,6 +245,7 @@ pub struct TempInventorySnapshot {
         Arc<JunkSessionCandidate>,
     )>,
     current: Arc<std::sync::atomic::AtomicBool>,
+    observations: InventoryObservations,
     pin: Arc<File>,
     directory: Arc<tempfile::TempDir>,
     root: Arc<ScannedEntry>,
@@ -289,6 +291,7 @@ impl TempInventorySnapshot {
         Ok(TempDirectoryIndex {
             current: self.current.clone(),
             db: open_readonly(&self.directory.path().join("directories.sqlite"))?,
+            observations: self.observations.clone(),
             pin: self.pin.clone(),
             directory: self.directory.clone(),
             root: self.root.clone(),
@@ -326,6 +329,7 @@ impl TempDirectoryIndex {
         Arc::new(TempInventorySnapshot {
             container,
             current: self.current.clone(),
+            observations: self.observations.clone(),
             pin: self.pin.clone(),
             directory: self.directory.clone(),
             root: self.root.clone(),
@@ -340,11 +344,9 @@ impl TempDirectoryIndex {
         use rusqlite::OptionalExtension;
         let id: Option<i64> = self
             .db
-            .query_row(
-                "SELECT id FROM entries WHERE native_id=?1",
-                [entry_id],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT id FROM entries WHERE native_id=?1")
+            .map_err(failure)?
+            .query_row([entry_id], |r| r.get(0))
             .optional()
             .map_err(failure)?;
         id.map(|n| u64::try_from(n).map_err(failure)).transpose()

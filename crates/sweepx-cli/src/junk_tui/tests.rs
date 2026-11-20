@@ -145,6 +145,7 @@ fn ordinary_temp_results_expand_search_select_and_reopen_without_rescanning() {
         |e| matches!(e,Ev::Page(p)if p.selected==562),
     );
     selected.close();
+    crate::temp_inventory_tui::tests::check_next_batch_preview(snapshot.clone());
     let late = parent.rows[&key].clone();
     parent.directory_results_closed(&[snapshot
         .root()
