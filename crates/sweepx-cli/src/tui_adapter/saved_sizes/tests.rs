@@ -456,3 +456,47 @@ fn the_system_log_finds_real_changes_between_runs() {
     fs::remove_dir_all(fixture.root.join("busy")).unwrap();
     assert_eq!(session().total(), 103);
 }
+
+#[test]
+#[ignore]
+fn measure_a_whole_disk() {
+    let root = PathBuf::from(std::env::var("MEASURE_ROOT").unwrap());
+    let store = tempfile::tempdir().unwrap();
+    let log = Script::default();
+    for round in 0..4 {
+        let summary = summary(&root);
+        let started = std::time::Instant::now();
+        let provider = tui_detail_rescan_provider(&summary);
+        let directory = store.path().join("sizes");
+        let mut provider = provider;
+        provider.live.as_mut().unwrap().saved = Some(Mutex::new(if cfg!(any(windows, target_os = "macos")) {
+            SavedSizes::new(directory.clone())
+        } else {
+            SavedSizes::with_log(directory.clone(), Box::new(log.clone()))
+        }));
+        let session = Session { provider, summary };
+        let detail = session.walk();
+        println!(
+            "round {round}: {:.3} s, {:?} entries, {:?} bytes, {:?}",
+            started.elapsed().as_secs_f64(),
+            detail.aggregate.recursive_entry_count,
+            detail.aggregate.apparent_logical_bytes,
+            detail.aggregate.coverage.incomplete_reasons,
+        );
+    }
+    for file in fs::read_dir(store.path().join("sizes")).unwrap() {
+        let path = file.unwrap().path();
+        let started = std::time::Instant::now();
+        let sizes = Sizes::decode(&fs::read(&path).unwrap()).unwrap();
+        let read = started.elapsed();
+        let rows = sizes.rows.len();
+        let incomplete = sizes.rows.iter().filter(|row| !row.complete).count();
+        let position = sizes.position;
+        let unchanged = Unchanged::new(Arc::new(sizes), &HashSet::new());
+        println!("{rows} directories, {incomplete} incomplete, read {read:?}, indexed {:?}", started.elapsed());
+        drop(unchanged);
+        let started = std::time::Instant::now();
+        let first = directories_changed_since(&root, 1, position, &CancellationToken::new());
+        println!("log since the last walk: {:?} in {:?}", first.map(|set| set.len()), started.elapsed());
+    }
+}
