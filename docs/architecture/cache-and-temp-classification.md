@@ -9,6 +9,10 @@ and existing execution policies; they do not add a second filesystem traversal o
 |---|---|---|
 | `windows.nvidia-shader-cache` | LocalAppData NVIDIA DXCache/GLCache and NVIDIA Corporation NV_Cache | `native_revalidation_required` |
 | `windows.directx-shader-cache` | LocalAppData D3DSCache | `native_revalidation_required` |
+| `windows.cargo-cache`, `gradle-cache`, `nuget-cache`, `go-cache`, `yarn-cache`, `bun-cache` | Fixed download and build caches of each tool | `native_revalidation_required` |
+| `windows.firefox-cache` | `cache2` and `startupCache` in each LocalAppData profile | `native_revalidation_required` |
+| `windows.desktop-app-cache` | `Cache`, `Code Cache` and `GPUCache` in the AppData directory of five named Electron applications | `native_revalidation_required` |
+| `windows.uv-cache`, `maven-repository`, `playwright-browsers`, `thumbnail-cache`, `update-leftovers`, `unconfirmed-cache` | Locations shown for their size | `report_only` |
 | `windows.crash-diagnostics` | Current Temp/wsl-crashes, LocalAppData CrashDumps and WER ReportArchive/ReportQueue | `require_user_data_selection` |
 | `windows.user-temp` | Current Windows temporary directory and direct workspaces with at least 16 MiB observed logical data | `require_user_data_selection` |
 | `windows.huggingface-cache` | Configured Hugging Face Hub root | `require_user_data_selection` |
@@ -28,6 +32,33 @@ refuses them, including after historical candidate interpretation is refreshed. 
 `v` action separately reviews one specific native directory and confirms whole-directory
 Trash; it does not change these classification policies. It does not label arbitrary
 downloads, virtual disks, chat history or game assets disposable.
+
+## Windows tool and application caches
+
+A location is cleanable only when its vendor documents that the contents are downloaded or
+created again. Anything less certain uses the `windows_review_cache` root kind, which the
+catalog admits only as report-only and `R3`, so an edited flag cannot make it cleanable.
+`cargo_home` and `gradle_user_home` follow an absolute `CARGO_HOME` or `GRADLE_USER_HOME`; a
+relative value makes the location unavailable instead of selecting the default.
+
+These roots stand for everything below them. Package caches hold other people's projects, and
+project rules would otherwise list each `node_modules` or `__pycache__` inside a cache, or offer
+parts of a view-only location for cleanup.
+
+| Rules | Vendor evidence |
+|---|---|
+| Cargo | [Cargo home](https://doc.rust-lang.org/cargo/guide/cargo-home.html): any part of the cache can be removed |
+| Gradle | [Directory layout](https://docs.gradle.org/current/userguide/directory_layout.html): caches, wrapper distributions and daemon logs are cleaned by Gradle itself |
+| NuGet | [Managing the global packages and cache folders](https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders): projects restore again after clearing |
+| Go | [Build cache](https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching), [module cache](https://go.dev/ref/mod#module-cache) |
+| Yarn | [Cache command](https://classic.yarnpkg.com/lang/en/docs/cli/cache/): filled again by the next install; locations from [classic](https://github.com/yarnpkg/yarn/blob/master/src/util/user-dirs.js) and [modern](https://github.com/yarnpkg/berry/blob/master/packages/yarnpkg-core/sources/folderUtils.ts) sources |
+| Bun | [`bun pm cache rm`](https://bun.com/docs/pm/cli/pm), [global store](https://bun.com/docs/pm/global-store) recovery |
+| Firefox | [Profile directories](https://source.firefox.dev/docs/toolkit/profile/index.html): the local one holds caches that can safely be deleted |
+| Desktop applications | [Electron `userData`](https://www.electronjs.org/docs/latest/api/app) names `Cache` and `GPUCache` as Chromium's own, [`Code Cache`](https://www.electronjs.org/docs/latest/api/session) is generated again |
+| uv, view only | [Cache safety](https://docs.astral.sh/uv/concepts/cache/): it is never safe to remove files directly |
+| Maven, view only | [`install`](https://maven.apache.org/plugins/maven-install-plugin/usage.html) puts the user's own artifacts there |
+| Playwright, view only | [Managing browsers](https://playwright.dev/docs/browsers): tests need them until reinstalled |
+| Windows Update, view only | [Previous version of Windows](https://support.microsoft.com/en-us/windows/deployment/install-upgrade/delete-your-previous-version-of-windows): removal cannot be undone |
 
 Hub discovery follows `HF_HUB_CACHE`, legacy `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`.
 Without those overrides it uses `XDG_CACHE_HOME/huggingface/hub`, or

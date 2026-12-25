@@ -201,6 +201,10 @@ impl JunkRow for Row {
         let candidate = &self.row.candidate;
         let (zh, en) = if self.preview || !self.current {
             ("等待本次检查。", "Waiting for the current check.")
+        } else if let Some(reason) = view_only_reason(&candidate.rule_id) {
+            // Before the coverage note: these places are often partly unreadable, and reading
+            // the rest would not make them cleanable.
+            reason
         } else if crate::trash_command::reviewed::retained_project_data(candidate) {
             (
                 "包含 Git 已跟踪的文件、嵌套仓库，或 Git 检查未完成，当前保留。",
@@ -226,11 +230,8 @@ impl JunkRow for Row {
                 "包含包、版本及引用信息，使用专用清理流程。",
                 "Contains package, version and reference information; uses a dedicated cleanup workflow.",
             )
-        } else if candidate.rule_id == "windows.packaged-app-local-cache" {
-            (
-                "可能混有应用的设置和真实数据，只能查看。要清理请在应用里操作。",
-                "May mix application settings and real data; view only. Clean it from the application.",
-            )
+        } else if let Some(effect) = cleanup_effect(&candidate.rule_id) {
+            effect
         } else if candidate.rule_id == "tool.npm-other-data" {
             (
                 "npm 旧版或其他工具留下的数据，用途尚未确认。",
@@ -292,6 +293,9 @@ impl JunkRow for Row {
                         && !entry.coverage.details_lost
                 })
     }
+    fn view_only(&self) -> bool {
+        view_only_reason(&self.row.candidate.rule_id).is_some()
+    }
     fn allows_batch_review(&self) -> bool {
         self.allows_reviewed_trash()
             && (self.rule() != "windows.user-temp"
@@ -312,6 +316,64 @@ impl JunkRow for Row {
     fn retained_bytes(&self) -> usize {
         self.row.estimated_retained_bytes().saturating_add(2048)
     }
+}
+
+/// Why a location is only shown, and where it can be cleaned instead, in Chinese and English.
+fn view_only_reason(rule_id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match rule_id {
+        "windows.packaged-app-local-cache" => (
+            "可能混有应用的设置和真实数据，只能查看。要清理请在应用里操作。",
+            "May mix application settings and real data; view only. Clean it from the application.",
+        ),
+        "windows.uv-cache" => (
+            "uv 不允许直接删这里的文件，只能查看。要清理请运行 uv cache clean。",
+            "uv forbids removing files here directly; view only. Run uv cache clean instead.",
+        ),
+        "windows.maven-repository" => (
+            "可能有你自己安装进来、下载不到的包，只能查看。",
+            "May hold packages you installed yourself that cannot be downloaded; view only.",
+        ),
+        "windows.playwright-browsers" => (
+            "删掉后测试会跑不了，只能查看。要清理请运行 npx playwright uninstall。",
+            "Tests stop working without these; view only. Run npx playwright uninstall instead.",
+        ),
+        "windows.thumbnail-cache" => (
+            "资源管理器正在使用，只能查看。要清理请到 设置 > 系统 > 存储 > 临时文件。",
+            "In use by File Explorer; view only. Use Settings > System > Storage > Temporary files.",
+        ),
+        "windows.update-leftovers" => (
+            "由 Windows 自己管理，只能查看。要清理请到 设置 > 系统 > 存储 > 临时文件；删掉旧版 Windows 后就不能退回。",
+            "Managed by Windows; view only. Use Settings > System > Storage > Temporary files. Without the previous Windows you cannot go back to it.",
+        ),
+        "windows.unconfirmed-cache" => (
+            "看名字像缓存，但厂商没有说明可以直接删，只能查看。",
+            "Looks like a cache, but the vendor does not say it can be removed; view only.",
+        ),
+        _ => return None,
+    })
+}
+
+/// What cleaning a cache costs, where that is more than an application starting slower once.
+fn cleanup_effect(rule_id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match rule_id {
+        "windows.cargo-cache" | "windows.gradle-cache" | "windows.go-cache" => (
+            "下次编译时会重新下载或生成，第一次会慢一些，需要联网。",
+            "Downloaded or built again by the next build, which is slower once and needs a network.",
+        ),
+        "windows.nuget-cache" => (
+            "清理后每个项目要重新还原一次包（dotnet restore），需要联网。",
+            "Every project must restore its packages again (dotnet restore), which needs a network.",
+        ),
+        "windows.yarn-cache" | "windows.bun-cache" => (
+            "下次安装依赖时会重新下载。直接使用共享缓存的项目要先重新安装一次。",
+            "Downloaded again by the next install. Projects that run from the shared cache need one first.",
+        ),
+        "windows.desktop-app-cache" | "windows.firefox-cache" => (
+            "应用会重新生成。清理前请先退出这个应用。",
+            "The application creates these again. Quit it before cleaning.",
+        ),
+        _ => return None,
+    })
 }
 
 impl Row {

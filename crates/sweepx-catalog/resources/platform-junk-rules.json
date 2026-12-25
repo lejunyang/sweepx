@@ -1010,5 +1010,323 @@
       "https://huggingface.co/docs/huggingface_hub/en/guides/manage-cache",
       "https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables"
     ]
+  },
+  {
+    "id": "windows.cargo-cache",
+    "platform": "windows",
+    "rootKind": "windows_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "cargo_home", "components": ["registry", "cache"] },
+      { "base": "cargo_home", "components": ["registry", "src"] },
+      { "base": "cargo_home", "components": ["git", "db"] },
+      { "base": "cargo_home", "components": ["git", "checkouts"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Cargo documents these four directories as its cache of downloaded and extracted dependencies, and says that any part of the cache can be removed because Cargo restores sources by extracting, checking out or downloading them again. The registry index, installed programs, configuration and credentials are not selected. CARGO_HOME is respected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://doc.rust-lang.org/cargo/guide/cargo-home.html"
+    ]
+  },
+  {
+    "id": "windows.gradle-cache",
+    "platform": "windows",
+    "rootKind": "windows_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "gradle_user_home", "components": ["caches"] },
+      { "base": "gradle_user_home", "components": ["wrapper", "dists"] },
+      { "base": "gradle_user_home", "components": ["daemon"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Gradle documents caches, the distributions downloaded by the wrapper, and the daemon registry and logs in its user home, and cleans the same directories itself after a retention period; builds download or generate them again. Downloaded JDKs, init scripts and gradle.properties are not selected. GRADLE_USER_HOME is respected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://docs.gradle.org/current/userguide/directory_layout.html"
+    ]
+  },
+  {
+    "id": "windows.nuget-cache",
+    "platform": "windows",
+    "rootKind": "windows_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "home", "components": [".nuget", "packages"] },
+      { "base": "local_app_data", "components": ["NuGet", "v3-cache"] },
+      { "base": "local_app_data", "components": ["NuGet", "plugins-cache"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Microsoft documents these folders as NuGet's global packages, HTTP cache and plugin cache, all of which `dotnet nuget locals all --clear` empties. Projects refer to the global packages folder directly, so each must be restored again, which downloads what it needs. NuGet configuration and offline packages of Visual Studio are not selected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://learn.microsoft.com/en-us/nuget/consume-packages/managing-the-global-packages-and-cache-folders"
+    ]
+  },
+  {
+    "id": "windows.go-cache",
+    "platform": "windows",
+    "rootKind": "windows_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "local_app_data", "components": ["go-build"] },
+      { "base": "home", "components": ["go", "pkg", "mod", "cache", "download"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "The go command documents go-build below the user cache directory as reusable build output that `go clean -cache` deletes, and cache/download below the module cache as downloaded module content. Later builds create both again. Extracted module sources and everything else in GOPATH are not selected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching",
+      "https://go.dev/ref/mod#module-cache"
+    ]
+  },
+  {
+    "id": "windows.yarn-cache",
+    "platform": "windows",
+    "rootKind": "windows_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "local_app_data", "components": ["Yarn", "Cache"] },
+      { "base": "local_app_data", "components": ["Yarn", "Berry", "cache"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Yarn documents its global cache as downloaded packages that the next install fills again; its source fixes both locations on Windows. Projects that run packages straight from the shared cache need an install before they work again. Yarn's configuration and globally installed packages are not selected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://classic.yarnpkg.com/lang/en/docs/cli/cache/",
+      "https://yarnpkg.com/configuration/yarnrc",
+      "https://github.com/yarnpkg/yarn/blob/master/src/util/user-dirs.js",
+      "https://github.com/yarnpkg/berry/blob/master/packages/yarnpkg-core/sources/folderUtils.ts"
+    ]
+  },
+  {
+    "id": "windows.bun-cache",
+    "platform": "windows",
+    "rootKind": "windows_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "home", "components": [".bun", "install", "cache"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Bun documents this directory as its global cache of downloaded packages, which `bun pm cache rm` clears. Projects that opted in to the global store link into it and need `bun install` again, which Bun documents as the recovery. Bun itself and globally installed programs are not selected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://bun.com/docs/pm/cli/pm",
+      "https://bun.com/docs/pm/global-store"
+    ]
+  },
+  {
+    "id": "windows.firefox-cache",
+    "platform": "windows",
+    "rootKind": "windows_browser_cache",
+    "matchKind": "verified_browser_cache",
+    "browserCaches": [
+      {
+        "base": "local_app_data",
+        "userData": ["Mozilla", "Firefox"],
+        "profileCaches": ["cache2", "startupCache"],
+        "enumerateNamedProfiles": false,
+        "partitionContainers": ["Profiles"]
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Mozilla documents that a Firefox profile may use a second, local directory for caches that can safely be deleted, apart from the directory that holds persistent data. Only the network cache and the startup cache inside each local profile are selected, never the roaming profile with bookmarks, passwords, history and settings.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://source.firefox.dev/docs/toolkit/profile/index.html"
+    ]
+  },
+  {
+    "id": "windows.desktop-app-cache",
+    "platform": "windows",
+    "rootKind": "windows_app_cache",
+    "matchKind": "verified_browser_cache",
+    "browserCaches": [
+      {
+        "base": "roaming_app_data",
+        "userData": ["Code"],
+        "sharedCaches": ["Cache", "Code Cache", "GPUCache"],
+        "enumerateNamedProfiles": false
+      },
+      {
+        "base": "roaming_app_data",
+        "userData": ["Code - Insiders"],
+        "sharedCaches": ["Cache", "Code Cache", "GPUCache"],
+        "enumerateNamedProfiles": false
+      },
+      {
+        "base": "roaming_app_data",
+        "userData": ["discord"],
+        "sharedCaches": ["Cache", "Code Cache", "GPUCache"],
+        "enumerateNamedProfiles": false
+      },
+      {
+        "base": "roaming_app_data",
+        "userData": ["Slack"],
+        "sharedCaches": ["Cache", "Code Cache", "GPUCache"],
+        "enumerateNamedProfiles": false
+      },
+      {
+        "base": "roaming_app_data",
+        "userData": ["Microsoft", "Teams"],
+        "sharedCaches": ["Cache", "Code Cache", "GPUCache"],
+        "enumerateNamedProfiles": false
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "These desktop applications are built on Electron, which documents a data directory named after the application below AppData, Cache and GPUCache there as directories that Chromium owns, and Code Cache as generated script code that the runtime creates again. Only those three names are selected. Settings, sessions, Local Storage, IndexedDB, extensions and unsaved editor backups sit beside them and are never selected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://www.electronjs.org/docs/latest/api/app",
+      "https://www.electronjs.org/docs/latest/api/session",
+      "https://learn.microsoft.com/en-us/troubleshoot/microsoftteams/teams-administration/clear-teams-cache",
+      "https://code.visualstudio.com/docs/setup/portable"
+    ]
+  },
+  {
+    "id": "windows.uv-cache",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "local_app_data", "components": ["uv", "cache"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "uv documents that modifying its cache directly, for example by removing a file or directory, is never safe, and provides `uv cache clean` and `uv cache prune` instead. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://docs.astral.sh/uv/concepts/cache/"
+    ]
+  },
+  {
+    "id": "windows.maven-repository",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "home", "components": [".m2", "repository"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Maven's local repository mixes downloads with artifacts that `mvn install` put there from the user's own builds, which no remote repository can supply again. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://maven.apache.org/plugins/maven-install-plugin/usage.html"
+    ]
+  },
+  {
+    "id": "windows.playwright-browsers",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "local_app_data", "components": ["ms-playwright"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Playwright keeps its downloaded browsers here, removes versions that no project uses, and provides `npx playwright uninstall`. Tests fail until the browsers are installed again by hand, so the location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://playwright.dev/docs/browsers"
+    ]
+  },
+  {
+    "id": "windows.thumbnail-cache",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "local_app_data", "components": ["Microsoft", "Windows", "Explorer"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Explorer keeps its thumbnail and icon databases in this directory while it runs. Microsoft clears thumbnails through its own temporary-files settings and documents no removal of the directory by hand, so it is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://learn.microsoft.com/en-us/windows/win32/api/thumbcache/"
+    ]
+  },
+  {
+    "id": "windows.update-leftovers",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "system_drive", "components": ["Windows.old"] },
+      { "base": "windows_directory", "components": ["SoftwareDistribution", "Download"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Windows.old is the previous Windows installation, which Microsoft removes after ten days or through Settings; removing it ends the way back to that version. SoftwareDistribution/Download holds update downloads that the running update service owns. Both need administrator rights and are reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://support.microsoft.com/en-us/windows/deployment/install-upgrade/delete-your-previous-version-of-windows",
+      "https://learn.microsoft.com/en-us/troubleshoot/windows-client/installing-updates-features-roles/additional-resources-for-windows-update"
+    ]
+  },
+  {
+    "id": "windows.unconfirmed-cache",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      { "base": "roaming_app_data", "components": ["Code", "CachedData"] },
+      { "base": "roaming_app_data", "components": ["Code", "CachedExtensionVSIXs"] },
+      { "base": "local_app_data", "components": ["AMD", "DxCache"] },
+      { "base": "local_app_data", "components": ["AMD", "DxcCache"] },
+      { "base": "local_app_data", "components": ["AMD", "GLCache"] },
+      { "base": "local_app_data", "components": ["AMD", "VkCache"] }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Compiled code and downloaded extension packages of Visual Studio Code, and shader caches of AMD drivers. The names suggest content that is created again, but no page of either vendor names these directories as removable, so they are reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://code.visualstudio.com/docs/setup/portable",
+      "https://gpuopen.com/manuals/adlx/adlx-cpp__reset_shader_cache/"
+    ]
   }
 ]

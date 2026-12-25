@@ -47,6 +47,8 @@ pub struct PlatformJunkEvidence {
     pub npm_installations: Vec<tool_installations::ToolInstallation>,
     by_rule: BTreeMap<String, PlatformRuleEvidence>,
     layout_roots: BTreeMap<String, Vec<Arc<LayoutRoot>>>,
+    /// Roots reported as one item only; see [`represents_its_contents`].
+    whole_roots: Vec<Arc<LayoutRoot>>,
     tool_snapshots: BTreeMap<String, Vec<ToolRootSnapshot>>,
     layout_failure: Option<LayoutDiscoveryFailure>,
     layout_failure_detail: Option<String>,
@@ -308,10 +310,18 @@ impl PlatformJunkEvidence {
                 .collect();
             layout_roots.insert(rule.id.clone(), roots);
         }
+        let whole_roots = rules
+            .iter()
+            .filter(|rule| represents_its_contents(rule))
+            .filter_map(|rule| layout_roots.get(&rule.id))
+            .flatten()
+            .cloned()
+            .collect();
         Self {
             by_rule,
             npm_installations,
             layout_roots,
+            whole_roots,
             tool_snapshots,
             layout_failure: discovery.failure,
             layout_failure_detail: discovery.failure_detail,
@@ -382,6 +392,13 @@ impl PlatformJunkEvidence {
             .get(&rule.id)?
             .iter()
             .find_map(|root| root.scope_depth(entry))
+    }
+
+    /// Whether the entry lies strictly inside a location that is only ever handled as a whole.
+    fn inside_whole_root(&self, entry: &sweepx_model::ScannedEntry) -> bool {
+        self.whole_roots
+            .iter()
+            .any(|root| root.scope_depth(entry).is_some_and(|depth| depth > 0))
     }
 
     /// Generic depth rules are relative to a natively observed cache anchor, not the arbitrary
@@ -634,6 +651,11 @@ impl JunkClassifier for CombinedJunkClassifier<'_> {
         {
             return None;
         }
+        // A package cache holds other people's projects, so project rules would offer single
+        // folders inside it: noise in a cleanable cache, and a way around a view-only one.
+        if self.evidence.inside_whole_root(entry) {
+            return None;
+        }
         if let Some(decision) = self.project.classify(entry, markers) {
             return Some(decision);
         }
@@ -679,6 +701,16 @@ fn rule_applies_to_host(rule: &PlatformJunkRule) -> bool {
         "unsupported"
     };
     rule.platform == platform || rule.platform == "any"
+}
+
+/// Whether a rule's fixed roots stand for everything below them, so nothing inside is listed on
+/// its own.
+fn represents_its_contents(rule: &PlatformJunkRule) -> bool {
+    (rule.report_only && rule.match_kind == "verified_known_root")
+        || matches!(
+            rule.root_kind.as_str(),
+            "windows_developer_cache" | "windows_browser_cache" | "windows_app_cache"
+        )
 }
 
 /// Specificity rank of a platform rule's match kind; lower wins.
@@ -937,8 +969,10 @@ fn known_roots_with_base(
 /// Resolves a browser-cache spec's anchor to an absolute base directory.
 ///
 /// `application_support` is the macOS `~/Library/Application Support`, `local_app_data` is the
-/// Windows `%LOCALAPPDATA%`, and `home` is the user home. An unknown or unresolvable anchor
-/// yields `None` rather than a guessed path.
+/// Windows `%LOCALAPPDATA%`, `roaming_app_data` is `%APPDATA%`, and `home` is the user home.
+/// `cargo_home` and `gradle_user_home` follow the tool's own variable before its default below
+/// the home directory. `windows_directory` is `%SystemRoot%` and `system_drive` the root that
+/// holds it. An unknown or unresolvable anchor yields `None` rather than a guessed path.
 fn browser_base_dir(base: &str) -> Option<PathBuf> {
     match base {
         "macos_user_caches" => user_home_dir()
@@ -963,10 +997,42 @@ fn browser_base_dir(base: &str) -> Option<PathBuf> {
         "local_app_data" => std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute()),
+        "roaming_app_data" => std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute()),
+        "cargo_home" => {
+            tool_home_or_default(std::env::var_os("CARGO_HOME"), user_home_dir(), ".cargo")
+        }
+        "gradle_user_home" => tool_home_or_default(
+            std::env::var_os("GRADLE_USER_HOME"),
+            user_home_dir(),
+            ".gradle",
+        ),
+        "windows_directory" => std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute()),
+        "system_drive" => browser_base_dir("windows_directory")?
+            .ancestors()
+            .last()
+            .map(Path::to_path_buf),
         "temp" => Some(std::env::temp_dir()).filter(|path| path.is_absolute()),
         "hf_hub_cache" => resolve_hf_hub_cache(|name| std::env::var_os(name), user_home_dir()),
         _ => None,
     }
+}
+
+// Same policy as the model cache below: a configured relative path is unavailable, and never a
+// reason to look at the default location instead.
+fn tool_home_or_default(
+    configured: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    default: &str,
+) -> Option<PathBuf> {
+    let path = match configured.filter(|value| !value.is_empty()) {
+        Some(value) => PathBuf::from(value),
+        None => home?.join(default),
+    };
+    path.is_absolute().then_some(path)
 }
 
 // An explicitly configured relative path is an unavailable anchor, not permission to silently
@@ -2713,7 +2779,7 @@ mod tests {
     #[test]
     fn embedded_platform_junk_rules_are_narrow_and_evidence_bearing() {
         let rules = load_platform_junk_rules().unwrap();
-        assert_eq!(rules.len(), 36);
+        assert_eq!(rules.len(), 50);
         let osdk = rules
             .iter()
             .find(|rule| rule.id == "tool.osdk-data")
@@ -2779,9 +2845,8 @@ mod tests {
                 assert!(
                     rule.known_roots.iter().all(|known| known.base == "home"
                         || (rule.platform == "windows"
-                            && matches!(
-                                known.base.as_str(),
-                                "local_app_data" | "temp" | "hf_hub_cache"
+                            && sweepx_catalog::junk::platform::is_windows_known_root_base(
+                                &known.base
                             ))),
                     "rule {} uses an unsupported known-root anchor",
                     rule.id

@@ -93,6 +93,31 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         "macos.browser-state-diagnostics" | "tool.osdk-data" => location(Review, source),
         "linux.stale-temp-object" => location(Temporary, source.parent().unwrap_or(source)),
         "windows.user-temp" | "windows.crash-diagnostics" => location(Temporary, source),
+        // View-only locations keep their name, but never sit among caches that can be cleaned.
+        "windows.uv-cache" => named(Review, "uv"),
+        "windows.maven-repository" => named(Review, "Maven"),
+        "windows.playwright-browsers" => named(Review, "Playwright"),
+        "windows.thumbnail-cache" | "windows.update-leftovers" => named(Review, "Windows"),
+        "windows.unconfirmed-cache" => location(Review, source),
+        "windows.cargo-cache" => named(DeveloperTools, "Cargo"),
+        "windows.gradle-cache" => named(DeveloperTools, "Gradle"),
+        "windows.nuget-cache" => named(DeveloperTools, "NuGet"),
+        "windows.go-cache" => named(DeveloperTools, "Go"),
+        "windows.yarn-cache" => named(DeveloperTools, "Yarn"),
+        "windows.bun-cache" => named(DeveloperTools, "Bun"),
+        "windows.firefox-cache" => named(Browsers, "Firefox"),
+        "windows.desktop-app-cache" => {
+            // The rule names exactly one cache directory below the application's data directory.
+            let name = source.parent().and_then(Path::file_name);
+            match name.and_then(|name| name.to_str()) {
+                Some("Code") => named(Applications, "Visual Studio Code"),
+                Some("Code - Insiders") => named(Applications, "Visual Studio Code Insiders"),
+                Some("discord") => named(Applications, "Discord"),
+                Some("Slack") => named(Applications, "Slack"),
+                Some("Teams") => named(Applications, "Microsoft Teams"),
+                _ => location(Applications, source),
+            }
+        }
         "windows.nvidia-shader-cache" => named(Applications, "NVIDIA"),
         "windows.directx-shader-cache" => named(Applications, "DirectX"),
         "windows.huggingface-cache" => named(DeveloperTools, "Hugging Face"),
