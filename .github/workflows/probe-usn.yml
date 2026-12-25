@@ -1,0 +1,33 @@
+name: Probe the size index on Windows
+on:
+  push:
+    branches: ['probe/usn-journal-2']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with: { persist-credentials: false }
+      - name: Build platform tests
+        timeout-minutes: 20
+        run: cargo test --locked -p sweepx-platform --features backend-windows --no-run
+      - name: Platform tests
+        timeout-minutes: 5
+        run: cargo test --locked -p sweepx-platform --features backend-windows directory_changes -- --test-threads 1 --nocapture
+      - name: Build program tests
+        if: always()
+        timeout-minutes: 30
+        run: cargo test --locked -p sweepx-cli --bin sweepx --no-run
+      - name: Program tests
+        if: always()
+        timeout-minutes: 5
+        run: cargo test --locked -p sweepx-cli --bin sweepx tui_adapter -- --test-threads 1 --nocapture
+      - name: Measure the system drive
+        if: always()
+        timeout-minutes: 30
+        env:
+          MEASURE_ROOT: 'C:\'
+        run: cargo test --release --locked -p sweepx-cli --bin sweepx measure_a_whole -- --ignored --nocapture
