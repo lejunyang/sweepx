@@ -60,12 +60,37 @@ pub struct DirectorySizeObservation {
     pub identity: ScanObjectIdentity,
     /// Recursive size, counts and coverage at observation time; gaps remain explicit.
     pub aggregate: DirectoryAggregate,
+    /// Levels below the rescanned directory, which itself is zero. Finished directories arrive
+    /// after everything below them, so depth is enough to rebuild the tree.
+    pub depth: usize,
+    /// Whether an earlier measurement stood in for walking this directory. Nothing below it is
+    /// reported in that case.
+    pub recorded: bool,
 }
+
+/// An earlier complete measurement of one directory and everything below it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedDirectorySize {
+    /// Sum of file lengths below the directory.
+    pub logical_bytes: u128,
+    /// Entries directly inside the directory.
+    pub direct_children: u128,
+    /// Entries at any depth.
+    pub entries: u128,
+}
+
+/// Answers for directories in which nothing changed since they were measured.
+///
+/// The answer replaces a walk for display only. It never identifies an object, classifies it or
+/// permits a cleanup; those start from their own live observation.
+pub type UnchangedDirectories<'a> =
+    &'a dyn Fn(&ScanObjectIdentity) -> Option<RecordedDirectorySize>;
 
 #[derive(Default)]
 struct DetailCallbacks<'a> {
     progress: Option<&'a mut dyn FnMut(DetailRescanProgress)>,
     directory: Option<&'a mut dyn FnMut(DirectorySizeObservation)>,
+    unchanged: Option<UnchangedDirectories<'a>>,
 }
 
 /// A source-scan allocator used by repeated detail rescans.
@@ -421,7 +446,7 @@ where
             TargetTraversal::Recursive,
             DetailCallbacks {
                 progress: Some(&mut on_progress),
-                directory: None,
+                ..DetailCallbacks::default()
             },
         )
     }
@@ -449,7 +474,7 @@ where
             TargetTraversal::RecursiveLogical,
             DetailCallbacks {
                 progress: Some(&mut on_progress),
-                directory: None,
+                ..DetailCallbacks::default()
             },
         )
     }
@@ -459,6 +484,9 @@ where
     /// Callbacks run on the scanning worker and must not block or retain unbounded data. Directory
     /// observations carry no file inventory or executable locator. They can describe incomplete
     /// subtrees; consumers must discard their staged generation if the overall call fails.
+    ///
+    /// `unchanged` may supply the size of a directory below the requested one instead of having
+    /// it walked. The directory is still opened first, so a replaced one is never mistaken for it.
     pub fn rescan_logical_with_directory_observations<F, G>(
         &self,
         request: DetailRescanRequest<'_>,
@@ -466,6 +494,7 @@ where
         cancel: &CancellationToken,
         mut on_progress: F,
         mut on_directory: G,
+        unchanged: Option<UnchangedDirectories<'_>>,
     ) -> Result<DetailRescanResult, DetailRescanError>
     where
         F: FnMut(DetailRescanProgress),
@@ -479,6 +508,7 @@ where
             DetailCallbacks {
                 progress: Some(&mut on_progress),
                 directory: Some(&mut on_directory),
+                unchanged,
             },
         )
     }
@@ -793,6 +823,7 @@ where
         let DetailCallbacks {
             progress: mut on_progress,
             directory: mut on_directory,
+            unchanged,
         } = callbacks;
         let recursive = matches!(
             mode,
@@ -970,6 +1001,7 @@ where
                                     on_directory: &mut on_directory,
                                     clock: &mut progress_clock,
                                     logical_only: mode == TargetTraversal::RecursiveLogical,
+                                    unchanged,
                                 };
                                 self.scan_nested_directories(
                                     (&root_metadata, &scope, &target_path),
@@ -1179,6 +1211,8 @@ where
             observer(DirectorySizeObservation {
                 identity: request.source_directory_identity.clone(),
                 aggregate: aggregate.clone(),
+                depth: 0,
+                recorded: false,
             });
         }
         if cancel.is_cancelled() {
@@ -1200,10 +1234,18 @@ where
         // The outer target owns one capability. Each frame keeps one ancestor cursor and at
         // most one bounded batch of uninspected tokens; siblings never own retained handles.
         // This is iterative so arbitrary filesystem depth cannot exhaust the Rust call stack.
-        let mut frames = vec![RecursiveDirectory::new(
-            initial,
-            progress.on_directory.is_some(),
-        )];
+        let mut frames = Vec::new();
+        if let Some(recorded) = progress
+            .unchanged
+            .and_then(|unchanged| unchanged(&initial.identity))
+        {
+            note_unchanged(&initial, &recorded, 1, None, aggregates, progress)?;
+        } else {
+            frames.push(RecursiveDirectory::new(
+                initial,
+                progress.on_directory.is_some(),
+            ));
+        }
         while !frames.is_empty() {
             if cancel.is_cancelled() {
                 return Err(DetailRescanError::Cancelled);
@@ -1357,12 +1399,27 @@ where
                         if !identity_is_known(&identity) {
                             return Err(DetailRescanError::IdentityUnavailable);
                         }
-                        descend = Some(NestedDirectory {
+                        let directory = NestedDirectory {
                             path: opened.metadata.path,
                             handle: opened.handle,
                             identity,
                             direct_child_id: current.direct_child_id.clone(),
-                        });
+                        };
+                        if let Some(recorded) = progress
+                            .unchanged
+                            .and_then(|unchanged| unchanged(&directory.identity))
+                        {
+                            note_unchanged(
+                                &directory,
+                                &recorded,
+                                retained,
+                                frame.size.as_mut(),
+                                aggregates,
+                                progress,
+                            )?;
+                        } else {
+                            descend = Some(directory);
+                        }
                     }
                     WalkEntry::File(metadata) => {
                         if let Some(size) = &mut frame.size {
@@ -1440,6 +1497,7 @@ where
                     progress.on_directory.is_some(),
                 ));
             } else if finished {
+                let depth = frames.len();
                 let completed = frames.pop().expect("completed frame");
                 if let Some(size) = completed.size {
                     let observation = DirectorySizeObservation {
@@ -1450,6 +1508,8 @@ where
                             true,
                         ),
                         identity: completed.directory.identity,
+                        depth,
+                        recorded: false,
                     };
                     if let Some(parent) = frames.last_mut().and_then(|frame| frame.size.as_mut()) {
                         parent.recursive_entry_count = parent
@@ -1460,6 +1520,7 @@ where
                             .apparent_logical_bytes
                             .add(&observation.aggregate.apparent_logical_bytes);
                         parent.incomplete_reasons.extend(size.incomplete_reasons);
+                        parent.recorded |= size.recorded;
                     }
                     if let Some(observer) = progress.on_directory.as_deref_mut() {
                         observer(observation);
@@ -1470,6 +1531,48 @@ where
         }
         Ok(())
     }
+}
+
+/// Counts a directory from its earlier measurement in every total that a walk would have fed.
+fn note_unchanged<D>(
+    directory: &NestedDirectory<D>,
+    recorded: &RecordedDirectorySize,
+    depth: usize,
+    parent: Option<&mut TargetAggregateState>,
+    aggregates: &mut RecursiveAggregateContext<'_>,
+    progress: &mut RecursiveProgressContext<'_, '_, '_>,
+) -> Result<(), DetailRescanError> {
+    let mut size = TargetAggregateState::new();
+    size.direct_child_count = recorded.direct_children;
+    size.note_recorded(recorded)?;
+    aggregates.target.note_recorded(recorded)?;
+    let direct = aggregates
+        .direct
+        .get_mut(&directory.direct_child_id)
+        .ok_or(DetailRescanError::InvalidRequest)?;
+    direct.note_recorded(recorded)?;
+    if directory.identity.entry_id == directory.direct_child_id {
+        direct.direct_child_count = recorded.direct_children;
+    }
+    if let Some(parent) = parent {
+        parent.note_recorded(recorded)?;
+    }
+    progress.clock.current_path = directory.path.clone();
+    progress.clock.changed = Some(directory.direct_child_id.clone());
+    if let Some(observer) = progress.on_directory.as_deref_mut() {
+        observer(DirectorySizeObservation {
+            identity: directory.identity.clone(),
+            aggregate: size.finish(
+                progress.request.source_scan_id,
+                &directory.identity.entry_id,
+                progress.request.revision,
+                true,
+            ),
+            depth,
+            recorded: true,
+        });
+    }
+    Ok(())
 }
 
 struct RecursiveProgressClock {
@@ -1483,6 +1586,7 @@ struct RecursiveProgressClock {
 
 struct RecursiveProgressContext<'a, 'request, 'callback> {
     logical_only: bool,
+    unchanged: Option<UnchangedDirectories<'a>>,
     rows: &'a [ScannedEntry],
     request: &'a DetailRescanRequest<'request>,
     on_progress: &'a mut Option<&'callback mut dyn FnMut(DetailRescanProgress)>,
@@ -1619,6 +1723,8 @@ fn active_directory_sizes<D>(
         observations.push(DirectorySizeObservation {
             identity: identity.clone(),
             aggregate,
+            depth: frames.len() - observations.len(),
+            recorded: false,
         });
     }
     Ok(observations)
@@ -1641,6 +1747,8 @@ struct TargetAggregateState {
     reclaimable_bytes: EvidenceAccumulator,
     counted_hard_links: BTreeSet<HardLinkKey>,
     incomplete_reasons: BTreeSet<ReasonCode>,
+    /// Part of the total was measured earlier and not walked again.
+    recorded: bool,
 }
 
 fn note_retained_direct_child(
@@ -1671,7 +1779,18 @@ impl TargetAggregateState {
             reclaimable_bytes: EvidenceAccumulator::known_zero(),
             counted_hard_links: BTreeSet::new(),
             incomplete_reasons: BTreeSet::new(),
+            recorded: false,
         }
+    }
+
+    fn note_recorded(&mut self, size: &RecordedDirectorySize) -> Result<(), DetailRescanError> {
+        self.recursive_entry_count = self
+            .recursive_entry_count
+            .checked_add(size.entries)
+            .ok_or(DetailRescanError::ResourceLimit)?;
+        self.note_file_length(&sweepx_platform::known_u128(size.logical_bytes));
+        self.recorded = true;
+        Ok(())
     }
 
     fn note_entry(&mut self) -> Result<(), DetailRescanError> {
@@ -1775,7 +1894,14 @@ impl TargetAggregateState {
                 complete,
                 incomplete_reasons,
                 details_lost: false,
-                provenance: super::live_provenance(),
+                provenance: if self.recorded {
+                    sweepx_model::FieldProvenance::DerivedFromCurrent {
+                        inputs: vec!["recorded_sizes".into(), "volume_change_log".into()],
+                        algorithm: "unchanged_directories".into(),
+                    }
+                } else {
+                    super::live_provenance()
+                },
             },
             arithmetic_state: if complete {
                 ArithmeticState::Exact

@@ -11,7 +11,8 @@ pub use acceleration::{
 pub use detail_rescan::{
     DETAIL_SCAN_MIN_ORDINAL, DetailEntryIdAllocator, DetailRescanError, DetailRescanProgress,
     DetailRescanRequest, DetailRescanResult, DetailRescanner, DirectChildObservation,
-    DirectorySizeObservation, FileContentError, FileContentRequest,
+    DirectorySizeObservation, FileContentError, FileContentRequest, RecordedDirectorySize,
+    UnchangedDirectories,
 };
 pub use locator_reader::{
     CargoConfigMemberObservation, CargoConfigMemberPresenceObservation, CargoConfigPairConsistency,

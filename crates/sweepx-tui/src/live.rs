@@ -56,6 +56,8 @@ pub enum DetailRescanReason {
     ProgressiveListing,
     /// Explicit user refresh: discard session size snapshots before observing this directory.
     RefreshListing,
+    /// Refresh after a known change: sizes that this change cannot have touched may be reused.
+    RefreshChanged,
     /// Background second phase: aggregate descendants without retaining them as browser rows.
     ProgressiveAggregate,
 }
@@ -1372,7 +1374,9 @@ impl BrowserModel {
         self.nodes[node_index].detail_rescan_state = DetailRescanState::Pending { revision };
         self.nodes[node_index].listing_pending = matches!(
             reason,
-            DetailRescanReason::ProgressiveListing | DetailRescanReason::RefreshListing
+            DetailRescanReason::ProgressiveListing
+                | DetailRescanReason::RefreshListing
+                | DetailRescanReason::RefreshChanged
         );
         self.reload_loaded_level();
         Some(PendingDetailRescan {
@@ -1386,19 +1390,27 @@ impl BrowserModel {
         })
     }
 
-    fn begin_refresh(&mut self) -> Option<PendingDetailRescan> {
+    /// Whether unchanged directories in the shown total kept the size of an earlier run.
+    fn current_sizes_are_partly_recorded(&self) -> bool {
+        self.levels
+            .last()
+            .and_then(|level| self.nodes[level.directory_index].aggregate.as_ref())
+            .is_some_and(|aggregate| {
+                matches!(
+                    aggregate.coverage.provenance,
+                    sweepx_model::FieldProvenance::DerivedFromCurrent { .. }
+                )
+            })
+    }
+
+    fn begin_refresh(&mut self, reason: DetailRescanReason) -> Option<PendingDetailRescan> {
         if !self.progressive_navigation || self.inspection.is_some() {
             return None;
         }
         let node_index = self.levels.last()?.directory_index;
         let base_revision = self.nodes[node_index].detail_rescan_state.revision();
         let revision = base_revision.checked_add(DecimalU128::new(1))?;
-        let request = self.detail_rescan_request(
-            node_index,
-            DetailRescanReason::RefreshListing,
-            base_revision,
-            revision,
-        )?;
+        let request = self.detail_rescan_request(node_index, reason, base_revision, revision)?;
         // Refresh begins a new observation generation. Old descendant/ancestor totals are
         // neither fresh evidence nor lower bounds on the new generation (files may shrink).
         // Retain native navigation recipes, but demand fresh observations before reusing lists.
@@ -2702,6 +2714,7 @@ fn validate_detail_rows(
             request.reason,
             DetailRescanReason::ProgressiveListing
                 | DetailRescanReason::RefreshListing
+                | DetailRescanReason::RefreshChanged
                 | DetailRescanReason::ProgressiveAggregate
         ))
         || aggregate.direct_child_count
@@ -2835,6 +2848,9 @@ pub enum BrowserAction {
     ReturnToParent,
     /// Starts a new size observation generation for the current ordinary scan directory.
     Refresh,
+    /// Shows the effect of a change made here, without measuring everything again where the
+    /// system keeps a log of changes.
+    RefreshChanged,
     TrashSelected,
     /// Records a display-only path for later review in a read-only candidate inspection.
     ToggleReviewPath,
@@ -2930,7 +2946,7 @@ impl BrowserReducer for ReadOnlyBrowserReducer {
             BrowserAction::ReturnToParent => model.return_to_parent(),
             BrowserAction::TogglePathDetail => model.toggle_path_detail(),
             BrowserAction::ToggleReviewPath => model.toggle_review_path(),
-            BrowserAction::Refresh => {}
+            BrowserAction::Refresh | BrowserAction::RefreshChanged => {}
             BrowserAction::TrashSelected
                 if model.inspection.is_none()
                     && !model
@@ -3332,7 +3348,9 @@ impl<P: DetailRescanProvider> DetailRescanBrowserReducer<P> {
         if let Some((target_id, reason)) = self.scan.complete_or_expire(model)
             && matches!(
                 reason,
-                DetailRescanReason::ProgressiveListing | DetailRescanReason::RefreshListing
+                DetailRescanReason::ProgressiveListing
+                    | DetailRescanReason::RefreshListing
+                    | DetailRescanReason::RefreshChanged
             )
             && let Some(target) = model.nodes.iter().position(|node| {
                 node.entry
@@ -3380,14 +3398,19 @@ impl<P: DetailRescanProvider> BrowserReducer for DetailRescanBrowserReducer<P> {
             return BrowserControl::Quit;
         }
         if model.progressive_navigation {
-            if action == BrowserAction::Refresh {
+            let refresh = match action {
+                BrowserAction::Refresh => Some(DetailRescanReason::RefreshListing),
+                BrowserAction::RefreshChanged => Some(DetailRescanReason::RefreshChanged),
+                _ => None,
+            };
+            if let Some(reason) = refresh {
                 if self.scan.pending.borrow().is_none()
                     && self
                         .listing
                         .borrow()
                         .as_ref()
                         .is_none_or(|worker| worker.pending.borrow().is_none())
-                    && let Some(pending) = model.begin_refresh()
+                    && let Some(pending) = model.begin_refresh(reason)
                 {
                     self.scan.submit_or_fail(model, pending);
                 }
@@ -4454,6 +4477,11 @@ fn browser_footer_text(model: &BrowserModel) -> String {
             }
             Some(DetailRescanState::Pending { .. }) => scanning_label(model.locale()),
             Some(DetailRescanState::Stale { failure, .. }) => failure.label(),
+            // Fast because most numbers are from an earlier run, which the user should know.
+            _ if model.current_sizes_are_partly_recorded() => match model.locale {
+                Locale::ZhCn => "只重新统计了有变动的目录 · r 全部重新扫描",
+                Locale::EnUs => "Only changed directories were counted again · r rescan all",
+            },
             _ => match model.locale {
                 Locale::ZhCn => "显示的是本次扫描的结果",
                 Locale::EnUs => "Showing the results of this scan",
@@ -7008,6 +7036,23 @@ pub(crate) mod tests {
                 DetailRescanReason::ProgressiveAggregate
             ]
         );
+        let shown = model.levels.last().unwrap().directory_index;
+        for (provenance, expected) in [
+            (None, "Showing the results of this scan"),
+            (
+                Some(FieldProvenance::DerivedFromCurrent {
+                    inputs: Vec::new(),
+                    algorithm: "unchanged_directories".into(),
+                }),
+                "Only changed directories were counted again · r rescan all",
+            ),
+        ] {
+            if let Some(provenance) = provenance {
+                let aggregate = model.nodes[shown].aggregate.as_mut().unwrap();
+                aggregate.coverage.provenance = provenance;
+            }
+            assert!(browser_footer_text(&model).contains(expected));
+        }
         assert!(!BrowserAction::Refresh.is_destructive());
         assert_eq!(
             DefaultBrowserKeyMapper.map_key(&KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)),
