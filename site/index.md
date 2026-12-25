@@ -82,6 +82,6 @@ macOS 多根垃圾扫描的缓存发布共用一次归属分组，普通报告�
 SweepX 已经从纯设计进入**可运行的开发预览阶段**：扫描/TUI、单对象 Trash、Linux 陈旧临时对象隔离与有界文件/目录 Permanent preview 可体验；通用 `plan`、`approve`、`execute` 和更广的 Permanent 仍是未来工作。
 
 
-项目垃圾候选仍可展示、选择和刷新，但当前尚无独占所有权和活动证明，不能由 `junk --trash` 或 TUI 回收。名称、风险等级、格式和 Git ignore 都不能替代这些证明；通用 build-output 规则明确仅报告。
+项目垃圾可以在 `junk --tui` 里选中，确认后移入回收站，确认页逐项列出大小。含 Git 已跟踪文件或嵌套仓库的目录不能选。当前尚无独占所有权和活动证明，`junk --trash` 仍不处理项目垃圾。名称、风险等级、格式和 Git ignore 都不能替代这些证明；通用 build-output 规则明确仅报告。
 
 `pnpm-store` / `osdk-cache` 支持包版本、模型别名和下载缓存逐项查看。pnpm 列出链接数、引用项目和项目总大小，保护共享内容；单链接与范围内未观察到引用都不证明全盘未使用。osdk 下载缓存可回收，模型使用独立管理操作。[查看命令与边界](cli.md#pnpm-store--osdk-cache)。

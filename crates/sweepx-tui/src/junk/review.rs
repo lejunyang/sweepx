@@ -298,11 +298,13 @@ fn preview_fits(preview: &JunkTrashReview, count: usize) -> bool {
 pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let view = model.review.as_ref().unwrap();
     let preview = &view.preview;
-    let paths = std::iter::once(&preview.path)
-        .chain(&preview.additional_paths)
-        .map(|path| crate::live::sanitize_terminal_text(path))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let paths = targets::target_lines(
+        model,
+        &view.keys,
+        std::iter::once(&preview.path)
+            .chain(&preview.additional_paths)
+            .map(String::as_str),
+    );
     let text = format!(
         "{} · {} {}\n{}: {}\n\n{}\n{}\n\n{}\n\n{}",
         if preview.permanent {
