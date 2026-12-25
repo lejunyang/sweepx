@@ -232,6 +232,52 @@ fn known_windows_caches_and_review_containers_use_native_roots_and_preserve_guar
 }
 
 #[test]
+fn packaged_app_local_cache_is_visible_but_never_admitted_for_cleanup() {
+    let owner = tempfile::tempdir().unwrap();
+    let base = fixture_root(&owner);
+    let package = base.join("Packages").join("Example.App_abc");
+    for name in ["LocalCache", "TempState", "LocalState"] {
+        std::fs::create_dir_all(package.join(name)).unwrap();
+        std::fs::write(package.join(name).join("payload"), b"data").unwrap();
+    }
+    let mut rules: Vec<_> = load_platform_junk_rules()
+        .unwrap()
+        .into_iter()
+        .filter(|rule| rule.root_kind == "windows_packages")
+        .collect();
+    for rule in &mut rules {
+        rule.platform = "any".into();
+    }
+    let evidence = PlatformJunkEvidence::precompute_with_layout(
+        &rules,
+        |_| None,
+        Vec::new(),
+        LayoutDiscoveryLimits::default(),
+        CancellationToken::new(),
+        |anchor| (anchor == "windows_packages").then(|| base.join("Packages")),
+    );
+    let mut rows = scan(&base, &rules, &evidence);
+    rows.sort_by(|left, right| left.path.cmp(&right.path));
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.path.clone(), row.execution_policy))
+            .collect::<Vec<_>>(),
+        [
+            (
+                package.join("LocalCache").to_string_lossy().into_owned(),
+                JunkExecutionPolicy::ReportOnly
+            ),
+            (
+                package.join("TempState").to_string_lossy().into_owned(),
+                JunkExecutionPolicy::NativeRevalidationRequired
+            ),
+        ]
+    );
+    assert!(rows[0].project_execution_blocker().is_some());
+    assert!(rows[1].project_execution_blocker().is_none());
+}
+
+#[test]
 fn custom_cargo_outputs_need_own_ordinary_markers_and_refresh_content_after_reuse() {
     let owner = tempfile::tempdir().unwrap();
     let base = fixture_root(&owner);

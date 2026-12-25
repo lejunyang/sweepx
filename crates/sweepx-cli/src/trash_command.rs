@@ -9,9 +9,10 @@ use sweepx_core::OutputFormat;
 use sweepx_i18n::Locale;
 #[cfg(unix)]
 use sweepx_model::IdentityEvidence;
-use sweepx_model::{NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
+use sweepx_model::{HumanSizeUnit, NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
 
 pub(crate) mod progress;
+mod protected;
 pub(crate) mod reviewed;
 #[cfg(windows)]
 mod windows_recycle;
@@ -230,44 +231,98 @@ pub(crate) struct BulkTrashItem<'a> {
     pub(crate) project_blocker: Option<&'static str>,
 }
 
-/// Moves a classified junk set to the operating-system Trash without a confirmation round-trip.
+/// How one `junk --trash` invocation treats the classified set.
+pub(crate) struct BulkTrashRequest<'a> {
+    /// Moves the listed items. Without it the plan is only printed.
+    pub(crate) execute: bool,
+    /// Exact candidate paths that opt in despite a slow or large re-download.
+    pub(crate) include: &'a [PathBuf],
+    /// Unit for displayed sizes.
+    pub(crate) unit: HumanSizeUnit,
+}
+
+/// Generic cache rules select every child of a cache root. These children hold models, datasets
+/// or browser builds that are recreated only by a long download, so they need to be named.
+fn is_costly_download(item: &BulkTrashItem<'_>) -> bool {
+    const NAMES: &[&str] = &[
+        "camoufox",
+        "cypress",
+        "gpt4all",
+        "huggingface",
+        "kagglehub",
+        "llama.cpp",
+        "lm-studio",
+        "modelscope",
+        "ms-playwright",
+        "ollama",
+        "puppeteer",
+        "selenium",
+        "torch",
+        "whisper",
+    ];
+    matches!(
+        item.rule_id.as_str(),
+        "linux.xdg-user-cache" | "macos.user-caches"
+    ) && Path::new(&item.path)
+        .file_name()
+        .is_some_and(|name| NAMES.contains(&name.to_string_lossy().to_lowercase().as_str()))
+}
+
+/// Lists a classified junk set and, when requested, moves it to the operating-system Trash.
 ///
-/// The targets were already classified as rebuildable/disposable during the walk, and each goes
-/// through [`TrashCandidate::from_scanned_entry`], which revalidates native identity immediately
-/// before the move, so a stale row is skipped rather than trashing a replacement object. An
-/// item classified as an important/common user directory is never auto-moved by a bulk plan even
-/// if a rule produced it; it is reported as guarded. One item failing does not stop the others; the
-/// summary names every failure. Permanent deletion is never used as a fallback.
+/// Every target goes through [`TrashCandidate::from_scanned_entry`], which revalidates native
+/// identity immediately before the move, so a stale row is skipped rather than trashing a
+/// replacement object. An item classified as an important/common user directory is never moved by
+/// a bulk plan even if a rule produced it; it is reported as guarded. One item failing does not
+/// stop the others; the summary names every failure. Permanent deletion is never a fallback.
 ///
-/// The plan is listed for transparency, but — unlike a destructive, unrecoverable action — it is
-/// not typed back: the operating-system Trash is itself reversible, and the protected/important
-/// guards plus identity revalidation are the safety boundary. Requiring an exact digest for every
-/// routine cache cleanup made the command effectively unusable.
-pub(crate) fn run_bulk_trash(locale: Locale, items: Vec<BulkTrashItem<'_>>) -> ProcessExitCode {
-    let eligible: Vec<_> = items
+/// The default only prints the plan: a rule match says that a directory can be rebuilt, not that
+/// losing it now is convenient. Execution takes one flag rather than a typed digest, because the
+/// system Trash is reversible.
+pub(crate) fn run_bulk_trash(
+    locale: Locale,
+    items: Vec<BulkTrashItem<'_>>,
+    request: &BulkTrashRequest<'_>,
+) -> ProcessExitCode {
+    // Resolve every named path before any move, so a typo cannot turn into a partial cleanup.
+    for wanted in request.include {
+        if !items
+            .iter()
+            .any(|item| same_path_identity(Path::new(&item.path), wanted))
+        {
+            eprintln!(
+                "{}",
+                match locale {
+                    Locale::ZhCn => format!(
+                        "--include 的路径不在本次清理项目里，没有移动任何内容：{}",
+                        wanted.display()
+                    ),
+                    Locale::EnUs => format!(
+                        "--include path is not a cleanup item in this scan; nothing was moved: {}",
+                        wanted.display()
+                    ),
+                }
+            );
+            return ProcessExitCode::from(2);
+        }
+    }
+    let (ready, skipped): (Vec<_>, Vec<_>) = items
         .iter()
-        .filter(|item| item.eligible && item.project_blocker.is_none())
-        .collect();
-    let skipped: Vec<_> = items
-        .iter()
-        .filter(|item| !item.eligible || item.project_blocker.is_some())
-        .collect();
+        .partition(|item| item.eligible && item.project_blocker.is_none());
+    let (held, eligible): (Vec<_>, Vec<_>) = ready.into_iter().partition(|item| {
+        is_costly_download(item)
+            && !request
+                .include
+                .iter()
+                .any(|wanted| same_path_identity(Path::new(&item.path), wanted))
+    });
+    print_bulk_plan(locale, request, &eligible, &held, skipped.len());
     if eligible.is_empty() {
-        eprintln!(
-            "{}",
-            match locale {
-                Locale::ZhCn => "没有满足当前规则约束且覆盖完整的回收候选。",
-                Locale::EnUs =>
-                    "No candidate meets current rule and complete-coverage requirements for Trash.",
-            }
-        );
         return ProcessExitCode::from(8);
     }
-
-    let total = eligible
-        .iter()
-        .fold(0u128, |sum, item| sum.saturating_add(item.size));
-    print_bulk_intent(locale, eligible.len(), skipped.len(), total, &eligible);
+    if !request.execute {
+        return ProcessExitCode::SUCCESS;
+    }
 
     let mut moved = 0usize;
     let mut moved_bytes = 0u128;
@@ -304,14 +359,7 @@ pub(crate) fn run_bulk_trash(locale: Locale, items: Vec<BulkTrashItem<'_>>) -> P
             Err(error) => failures.push((item.path.clone(), error)),
         }
     }
-    print_bulk_result(
-        locale,
-        moved,
-        moved_bytes,
-        skipped.len(),
-        guarded,
-        &failures,
-    );
+    print_bulk_result(locale, moved, moved_bytes, guarded, &failures, request.unit);
     // Partial completion is a distinct exit from full success.
     if failures.is_empty() && skipped.is_empty() && guarded == 0 {
         ProcessExitCode::SUCCESS
@@ -320,35 +368,64 @@ pub(crate) fn run_bulk_trash(locale: Locale, items: Vec<BulkTrashItem<'_>>) -> P
     }
 }
 
-fn print_bulk_intent(
+fn print_bulk_plan(
     locale: Locale,
-    count: usize,
+    request: &BulkTrashRequest<'_>,
+    eligible: &[&BulkTrashItem<'_>],
+    held: &[&BulkTrashItem<'_>],
     skipped: usize,
-    total: u128,
-    items: &[&BulkTrashItem<'_>],
 ) {
-    match locale {
-        Locale::ZhCn => {
-            println!("移到系统回收站");
-            println!("  候选：{count} 个；跳过（覆盖或项目执行证据不足）：{skipped} 个");
-            println!("  已统计大小：{total} 字节");
-            println!("  模式：系统回收站；可恢复；不永久删除；无需再确认");
-            for item in items {
-                println!("    {} [{}]", item.path, item.rule_id);
-            }
+    let zh = locale == Locale::ZhCn;
+    let size = |bytes: u128| request.unit.format(bytes);
+    let list = |items: &[&BulkTrashItem<'_>]| {
+        for item in items {
+            println!("  {:>10}  {}", size(item.size), item.path);
         }
-        Locale::EnUs => {
-            println!("Moving to the operating-system Trash");
+    };
+    let total = eligible
+        .iter()
+        .fold(0u128, |sum, item| sum.saturating_add(item.size));
+    match (eligible.is_empty(), request.execute) {
+        (true, _) if zh => println!("没有可以移到回收站的项目。"),
+        (true, _) => println!("Nothing can be moved to the Trash."),
+        (false, true) if zh => println!("移到系统回收站：{} 项，{}", eligible.len(), size(total)),
+        (false, true) => println!(
+            "Moving to the operating-system Trash: {} items, {}",
+            eligible.len(),
+            size(total)
+        ),
+        (false, false) if zh => {
+            println!("可以移到系统回收站：{} 项，{}", eligible.len(), size(total))
+        }
+        (false, false) => println!(
+            "Can be moved to the operating-system Trash: {} items, {}",
+            eligible.len(),
+            size(total)
+        ),
+    }
+    list(eligible);
+    if !held.is_empty() {
+        if zh {
+            println!("没有包含，重新下载较久。要一起清理，请加 --include 路径：");
+        } else {
             println!(
-                "  candidates: {count}; skipped (incomplete coverage or project execution evidence): {skipped}"
+                "Not included because downloading again is slow. Add --include PATH to clean:"
             );
-            println!("  accounted size: {total} bytes");
-            println!(
-                "  mode: operating-system Trash; recoverable; never permanent; no further prompt"
-            );
-            for item in items {
-                println!("    {} [{}]", item.path, item.rule_id);
-            }
+        }
+        list(held);
+    }
+    if skipped > 0 {
+        if zh {
+            println!("只能查看或没有读完整，已跳过：{skipped} 项。");
+        } else {
+            println!("Skipped as view-only or incompletely read: {skipped} items.");
+        }
+    }
+    if !request.execute && !eligible.is_empty() {
+        if zh {
+            println!("以上只是预览，没有移动任何内容。确认后加 --yes 再运行一次。");
+        } else {
+            println!("This is a preview; nothing was moved. Run again with --yes to move them.");
         }
     }
 }
@@ -357,16 +434,14 @@ fn print_bulk_result(
     locale: Locale,
     moved: usize,
     moved_bytes: u128,
-    skipped: usize,
     guarded: usize,
     failures: &[(String, TrashError)],
+    unit: HumanSizeUnit,
 ) {
+    let moved_bytes = unit.format(moved_bytes);
     match locale {
         Locale::ZhCn => {
-            println!("已移到回收站：{moved} 个，{moved_bytes} 字节。");
-            if skipped > 0 {
-                println!("跳过（覆盖或项目执行证据不足）：{skipped} 个。");
-            }
+            println!("已移到回收站：{moved} 项，{moved_bytes}。清空回收站后才会腾出空间。");
             if guarded > 0 {
                 println!("未自动删除重要目录：{guarded} 个（如需删除请单独使用 trash 命令）。");
             }
@@ -375,10 +450,9 @@ fn print_bulk_result(
             }
         }
         Locale::EnUs => {
-            println!("Moved to Trash: {moved} items ({moved_bytes} bytes).");
-            if skipped > 0 {
-                println!("Skipped (incomplete coverage or project execution evidence): {skipped}.");
-            }
+            println!(
+                "Moved to Trash: {moved} items ({moved_bytes}). Space is freed once the Trash is emptied."
+            );
             if guarded > 0 {
                 println!(
                     "Important directories not auto-removed: {guarded} (use the trash command on one explicitly)."
@@ -650,7 +724,7 @@ enum PathSafety {
 
 /// Classifies a path into the Trash safety tiers.
 fn classify_path_safety(path: &Path) -> PathSafety {
-    if is_protected_path(path) {
+    if protected::is_protected(path) {
         return PathSafety::Protected;
     }
     // Important directories are matched by exact identity, never as a tree: their ordinary
@@ -710,7 +784,11 @@ fn important_user_dirs(home: &Path) -> Vec<PathBuf> {
         "Music",
         ".ssh",
     ];
-    NAMES.iter().map(|name| home.join(name)).collect()
+    NAMES
+        .iter()
+        .map(|name| home.join(name))
+        .chain(protected::primary_user_folders())
+        .collect()
 }
 
 /// Exact-name directories treated as important/common on this platform.
@@ -738,95 +816,6 @@ fn same_path_identity(left: &Path, right: &Path) -> bool {
         (Ok(resolved_left), Ok(resolved_right)) => resolved_left == resolved_right,
         _ => left == right,
     }
-}
-
-/// Whether moving or removing `path` would take a user profile, primary user folder or Windows
-/// system root with it, because it is that directory or one of its ancestors.
-///
-/// A rule root can come from an environment variable such as `HF_HUB_CACHE`, so a matching rule
-/// alone does not prove that the directory is only a cache.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn holds_essential_root(path: &Path) -> bool {
-    const VARIABLES: &[&str] = &[
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PUBLIC",
-        "OneDrive",
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-    ];
-    let mut roots: Vec<PathBuf> = VARIABLES
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .collect();
-    if let Some(home) = user_home_for_safety() {
-        roots.extend(important_user_dirs(&home));
-    }
-    holds_any_root(path, &roots)
-}
-
-/// Compares resolved directories so case, short names and linked ancestors cannot hide a match.
-fn holds_any_root(path: &Path, roots: &[PathBuf]) -> bool {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    roots.iter().any(|root| {
-        root.starts_with(path)
-            || std::fs::canonicalize(root).is_ok_and(|root| root.starts_with(&resolved))
-    })
-}
-
-fn is_protected_path(path: &Path) -> bool {
-    if path.parent().is_none() {
-        return true;
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && path == home
-    {
-        return true;
-    }
-    #[cfg(unix)]
-    let protected_exact: Vec<PathBuf> = ["/bin", "/home", "/tmp", "/var"]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-    #[cfg(not(unix))]
-    let protected_exact: Vec<PathBuf> = Vec::new();
-    #[cfg(unix)]
-    let mut protected_trees: Vec<PathBuf> = [
-        "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys",
-        "/usr",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
-    #[cfg(not(unix))]
-    let mut protected_trees: Vec<PathBuf> = Vec::new();
-    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
-        protected_trees.push(state_home.join("sweepx"));
-    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        protected_trees.push(home.join(".local/state/sweepx"));
-    }
-    // The desktop Trash is platform-specific: `~/.local/share/Trash` under the XDG layout, but
-    // `~/.Trash` on macOS. Trashing the Trash itself (or something already inside it) is refused.
-    #[cfg(not(target_os = "macos"))]
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-        protected_trees.push(data_home.join("Trash"));
-    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        protected_trees.push(home.join(".local/share/Trash"));
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        protected_trees.push(home.join(".Trash"));
-    }
-    protected_exact.iter().any(|protected| path == protected)
-        || protected_trees
-            .iter()
-            .any(|protected| path.starts_with(protected))
 }
 
 pub(crate) fn confirm(path: &Path, locale: Locale) -> bool {
@@ -1201,30 +1190,6 @@ mod tests {
     }
 
     #[test]
-    fn essential_roots_cover_themselves_and_ancestors_but_not_contents() {
-        let owner = tempfile::tempdir().unwrap();
-        let profile = owner.path().join("Users").join("me");
-        let cache = profile.join("cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        let roots = [profile.clone()];
-        assert!(holds_any_root(&profile, &roots));
-        assert!(holds_any_root(&owner.path().join("Users"), &roots));
-        assert!(!holds_any_root(&cache, &roots));
-        assert!(!holds_any_root(&owner.path().join("Users/other"), &roots));
-        #[cfg(unix)]
-        {
-            let alias = owner.path().join("alias");
-            std::os::unix::fs::symlink(owner.path().join("Users"), &alias).unwrap();
-            assert!(holds_any_root(&alias.join("me"), &roots));
-        }
-        let Some(home) = user_home_for_safety().filter(|home| home.is_absolute()) else {
-            return;
-        };
-        assert!(holds_essential_root(&home));
-        assert!(!holds_essential_root(&home.join("Downloads/old-build")));
-    }
-
-    #[test]
     fn important_dirs_are_guarded_but_their_descendants_are_ordinary() {
         let Some(home) = user_home_for_safety() else {
             return;
@@ -1282,6 +1247,12 @@ mod project_format_tests {
     };
     use sweepx_platform::{CancellationToken, ScanRoot};
     use sweepx_scanner::{HostPlatformScanner, Scanner, ScannerOptions};
+
+    const EXECUTE: BulkTrashRequest<'static> = BulkTrashRequest {
+        execute: true,
+        include: &[],
+        unit: HumanSizeUnit::Auto,
+    };
 
     #[test]
     fn legacy_and_generic_project_candidates_are_refused_before_bulk_and_worker_trash() {
@@ -1351,6 +1322,7 @@ mod project_format_tests {
                         eligible: true,
                         project_blocker: candidate.project_execution_blocker(),
                     }],
+                    &EXECUTE,
                 );
                 assert_eq!(code, ProcessExitCode::from(8));
             }
@@ -1456,6 +1428,7 @@ mod project_format_tests {
                 eligible: true,
                 project_blocker: candidate.project_execution_blocker(),
             }],
+            &EXECUTE,
         );
         assert_eq!(code, ProcessExitCode::from(8));
         let aggregate = summary

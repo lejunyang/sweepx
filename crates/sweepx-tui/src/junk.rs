@@ -1231,6 +1231,9 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         "macos.user-caches" | "linux.xdg-user-cache" | "windows.packaged-app-cache" => {
             ("应用缓存目录", "Application cache directory")
         }
+        "windows.packaged-app-local-cache" => {
+            ("应用本地数据：只查看", "Application local data: view only")
+        }
         "macos.browser-derived-cache"
         | "macos.chromium-cache"
         | "macos.firefox-cache"
