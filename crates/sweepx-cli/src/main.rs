@@ -308,13 +308,21 @@ enum Commands {
         /// must be typed back exactly. This never falls back to permanent deletion.
         #[arg(long, requires = "system", conflicts_with = "roots")]
         clean_temp: bool,
-        /// Move eligible junk candidates to the operating-system Trash.
+        /// List eligible junk candidates for the operating-system Trash; add --yes to move them.
         ///
+        /// Without --yes nothing changes. Models, datasets and browser builds in a general cache
+        /// folder are listed separately and stay unless --include names them.
         /// Each target is revalidated by native identity immediately before it is moved.
         /// This never falls back to permanent deletion. Current project rules remain report-only
         /// because exclusive ownership and inactivity are unverified; generic outputs are always report-only.
         #[arg(long, conflicts_with = "clean_temp")]
         trash: bool,
+        /// Move the items listed by --trash. Requires a foreground terminal.
+        #[arg(long, requires = "trash")]
+        yes: bool,
+        /// Also clean this listed directory although downloading it again is slow. Repeatable.
+        #[arg(long, value_name = "PATH", requires = "trash")]
+        include: Vec<PathBuf>,
         /// Absolute quarantine base on a filesystem different from `/tmp`.
         ///
         /// Defaults to `$XDG_DATA_HOME/sweepx/quarantine` or
@@ -791,6 +799,8 @@ fn main() -> ProcessExitCode {
             rules,
             clean_temp,
             trash,
+            yes,
+            include,
             quarantine_dir,
             roots,
         } => {
@@ -856,9 +866,13 @@ fn main() -> ProcessExitCode {
                     quarantine_dir,
                 );
             }
-            if let Err(message) =
-                validate_junk_mutation_environment(clean_temp, trash, format, stdin_is_terminal)
-            {
+            if let Err(message) = validate_junk_mutation_environment(
+                clean_temp,
+                trash,
+                yes,
+                format,
+                stdin_is_terminal,
+            ) {
                 eprintln!("{message}");
                 return ProcessExitCode::from(2);
             }
@@ -908,7 +922,11 @@ fn main() -> ProcessExitCode {
                     quarantine_dir: quarantine_dir.as_deref(),
                     stdin_is_terminal,
                 },
-                trash,
+                trash.then_some(trash_command::BulkTrashRequest {
+                    execute: yes,
+                    include: &include,
+                    unit: size_unit,
+                }),
                 cache_state_root,
                 timings,
             );
@@ -1353,18 +1371,20 @@ fn stored_candidate_to_junk(
 fn validate_junk_mutation_environment(
     clean_temp: bool,
     trash: bool,
+    execute_trash: bool,
     format: OutputFormat,
     stdin_is_terminal: bool,
 ) -> Result<(), &'static str> {
-    if format != OutputFormat::Human || !stdin_is_terminal {
-        if clean_temp {
-            return Err(
-                "junk --system --clean-temp requires human output and a foreground interactive terminal",
-            );
-        }
-        if trash {
-            return Err("junk --trash requires human output and a foreground interactive terminal");
-        }
+    if clean_temp && (format != OutputFormat::Human || !stdin_is_terminal) {
+        return Err(
+            "junk --system --clean-temp requires human output and a foreground interactive terminal",
+        );
+    }
+    if trash && format != OutputFormat::Human {
+        return Err("junk --trash requires human output");
+    }
+    if execute_trash && !stdin_is_terminal {
+        return Err("junk --trash --yes requires a foreground interactive terminal");
     }
     Ok(())
 }
@@ -1380,7 +1400,7 @@ fn run_junk_scan(
     >,
     platform: Option<PlatformJunkSetup>,
     clean: JunkCleanOptions<'_>,
-    move_to_trash: bool,
+    move_to_trash: Option<trash_command::BulkTrashRequest<'_>>,
     // Explicit common state root; history and indexes use its shared quota before local locks.
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] cache_state_root: Option<
         PathBuf,
@@ -1393,7 +1413,10 @@ fn run_junk_scan(
         .map(|root| root.join("junk-cache"));
     if let Err(message) = validate_junk_mutation_environment(
         clean.enabled,
-        move_to_trash,
+        move_to_trash.is_some(),
+        move_to_trash
+            .as_ref()
+            .is_some_and(|request| request.execute),
         format,
         clean.stdin_is_terminal,
     ) {
@@ -1759,7 +1782,7 @@ fn run_junk_scan(
             .cmp(&junk_evidence_bytes(&left.reclaimable))
             .then_with(|| left.path.cmp(&right.path))
     });
-    if move_to_trash {
+    if let Some(request) = &move_to_trash {
         let mut items = Vec::new();
         for candidate in &candidates {
             // The source row comes from a fresh scan or from the cache; the bulk trash path
@@ -1793,7 +1816,7 @@ fn run_junk_scan(
                 project_blocker: candidate.project_execution_blocker(),
             });
         }
-        return trash_command::run_bulk_trash(context.locale(), items);
+        return trash_command::run_bulk_trash(context.locale(), items, request);
     }
     #[cfg(target_os = "linux")]
     let temp_discovery_complete = temp_discovery

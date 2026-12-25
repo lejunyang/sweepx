@@ -393,12 +393,13 @@ fn retained_project_data_is_never_selectable_or_permanently_removable() {
     output.git = None;
     assert!(can_review(&output) && !can_delete_permanently(&output));
     let mut packaged = target;
-    packaged.rule_id = "windows.packaged-app-cache".into();
-    packaged.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+    packaged.rule_id = "windows.packaged-app-local-cache".into();
+    packaged.execution_policy = JunkExecutionPolicy::ReportOnly;
     packaged.project_context = None;
     packaged.project_format = None;
     packaged.blockers.clear();
-    assert!(can_review(&packaged) && !can_delete_permanently(&packaged));
+    assert!(!can_review(&packaged) && !can_delete_permanently(&packaged));
+    assert!(packaged.project_execution_blocker().is_some());
     close(&mut provider);
 }
 

@@ -1623,6 +1623,61 @@ fn noninteractive_permanent_delete_leaves_directory_and_link_inputs_unchanged() 
     assert!(!state.exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn bulk_trash_previews_by_default_and_names_slow_downloads_separately() {
+    let fixture = TempDir::new().unwrap();
+    let base = resolved_fixture_root(&fixture);
+    let cache = base.join("cache");
+    for name in ["ordinary", "huggingface"] {
+        fs::create_dir_all(cache.join(name)).unwrap();
+        fs::write(cache.join(name).join("payload"), b"unchanged").unwrap();
+    }
+    let run = |extra: &[&std::ffi::OsStr]| {
+        cli_command()
+            .timeout(std::time::Duration::from_secs(20))
+            .env("HOME", base.join("home"))
+            .env("XDG_CACHE_HOME", &cache)
+            .arg("--state-dir")
+            .arg(base.join("state"))
+            .args(["--locale", "en-US", "junk", "--system"])
+            .args(["--rule", "linux.xdg-user-cache", "--trash"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let preview = run(&[]);
+    assert_eq!(preview.status.code(), Some(0));
+    let text = String::from_utf8(preview.stdout).unwrap();
+    let (included, held) = text.split_once("Not included").unwrap();
+    assert!(included.contains("1 items") && included.contains("cache/ordinary"));
+    assert!(!included.contains("cache/huggingface"));
+    assert!(held.contains("cache/huggingface") && held.contains("nothing was moved"));
+
+    let model = cache.join("huggingface");
+    let named = run(&["--include".as_ref(), model.as_ref()]);
+    assert_eq!(named.status.code(), Some(0));
+    let text = String::from_utf8(named.stdout).unwrap();
+    assert!(text.contains("2 items") && !text.contains("Not included"));
+
+    let absent = cache.join("absent");
+    assert_eq!(
+        run(&["--include".as_ref(), absent.as_ref()]).status.code(),
+        Some(2)
+    );
+    // A pipe or scheduled job has no one to stop it, so execution keeps requiring a terminal.
+    let refused = run(&["--yes".as_ref()]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("foreground interactive terminal"));
+    for name in ["ordinary", "huggingface"] {
+        assert_eq!(
+            fs::read(cache.join(name).join("payload")).unwrap(),
+            b"unchanged"
+        );
+    }
+    cli_command().args(["junk", "--yes"]).assert().code(2);
+}
+
 #[test]
 fn junk_tui_rejects_nonterminals_machine_formats_and_conflicting_modes_before_scan() {
     let fixture = TempDir::new().unwrap();
@@ -4714,7 +4769,7 @@ fn junk_dart_formats_are_visible_and_nonterminal_trash_keeps_its_guard() {
             );
             let refused = cli_command()
                 .timeout(std::time::Duration::from_secs(20))
-                .args(["--locale", locale, "junk", "--trash"])
+                .args(["--locale", locale, "junk", "--trash", "--yes"])
                 .arg(&root)
                 .output()
                 .unwrap();
