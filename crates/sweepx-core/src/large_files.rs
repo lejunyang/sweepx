@@ -737,6 +737,62 @@ mod tests {
     }
 
     #[test]
+    fn rows_dropped_from_the_unused_listing_leave_an_analysis_complete() {
+        struct Sink;
+        impl FileAnalysisSink for Sink {}
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture_root(&fixture);
+        for index in 1..=12 {
+            fs::write(root.join(format!("file-{index}")), vec![b'x'; index]).unwrap();
+        }
+        let request = ScanRequest {
+            roots: vec![root],
+            state_dir: None,
+        };
+        let large = LargeFileOptions::default();
+        let duplicates = DuplicateOptions::default();
+        for (options, projection, expected) in [
+            (
+                FileAnalysisOptions::Large(&large),
+                ScanProjection::AnalysisObserver,
+                OutputStatus::Ok,
+            ),
+            (
+                FileAnalysisOptions::Duplicates(&duplicates),
+                ScanProjection::AnalysisObserver,
+                OutputStatus::Ok,
+            ),
+            // An exported listing really lacks those rows.
+            (
+                FileAnalysisOptions::Large(&large),
+                ScanProjection::Materialized,
+                OutputStatus::Partial,
+            ),
+        ] {
+            let mut scanner = scanner_options();
+            scanner.resource_limits.max_retained_entries = 3;
+            let work = scan_with_store_options(
+                &context(),
+                &request,
+                Option::<&MemorySnapshotStore>::None,
+                scanner,
+                None,
+                None,
+                None,
+                Some(FileAnalysisObservation {
+                    options,
+                    cancel: &CancellationToken::new(),
+                    sink: Some(&mut Sink),
+                }),
+                projection,
+            )
+            .unwrap();
+            assert_eq!(work.scan.summary.entries.len(), 3);
+            assert_eq!(work.scan.output.status, expected);
+        }
+    }
+
+    #[test]
     fn completion_observer_keeps_final_callback_cancellation_and_collector_gaps_explicit() {
         struct Sink(CancellationToken);
         impl FileAnalysisSink for Sink {

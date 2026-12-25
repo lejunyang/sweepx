@@ -1490,7 +1490,12 @@ fn scan_with_store_options<'a, S: SnapshotStore>(
         let mut status = if cancel.is_cancelled() {
             OutputStatus::Cancelled
         } else {
-            scan_status(&summary)
+            match (&projection, scan_status(&summary)) {
+                // Nobody reads the scan's own rows here, so dropping some of them to save memory
+                // is no gap. The report below knows whether every file was seen.
+                (ScanProjection::AnalysisObserver, OutputStatus::Partial) => OutputStatus::Ok,
+                (_, status) => status,
+            }
         };
         let content_reader = sweepx_scanner::DetailRescanner::new(
             HostPlatformScanner::new(),
