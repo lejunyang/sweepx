@@ -737,9 +737,9 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
     termination: &T,
 ) -> Result<u8, BrowserError> {
     workspace.resize(page_area(terminal.size()?));
-    workspace.open(0);
-    for index in 1..workspace.slots.len() {
-        if workspace.slots[index].page.background {
+    workspace.open(workspace.active);
+    for index in 0..workspace.slots.len() {
+        if index != workspace.active && workspace.slots[index].page.background {
             workspace.start(index);
         }
     }
