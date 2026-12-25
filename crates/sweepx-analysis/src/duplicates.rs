@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 use sweepx_model::{DecimalU128, EvidenceValue, IdentityEvidence, ObjectType, ScannedEntry};
@@ -13,6 +13,19 @@ use sweepx_platform::{
 };
 use sweepx_scanner::{DetailRescanError, DetailRescanner, FileContentError, FileContentRequest};
 
+/// Smaller duplicates cost much more reading than the space they can give back.
+const DEFAULT_MINIMUM_BYTES: u128 = 1024 * 1024;
+const MAX_FILES: usize = 100_000;
+const MAX_RETAINED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_READ_OPERATIONS: usize = 400_000;
+/// An interactive scan ends when its work is done or the user stops it; one day only keeps the
+/// bound finite.
+const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+/// Enough to keep hashing ahead of a fast disk; more would mostly wait for it.
+const MAX_WORKERS: usize = 4;
+/// How often progress of running reads reaches the observer.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Finite bounds for one explicit content analysis across all scan roots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,7 +34,8 @@ pub struct DuplicateOptions {
     pub minimum_logical_bytes: DecimalU128,
     /// Maximum distinct retained objects, in 1..=100,000.
     pub max_files: usize,
-    /// Owned-data admission estimate in 1..=64 MiB, including stage indexes; not exact RSS.
+    /// Owned-data admission estimate in 1..=256 MiB, including stage indexes; not exact RSS.
+    /// When this or `max_files` is reached, the smallest files are given up first.
     pub max_retained_bytes: usize,
     /// Payload-range budget charged before every attempted read, including failed reads.
     pub max_read_bytes: u64,
@@ -32,27 +46,28 @@ pub struct DuplicateOptions {
     pub max_read_operations: usize,
     /// Prefix/suffix sample bound, in 1..=64 KiB; samples cannot prove duplicate contents.
     pub sample_bytes: u64,
-    /// Cooperative content-phase deadline in milliseconds, checked between native calls/chunks.
+    /// Cooperative content-phase deadline in milliseconds, in 1..=86,400,000, checked between
+    /// native calls and chunks.
     pub max_duration_ms: u64,
 }
 impl Default for DuplicateOptions {
     fn default() -> Self {
         Self {
-            minimum_logical_bytes: 1024.into(),
-            max_files: 20_000,
-            max_retained_bytes: 64 * 1024 * 1024,
-            max_read_bytes: 8 * 1024 * 1024 * 1024,
-            max_file_bytes: 8 * 1024 * 1024 * 1024,
-            max_read_operations: 80_000,
+            minimum_logical_bytes: DEFAULT_MINIMUM_BYTES.into(),
+            max_files: MAX_FILES,
+            max_retained_bytes: MAX_RETAINED_BYTES,
+            max_read_bytes: 1 << 40,
+            max_file_bytes: 1 << 40,
+            max_read_operations: MAX_READ_OPERATIONS,
             sample_bytes: 4096,
-            max_duration_ms: 30_000,
+            max_duration_ms: 300_000,
         }
     }
 }
 /// Invalid bounds are rejected before collecting metadata or accessing content.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "duplicate analysis limits must be finite: files 1..=100000, retained bytes 1..=64 MiB, samples 1..=64 KiB, operations 1..=400000, duration 1..=300000 ms, positive signed-64-bit read limits"
+    "duplicate analysis limits must be finite: files 1..=100000, retained bytes 1..=256 MiB, samples 1..=64 KiB, operations 1..=400000, duration 1..=86400000 ms, positive signed-64-bit read limits"
 )]
 pub struct DuplicateOptionsError;
 
@@ -134,18 +149,20 @@ pub struct DuplicateReport {
 }
 /// Injectable retained-lineage reader. Successful stages must return exact range bytes and
 /// stable native observations; provisional bytes on an error never establish a hash.
-pub trait DuplicateContentSource {
-    /// Reads one bounded range on the caller's worker, preserving cancellation and prior stamps.
+///
+/// Several workers read different files at the same time, so a source keeps no per-read state.
+pub trait DuplicateContentSource: Sync {
+    /// Reads one bounded range on the calling worker, preserving cancellation and prior stamps.
     fn read(
-        &mut self,
+        &self,
         request: FileContentRequest<'_>,
         cancel: &CancellationToken,
         consume: &mut dyn FnMut(&[u8]) -> Result<(), BoundedRegularFileReadError>,
     ) -> Result<RegularFileStreamResult, FileContentError>;
 }
-impl<P: PlatformScanner> DuplicateContentSource for DetailRescanner<P> {
+impl<P: PlatformScanner + Sync> DuplicateContentSource for DetailRescanner<P> {
     fn read(
-        &mut self,
+        &self,
         request: FileContentRequest<'_>,
         cancel: &CancellationToken,
         consume: &mut dyn FnMut(&[u8]) -> Result<(), BoundedRegularFileReadError>,
@@ -155,24 +172,47 @@ impl<P: PlatformScanner> DuplicateContentSource for DetailRescanner<P> {
 }
 
 /// Bounded metadata collector fed before optional scan-listing retention. Analysis is opt-in:
-/// collect does no content IO, while `analyze` runs size/sample/full-hash stages synchronously.
+/// collect does no content IO, while `analyze` runs size/sample/full-hash stages and returns
+/// after its workers have ended.
 pub struct DuplicateCollector {
     options: DuplicateOptions,
-    files: Vec<ScannedEntry>,
-    objects: BTreeMap<(u128, u128, u128), usize>,
+    workers: usize,
+    files: Vec<Option<RetainedFile>>,
+    /// Slots of files that were given up.
+    free: Vec<usize>,
+    objects: HashMap<ObjectKey, usize>,
+    /// Retained files by size, so the least valuable one can be given up first.
+    by_size: BTreeSet<(u64, usize)>,
+    /// Directory lineages are shared between files of one directory and charged once.
+    lineages: HashMap<usize, Lineage>,
     retained_bytes: usize,
     observed: u128,
     aliases: u128,
     gaps: BTreeSet<DuplicateIncompleteReason>,
 }
+
+type ObjectKey = (u128, u128, u128);
+
+struct RetainedFile {
+    entry: ScannedEntry,
+    object: ObjectKey,
+    size: u64,
+    cost: usize,
+}
+
+struct Lineage {
+    files: usize,
+    cost: usize,
+}
+
 impl DuplicateCollector {
     /// Validates all finite bounds before observing a file.
     pub fn new(options: DuplicateOptions) -> Result<Self, DuplicateOptionsError> {
-        if !(1..=100_000).contains(&options.max_files)
-            || !(1..=64 * 1024 * 1024).contains(&options.max_retained_bytes)
-            || !(1..=400_000).contains(&options.max_read_operations)
+        if !(1..=MAX_FILES).contains(&options.max_files)
+            || !(1..=MAX_RETAINED_BYTES).contains(&options.max_retained_bytes)
+            || !(1..=MAX_READ_OPERATIONS).contains(&options.max_read_operations)
             || !(1..=65536).contains(&options.sample_bytes)
-            || !(1..=300_000).contains(&options.max_duration_ms)
+            || !(1..=MAX_DURATION_MS).contains(&options.max_duration_ms)
             || options.max_read_bytes == 0
             || options.max_read_bytes > i64::MAX as u64
             || options.max_file_bytes == 0
@@ -182,14 +222,29 @@ impl DuplicateCollector {
         }
         Ok(Self {
             options,
+            workers: std::thread::available_parallelism()
+                .map_or(1, |count| count.get())
+                .clamp(1, MAX_WORKERS),
             files: Vec::new(),
-            objects: BTreeMap::new(),
+            free: Vec::new(),
+            objects: HashMap::new(),
+            by_size: BTreeSet::new(),
+            lineages: HashMap::new(),
             retained_bytes: 0,
             observed: 0,
             aliases: 0,
             gaps: BTreeSet::new(),
         })
     }
+
+    /// Reads at most this many files at the same time, between one and the default.
+    ///
+    /// One suits a disk that has to move its head between files.
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.clamp(1, MAX_WORKERS);
+        self
+    }
+
     /// Observes ordinary files without reading payloads; aliases cannot create a duplicate group.
     pub fn observe(&mut self, entry: &ScannedEntry) {
         if entry.object_type != ObjectType::File {
@@ -217,10 +272,13 @@ impl DuplicateCollector {
                 .insert(DuplicateIncompleteReason::MetadataUnavailable);
             return;
         };
-        let key = (domain.device.0, object.device.0, object.inode.0);
-        if let Some(index) = self.objects.get(&key) {
+        let object = (domain.device.0, object.device.0, object.inode.0);
+        if let Some(index) = self.objects.get(&object) {
             self.aliases = self.aliases.saturating_add(1);
-            if self.files[*index].logical_bytes != entry.logical_bytes {
+            if self.files[*index]
+                .as_ref()
+                .is_some_and(|file| file.entry.logical_bytes != entry.logical_bytes)
+            {
                 self.gaps
                     .insert(DuplicateIncompleteReason::ChangedOrUnbound);
             }
@@ -230,28 +288,84 @@ impl DuplicateCollector {
             self.gaps.insert(DuplicateIncompleteReason::ReadLimit);
             return;
         }
+        let size = size.0 as u64;
         // Covers entries, observation stamps, stage indexes, digest strings and output transfer.
         // This is an owned-data estimate, deliberately separate from allocator RSS.
+        let lineage = lineage(entry);
+        let lineage_bytes = lineage.map_or(0, |(_, bytes)| bytes);
         let cost = entry
             .estimated_retained_bytes()
+            .saturating_sub(lineage_bytes)
             .saturating_mul(3)
             .saturating_add(1024);
-        if self.files.len() >= self.options.max_files
-            || self.retained_bytes.saturating_add(cost) > self.options.max_retained_bytes
+        let new_lineage = |lineages: &HashMap<usize, Lineage>| match lineage {
+            Some((key, bytes)) if !lineages.contains_key(&key) => bytes,
+            _ => 0,
+        };
+        while self.objects.len() >= self.options.max_files
+            || self
+                .retained_bytes
+                .saturating_add(cost)
+                .saturating_add(new_lineage(&self.lineages))
+                > self.options.max_retained_bytes
         {
             self.gaps.insert(DuplicateIncompleteReason::RetentionLimit);
-            return;
+            // The biggest duplicates give back the most, so the smallest file makes room.
+            match self.by_size.first() {
+                Some(&(smallest, index)) if smallest < size => self.release(index),
+                _ => return,
+            }
+        }
+        if let Some((key, bytes)) = lineage {
+            let shared = self.lineages.entry(key).or_insert(Lineage {
+                files: 0,
+                cost: bytes,
+            });
+            if shared.files == 0 {
+                self.retained_bytes += bytes;
+            }
+            shared.files += 1;
         }
         self.retained_bytes += cost;
-        self.objects.insert(key, self.files.len());
-        self.files.push(entry.clone());
+        let file = RetainedFile {
+            entry: entry.clone(),
+            object,
+            size,
+            cost,
+        };
+        let index = self.free.pop().unwrap_or_else(|| {
+            self.files.push(None);
+            self.files.len() - 1
+        });
+        self.files[index] = Some(file);
+        self.objects.insert(object, index);
+        self.by_size.insert((size, index));
+    }
+
+    fn release(&mut self, index: usize) {
+        let Some(file) = self.files[index].take() else {
+            return;
+        };
+        self.free.push(index);
+        self.by_size.remove(&(file.size, index));
+        self.objects.remove(&file.object);
+        self.retained_bytes -= file.cost;
+        if let Some((key, _)) = lineage(&file.entry)
+            && let Some(shared) = self.lineages.get_mut(&key)
+        {
+            shared.files -= 1;
+            if shared.files == 0 {
+                self.retained_bytes -= shared.cost;
+                self.lineages.remove(&key);
+            }
+        }
     }
 
     /// Runs staged content reads, preserving gaps rather than treating skipped files as unique.
     /// Cancellation/deadline/limits stop or refuse work; only complete hashes form groups.
     pub fn analyze(
         self,
-        source: &mut dyn DuplicateContentSource,
+        source: &dyn DuplicateContentSource,
         traversal_complete: bool,
         cancel: &CancellationToken,
     ) -> DuplicateReport {
@@ -259,9 +373,12 @@ impl DuplicateCollector {
     }
 
     /// Streams progress and completed groups through the same bounded content algorithm.
+    ///
+    /// Files that could give back the most space are compared first, so an early stop still
+    /// leaves the most useful groups. The observer is only called on the calling thread.
     pub fn analyze_with_observer(
         mut self,
-        source: &mut dyn DuplicateContentSource,
+        source: &dyn DuplicateContentSource,
         traversal_complete: bool,
         cancel: &CancellationToken,
         observer: &mut dyn DuplicateAnalysisObserver,
@@ -270,251 +387,73 @@ impl DuplicateCollector {
             self.gaps
                 .insert(DuplicateIncompleteReason::TraversalIncomplete);
         }
-        let mut budget = ReadBudget {
-            options: &self.options,
-            started: Instant::now(),
-            charged: 0,
-            delivered: 0,
-            operations: 0,
-        };
-        let mut sizes = BTreeMap::<u64, Vec<usize>>::new();
-        for (index, file) in self.files.iter().enumerate() {
-            if let EvidenceValue::Known { value } = file.logical_bytes {
-                sizes.entry(value.0 as u64).or_default().push(index);
+        let retained = self.objects.len();
+        let mut files = Vec::with_capacity(retained);
+        let mut cohorts = Vec::<Cohort>::new();
+        for &(size, index) in &self.by_size {
+            let Some(file) = self.files[index].take() else {
+                continue;
+            };
+            match cohorts.last_mut() {
+                Some(cohort) if cohort.size == size => cohort.files.push(files.len()),
+                _ => cohorts.push(Cohort {
+                    size,
+                    files: vec![files.len()],
+                }),
             }
+            files.push(file.entry);
         }
-        let mut previous = vec![None; self.files.len()];
-        let mut selected = Vec::new();
-        // A stopped stage discards provisional hashes. Already finalized groups survive, while
-        // cancellation/deadline avoids walking all remaining stage indexes and opening more files.
-        'content: {
-            for (size, indices) in sizes.into_iter().filter(|(_, files)| files.len() > 1) {
-                // Different lengths cannot join this cohort. Close its full hashes and native
-                // checks before touching later sizes, so completed groups can be shown during
-                // content IO and survive an explicitly partial later stage. This remains an
-                // observation interval, not an atomic scope snapshot or mutation authority.
-                let mut full = BTreeMap::<[u8; 32], Vec<usize>>::new();
-                let mut samples = BTreeMap::<[u8; 32], Vec<usize>>::new();
-                for index in indices {
-                    let mut hasher = Sha256::new();
-                    hasher.update(b"sweepx.duplicate.sample/v1\0");
-                    hasher.update(size.to_le_bytes());
-                    let prefix = size.min(self.options.sample_bytes);
-                    let suffix = (size - prefix).min(self.options.sample_bytes);
-                    let mut good = true;
-                    for (offset, count) in [(0, prefix), (size - suffix, suffix)] {
-                        if count == 0 && offset > 0 {
-                            continue;
-                        }
-                        hasher.update(offset.to_le_bytes());
-                        hasher.update(count.to_le_bytes());
-                        match budget.read(
-                            source,
-                            &self.files[index],
-                            offset,
-                            count,
-                            previous[index].as_ref(),
-                            cancel,
-                            &mut hasher,
-                            observer,
-                        ) {
-                            Ok(observation) => previous[index] = Some(observation),
-                            Err(reason) => {
-                                let stop = reason.stops_content();
-                                self.gaps.insert(reason);
-                                if stop {
-                                    break 'content;
-                                }
-                                good = false;
-                                break;
-                            }
-                        }
-                    }
-                    if good {
-                        samples
-                            .entry(hasher.finalize().into())
-                            .or_default()
-                            .push(index);
-                    }
-                }
-                for indices in samples.into_values().filter(|files| files.len() > 1) {
-                    for index in indices {
-                        let mut hasher = Sha256::new();
-                        match budget.read(
-                            source,
-                            &self.files[index],
-                            0,
-                            size,
-                            previous[index].as_ref(),
-                            cancel,
-                            &mut hasher,
-                            observer,
-                        ) {
-                            Ok(observation) => {
-                                previous[index] = Some(observation);
-                                full.entry(hasher.finalize().into())
-                                    .or_default()
-                                    .push(index);
-                            }
-                            Err(reason) => {
-                                let stop = reason.stops_content();
-                                self.gaps.insert(reason);
-                                if stop {
-                                    break 'content;
-                                }
-                            }
-                        }
-                    }
-                }
-                for (digest, indices) in full.into_iter().filter(|(_, files)| files.len() > 1) {
-                    let mut valid = Vec::new();
-                    for index in indices {
-                        // Revalidate earlier hashes after the other files' IO, without reading content.
-                        match budget.read(
-                            source,
-                            &self.files[index],
-                            0,
-                            0,
-                            previous[index].as_ref(),
-                            cancel,
-                            &mut Sha256::new(),
-                            observer,
-                        ) {
-                            Ok(_) => valid.push(index),
-                            Err(reason) => {
-                                let stop = reason.stops_content();
-                                self.gaps.insert(reason);
-                                if stop {
-                                    break 'content;
-                                }
-                            }
-                        }
-                    }
-                    if valid.len() > 1 {
-                        let group = DuplicateGroup {
-                            logical_bytes: u128::from(size).into(),
-                            sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
-                            files: valid
-                                .iter()
-                                .map(|index| self.files[*index].clone())
-                                .collect(),
-                            live_observations: valid
-                                .iter()
-                                .map(|index| previous[*index].clone().expect("validated full hash"))
-                                .collect(),
-                        };
-                        observer.on_group(&group);
-                        selected.push(group);
-                    }
-                }
-            }
-        }
+        cohorts.retain(|cohort| cohort.files.len() > 1);
+        cohorts.sort_by_key(|cohort| {
+            std::cmp::Reverse(u128::from(cohort.size) * (cohort.files.len() as u128 - 1))
+        });
+        let (mut groups, content) = content::compare(
+            &files,
+            cohorts,
+            source,
+            &self.options,
+            self.workers,
+            cancel,
+            observer,
+        );
+        self.gaps.extend(content.gaps);
         if cancel.is_cancelled() {
             self.gaps.insert(DuplicateIncompleteReason::Cancelled);
         }
-        let retained = self.files.len();
-        let groups = selected;
+        // Workers finish in any order; the report does not depend on it.
+        groups.sort_by(|left, right| {
+            right
+                .logical_bytes
+                .cmp(&left.logical_bytes)
+                .then_with(|| left.sha256.cmp(&right.sha256))
+        });
         DuplicateReport {
-            options: self.options.clone(),
+            options: self.options,
             groups,
             observed_files: self.observed.into(),
             retained_files: (retained as u128).into(),
             hard_link_aliases_excluded: self.aliases.into(),
-            read_budget_charged_bytes: u128::from(budget.charged).into(),
-            delivered_bytes: u128::from(budget.delivered).into(),
-            read_operations: (budget.operations as u128).into(),
+            read_budget_charged_bytes: u128::from(content.charged).into(),
+            delivered_bytes: u128::from(content.delivered).into(),
+            read_operations: (content.operations as u128).into(),
             complete: self.gaps.is_empty(),
             incomplete_reasons: self.gaps.into_iter().collect(),
         }
     }
 }
 
-struct ReadBudget<'a> {
-    options: &'a DuplicateOptions,
-    started: Instant,
-    charged: u64,
-    delivered: u64,
-    operations: usize,
+/// Files of one exact size; only these can have equal contents.
+struct Cohort {
+    size: u64,
+    files: Vec<usize>,
 }
-impl ReadBudget<'_> {
-    #[allow(clippy::too_many_arguments)]
-    fn read(
-        &mut self,
-        source: &mut dyn DuplicateContentSource,
-        entry: &ScannedEntry,
-        offset: u64,
-        count: u64,
-        previous: Option<&RegularFileObservation>,
-        cancel: &CancellationToken,
-        hash: &mut Sha256,
-        observer: &mut dyn DuplicateAnalysisObserver,
-    ) -> Result<RegularFileObservation, DuplicateIncompleteReason> {
-        if cancel.is_cancelled() {
-            return Err(DuplicateIncompleteReason::Cancelled);
-        }
-        let deadline = Duration::from_millis(self.options.max_duration_ms);
-        if self.started.elapsed() >= deadline {
-            return Err(DuplicateIncompleteReason::Deadline);
-        }
-        if self.operations >= self.options.max_read_operations
-            || count > self.options.max_read_bytes - self.charged
-        {
-            return Err(DuplicateIncompleteReason::ReadLimit);
-        }
-        self.operations += 1;
-        self.charged += count;
-        observer.on_read(entry, self.charged, self.delivered);
-        let mut delivered = 0u64;
-        let mut timed_out = false;
-        let mut exceeded = false;
-        let result = source.read(
-            FileContentRequest {
-                entry,
-                offset,
-                max_bytes: count,
-                previous,
-            },
-            cancel,
-            &mut |chunk| {
-                if cancel.is_cancelled() {
-                    return Err(BoundedRegularFileReadError::Cancelled);
-                }
-                if self.started.elapsed() >= deadline {
-                    timed_out = true;
-                    return Err(BoundedRegularFileReadError::Cancelled);
-                }
-                delivered = delivered.saturating_add(chunk.len() as u64);
-                if delivered > count {
-                    exceeded = true;
-                    return Err(BoundedRegularFileReadError::io(std::io::Error::other(
-                        "content source exceeded reserved range",
-                    )));
-                }
-                self.delivered += chunk.len() as u64;
-                hash.update(chunk);
-                observer.on_read(entry, self.charged, self.delivered);
-                Ok(())
-            },
-        );
-        if timed_out || self.started.elapsed() >= deadline {
-            return Err(DuplicateIncompleteReason::Deadline);
-        }
-        if cancel.is_cancelled() {
-            return Err(DuplicateIncompleteReason::Cancelled);
-        }
-        let result = result.map_err(read_reason)?;
-        if exceeded
-            || delivered != count
-            || result.bytes_read != count
-            || result.observed_before != result.observed_after
-            || previous.is_some_and(|before| before != &result.observed_before)
-            || !observation_matches_entry(entry, &result.observed_before)
-        {
-            return Err(DuplicateIncompleteReason::ChangedOrUnbound);
-        }
-        Ok(result.observed_after)
-    }
+
+/// Identity and owned bytes of the directory lineage this entry shares with its siblings.
+fn lineage(entry: &ScannedEntry) -> Option<(usize, usize)> {
+    let recipe = &entry.native_locator.as_ref()?.parent_reopen_recipe;
+    Some((recipe.shared_key(), recipe.estimated_retained_bytes()))
 }
+
 impl DuplicateIncompleteReason {
     fn stops_content(&self) -> bool {
         matches!(self, Self::Cancelled | Self::Deadline)
@@ -574,5 +513,6 @@ fn read_reason(error: FileContentError) -> DuplicateIncompleteReason {
     }
 }
 
+mod content;
 #[cfg(test)]
 mod tests;

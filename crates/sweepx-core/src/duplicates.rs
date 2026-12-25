@@ -19,7 +19,7 @@ pub fn scan_duplicates_with_store<S: SnapshotStore>(
         context,
         request,
         store,
-        ScannerOptions::default(),
+        crate::large_files::scanner_options(),
         None,
         None,
         None,

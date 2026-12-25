@@ -7,19 +7,18 @@ use sweepx_analysis::{
 };
 use sweepx_scanner::ClassifiedScanObserver;
 
-/// Selects traversal defaults without changing independent retention and native I/O bounds.
-/// Large-file work streams until completion/cancellation; duplicate-content work keeps its caps.
-pub(super) fn scanner_options(options: FileAnalysisOptions<'_>) -> ScannerOptions {
-    let mut options_out = ScannerOptions::default();
-    if matches!(options, FileAnalysisOptions::Large(_)) {
-        // Cumulative work is not retained memory. A size ranking continues until the walk
-        // finishes or is cancelled; native batches, handles, active states, detail and top-K
-        // still have independent admission bounds. Lower-level callers can set work caps.
-        options_out.resource_limits.max_directory_entries = usize::MAX;
-        options_out.resource_limits.max_directory_bytes = usize::MAX;
-        options_out.resource_limits.max_visited_entries = usize::MAX;
-    }
-    options_out
+/// Selects traversal defaults for a file analysis without changing retention and native I/O
+/// bounds. The walk continues until it finishes or is cancelled: a file that was never visited
+/// is a large file or a duplicate that silently goes missing.
+pub(super) fn scanner_options() -> ScannerOptions {
+    let mut options = ScannerOptions::default();
+    // Cumulative work is not retained memory. Native batches, handles, active states, detail,
+    // top-K and the duplicate index still have independent admission bounds. Lower-level callers
+    // can set work caps.
+    options.resource_limits.max_directory_entries = usize::MAX;
+    options.resource_limits.max_directory_bytes = usize::MAX;
+    options.resource_limits.max_visited_entries = usize::MAX;
+    options
 }
 
 /// Runs the ordinary read-only scan and an independent bounded file ranking in the same walk.
@@ -39,7 +38,7 @@ pub fn scan_large_files_with_store<S: SnapshotStore>(
         context,
         request,
         store,
-        scanner_options(FileAnalysisOptions::Large(options)),
+        scanner_options(),
         None,
         None,
         None,
@@ -115,7 +114,7 @@ pub fn scan_file_analysis_completion_with_observer<S: SnapshotStore>(
         context,
         request,
         store,
-        scanner_options(options),
+        scanner_options(),
         None,
         None,
         None,
@@ -161,7 +160,7 @@ pub fn scan_file_analysis_with_observer<S: SnapshotStore>(
         context,
         request,
         store,
-        scanner_options(options),
+        scanner_options(),
         None,
         None,
         None,
@@ -228,6 +227,7 @@ pub(super) struct FileAnalysisObserver<'a> {
     sink: Option<&'a mut dyn FileAnalysisSink>,
     last_preview: Option<Instant>,
     observed_files: u128,
+    root_has_seek_penalty: bool,
 }
 
 impl<'a> FileAnalysisObserver<'a> {
@@ -253,13 +253,14 @@ impl<'a> FileAnalysisObserver<'a> {
             sink,
             last_preview: None,
             observed_files: 0,
+            root_has_seek_penalty: false,
         })
     }
 
     pub(super) fn finish(
         mut self,
         cancelled: bool,
-        source: &mut dyn DuplicateContentSource,
+        source: &dyn DuplicateContentSource,
         cancel: &CancellationToken,
     ) -> FileAnalysisReport {
         let complete = self.finished
@@ -275,6 +276,12 @@ impl<'a> FileAnalysisObserver<'a> {
                 FileAnalysisReport::Large(report)
             }
             FileCollector::Duplicates(collector) => {
+                // Reading several files at once would only make a hard disk jump between them.
+                let collector = if self.root_has_seek_penalty {
+                    collector.with_workers(1)
+                } else {
+                    collector
+                };
                 if let Some(sink) = self.sink {
                     struct Bridge<'a>(&'a mut dyn FileAnalysisSink);
                     impl sweepx_analysis::DuplicateAnalysisObserver for Bridge<'_> {
@@ -343,7 +350,12 @@ impl ClassifiedScanObserver for FileAnalysisObserver<'_> {
 
     fn on_progress(&mut self, _root: &Path, event: &ProgressEvent) {
         match event {
-            ProgressEvent::RootAccepted { path } => self.current_root = Some(path.clone()),
+            ProgressEvent::RootAccepted { path } => {
+                self.root_has_seek_penalty |=
+                    matches!(self.collector, FileCollector::Duplicates(_))
+                        && sweepx_platform::storage::has_seek_penalty(path) == Some(true);
+                self.current_root = Some(path.clone());
+            }
             ProgressEvent::Finished => self.finished = true,
             ProgressEvent::Error { .. } | ProgressEvent::Cancelled { .. } => self.incomplete = true,
             _ => {}

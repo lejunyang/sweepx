@@ -38,7 +38,7 @@ cargo run -p sweepx-cli -- --locale zh-CN capabilities
 
 目录导航复用本次扫描的结果：首次进入已统计的子目录只读取直接子项列表，沿用已得到的子目录大小；返回父目录和再次进入已浏览目录直接复用保留列表。页脚标明“本次扫描结果”，文件变动后可按 `r` 重新扫描当前目录；刷新会清除本次大小复用并将旧目录总量标为待刷新。目录大小快照最多保留 16,384 项、16 MiB 估算，目录列表沿用原有有界索引；超额先淘汰非当前导航链的已浏览列表，缺少大小快照时回到递归统计。这是当前交互会话的历史展示，不证明实时内容或回收许可。详见[导航复用与核验](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/scan-tui-navigation-2026-10-11.md)。
 
-macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析统一把经过核验的系统卷与数据卷组成同一目录树，报告和 TUI 共用卷准入规则，保留 `/Users`、`/Applications`、`/Library` 等入口。相同目录还可能出现在 `/System/Volumes/Data` 下；读取系统 firmlink 映射，并重新准入两端、核验原生对象/文件系统/挂载身份，才能将重复入口标为“已从其他路径统计”，总量和分析只计一次。普通 TUI 中的重复入口仍可进入查看。无读取权限、消失或未纳入的其他卷保留原因，未知大小显示 `—`，祖先总量保留有遗漏的状态。其他卷仍需独立根准入；内容读取和回收继续沿捕获的原生身份链重验。普通大小浏览逐批累计深层文件长度，保留单批、保留行与句柄额度，以及协作式取消，不再用累计工作量上限截断普通大小扫描；垃圾和重复内容分析仍受各自累计工作与保留预算限制；大文件榜单保留单批、活动状态、句柄与详情预算。详见[卷准入与去重设计](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/scanner-and-cache.md)。
+macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析统一把经过核验的系统卷与数据卷组成同一目录树，报告和 TUI 共用卷准入规则，保留 `/Users`、`/Applications`、`/Library` 等入口。相同目录还可能出现在 `/System/Volumes/Data` 下；读取系统 firmlink 映射，并重新准入两端、核验原生对象/文件系统/挂载身份，才能将重复入口标为“已从其他路径统计”，总量和分析只计一次。普通 TUI 中的重复入口仍可进入查看。无读取权限、消失或未纳入的其他卷保留原因，未知大小显示 `—`，祖先总量保留有遗漏的状态。其他卷仍需独立根准入；内容读取和回收继续沿捕获的原生身份链重验。普通大小浏览逐批累计深层文件长度，保留单批、保留行与句柄额度，以及协作式取消，不再用累计工作量上限截断普通大小扫描；垃圾分析仍受累计工作与保留预算限制；大文件榜单和重复内容分析保留单批、活动状态、句柄与详情预算。详见[卷准入与去重设计](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/scanner-and-cache.md)。
 
 普通 TUI 的深层文件复用已有系统当前长度接口：macOS 批量目录属性、Linux handle-relative statx、Windows 当前目录枚举记录。目录与可操作的直接子项仍完整检查原生身份；不合格的文件回到完整检查。持久预览缓存仍是历史预览，空变更通知不能证明整树未变化；本次加速来自系统当前批量事实，不宣称跨扫描整树缓存命中。JSON 字段和证据状态保持原合同。
 
@@ -66,9 +66,11 @@ sweepx
 | `1` | 浏览 | 系统盘（macOS/Linux 为 `/`），与 `scan --tui` 相同 |
 | `2` | 垃圾 | 常规清理，与 `junk --system --tui` 相同；随界面一起在后台开始扫描 |
 | `3` | 大文件 | 至少 100 MiB 的文件，与 `scan --large-files --tui` 相同；第一次打开时才扫描 |
-| `4` | 重复文件 | 至少 1 MiB 的文件，与 `scan --duplicates --tui` 相同；第一次打开时才扫描 |
+| `4` | 重复文件 | 先选目录和最小文件大小，按 `Enter` 才开始比对；默认是个人文件夹里至少 1 MiB 的文件 |
 
 `Tab` / `Shift+Tab` 依次换页。换页不会丢掉结果、光标、筛选和选择，后台扫描也会继续；顶部显示每页的结果和是否还在扫描。正在输入搜索词或确认文字时，数字按文字处理。
+
+重复文件页用空格勾选目录，`a` 输入其他目录，`←/→` 改大小。看完结果按 `q` 会回到这里，可以换个范围再比。
 
 各页的清理条件与对应命令相同。浏览页按 `d` 会先显示路径和大小：普通项目按 `Enter` 移到回收站，常用或重要目录要按 `y`；移动后留在原位置并重新统计当前目录。还没有移动光标时，光标停在当前最大的一项。
 
@@ -92,15 +94,15 @@ human 显示独立的大小/占用空间表，最多 40 行；JSON 新增 `data.
 ## 显式重复内容分析
 
 ```bash
-sweepx scan --no-state --duplicates --min-duplicate-bytes 1024 /absolute/root
+sweepx scan --no-state --duplicates --min-duplicate-bytes 1048576 /absolute/root
 sweepx --format json scan --no-state --duplicates --duplicate-read-bytes 1073741824 /absolute/root
 ```
 
-`--duplicates` 在普通元数据遍历之后显式读取内容，默认包含文件大小至少 1 KiB 的普通文件。`--min-duplicate-bytes` 是包含等于的非负整数阈值；设为 0 才比较空文件。先按大小分组，排除同一原生对象的硬链接别名及重叠根观察，再比较最多各 4 KiB 的头尾采样。只有完整 SHA-256 相同、最终原生身份/大小/变化指纹复验成功的至少两个不同对象才进入组；采样相同不是重复证明。
+`--duplicates` 在普通元数据遍历之后显式读取内容，默认包含文件大小至少 1 MiB 的普通文件。`--min-duplicate-bytes` 是包含等于的非负整数阈值；设为 0 才比较空文件。先按大小分组，排除同一原生对象的硬链接别名及重叠根观察，再比较最多各 4 KiB 的头尾采样。只有完整 SHA-256 相同、最终原生身份/大小/变化指纹复验成功的至少两个不同对象才进入组；采样相同不是重复证明。
 
-`--duplicate-max-files` 默认 20000、范围 1..=100000；`--duplicate-read-bytes` 默认 8 GiB、范围 1..=9223372036854775807；`--duplicate-deadline-ms` 默认 30000、范围 1..=300000。四个参数都要求 `--duplicates`，该模式与 `--large-files` 互斥，可与 `--tui` 同用。整个调用共享最多 64 MiB 的 owned-data 准入估算（不是精确 RSS）、每个文件最大 8 GiB 和最多 max-files × 4 次内容阶段范围请求，包括最终零字节复验。后端还有有界元数据打开/探测，不计为内容阶段请求。单次只读取一个文件、使用固定 64 KiB 缓冲，没有并行内容读取。总读取预算在每次请求前扣除，包括采样和完整 hash；失败/短读不退还，实际交付字节单独计数。期限及取消在原生调用/chunk 边界合作检查，不能中断阻塞的内核调用。
+`--duplicate-max-files` 默认 100000、范围 1..=100000；`--duplicate-read-bytes` 默认 1 TiB、范围 1..=9223372036854775807；`--duplicate-deadline-ms` 默认 300000、范围 1..=86400000，配合 `--tui` 且没有指定时不设期限，由用户按 `c` 停止。四个参数都要求 `--duplicates`，该模式与 `--large-files` 互斥，可与 `--tui` 同用。整个调用共享最多 256 MiB 的 owned-data 准入估算（不是精确 RSS）、每个文件最大 1 TiB 和最多 max-files × 4 次内容阶段范围请求，包括最终零字节复验。后端还有有界元数据打开/探测，不计为内容阶段请求。文件或内存超出上限时先放弃最小的文件，并报告 `retention_limit`。可能省出空间最多的大小组最先比对，所以中途停下时留下的是最有用的结果。最多同时读取四个文件，每个使用固定 64 KiB 缓冲；系统说明所在磁盘是机械硬盘时一次只读一个。总读取预算在每次请求前扣除，包括采样和完整 hash；失败/短读不退还，实际交付字节单独计数。期限及取消在原生调用/chunk 边界合作检查，不能中断阻塞的内核调用。
 
-JSON 在 `data.duplicates` 输出 `options`、`groups`、`observedFiles`、`retainedFiles`、`hardLinkAliasesExcluded`、`readBudgetChargedBytes`、`deliveredBytes`、`readOperations`、`complete` 和 `incompleteReasons`。每组包含 `sha256`、`logicalBytes` 和携带原生证据的 `files`；字段、十进制字节字符串及枚举不随 locale 变化。human 显示完整摘要和最多 40 个组内路径。普通扫描未启用分析时不增加此字段；分析不依赖被截断的普通结果列表。覆盖/元数据/保留量/读取预算/期限/取消/变化/provider/读取失败各自保留缺口，空的不完整报告不证明没有重复文件；整体为 partial 时返回 4。
+JSON 在 `data.duplicates` 输出 `options`、`groups`、`observedFiles`、`retainedFiles`、`hardLinkAliasesExcluded`、`readBudgetChargedBytes`、`deliveredBytes`、`readOperations`、`complete` 和 `incompleteReasons`。每组包含 `sha256`、`logicalBytes` 和携带原生证据的 `files`；字段、十进制字节字符串及枚举不随 locale 变化。human 显示完整摘要和最多 40 个组内路径。普通扫描未启用分析时不增加此字段；分析不依赖被截断的普通结果列表。覆盖/元数据/保留量/读取预算/期限/取消/变化/provider/读取失败各自保留缺口；元数据遍历本身不再因累计条目数而停止。`groups` 按文件大小降序排列，空的不完整报告不证明没有重复文件；整体为 partial 时返回 4。
 
 内容读取沿保留的原生根/父目录身份链执行，不从显示路径恢复权限，不跟随链接或进入未准入挂载；macOS 根扫描的 System + Data 过渡也要重新核验。macOS 禁止线程内 dataless materialization；Windows 保留 no-recall 并拒绝 offline/recall/reparse 属性；Linux 仅准入 ext4、Btrfs、tmpfs，FUSE、overlay、远程及未知文件系统保持 `provider_or_offline`。未知分配大小不升级为零；结果不选择保留者、不合计可回收空间、不形成垃圾分类或删除授权。当前不持久缓存内容 hash，跨文件结果不是原子快照，实际云服务行为仍需宿主验证。
 
@@ -108,10 +110,10 @@ JSON 在 `data.duplicates` 输出 `options`、`groups`、`observedFiles`、`reta
 
 ```bash
 sweepx scan --no-state --tui --large-files --min-file-bytes 104857600 /absolute/root
-sweepx scan --no-state --tui --duplicates --min-duplicate-bytes 1024 /absolute/root
+sweepx scan --no-state --tui --duplicates --min-duplicate-bytes 1048576 /absolute/root
 ```
 
-两种视图都要求 human 输出及终端 stdin/stdout，元数据和内容工作在可取消的后台线程执行。大文件中途榜单只保留最新快照，最终榜单和重复组可靠交付。重复分析按大小分组，完成本组完整哈希和原生复验后再读取后续大小组，因此内容读取期间即可出现已核验组；不复用旧内容 hash，也不自动将文件判成垃圾。
+两种视图都要求 human 输出及终端 stdin/stdout，元数据和内容工作在可取消的后台线程执行。大文件中途榜单只保留最新快照，最终榜单和重复组可靠交付。重复分析按大小分组，优先完成已开始的组，再读取后续大小组，因此内容读取期间即可出现已核验组；不复用旧内容 hash，也不自动将文件判成垃圾。
 
 结果交付后，后台直接返回最终状态及缺口，省去结束时重复生成整份扫描/分析 JSON 的开销。取消、状态保存失败和不完整扫描仍阻止回收；文件观察、内容核验及各自的保留预算继续适用。
 
@@ -119,7 +121,7 @@ sweepx scan --no-state --tui --duplicates --min-duplicate-bytes 1024 /absolute/r
 
 整个范围完整成功结束后，d/Delete 提交所选文件（未选择时为焦点文件）。每个所选重复组必须有未被选中的保留者。有界后台线程先核验原生变化指纹，再按原共享内容字节/文件数/请求预算重新计算所选副本和保留者；合作期限覆盖预检及内容阶段，最多 512 个不同副本/保留者另做零字节元数据预检。内容/指纹变化、硬链接别名、证据缺失、provider/mount/link 边界或不完整验证均在 Trash 前拒绝整个批次。每次移动前再次复验保留者和所选原生绑定；大文件回收只复验原生文件身份/长度，不读载荷。重要/保护路径拒绝，不在后台等待 stdin，也没有永久删除兜底。
 
-分析视图最多保留 16384 行及 64 MiB 准入估算，与收集器/界面模型预算分别计算。可靠通道一个槽加生产者一份有界载荷，中途榜单和进度各一个可替换槽；内容串行读取。回收与 junk/隔离共用进程级 mutation worker 配额，关闭取消待执行工作，不在界面 join 阻塞内核调用。系统 Trash 成功、真实云 provider 和目标宿主仍需运行验证，已有最终 pathname 检查到 Trash 调用之间的竞态仍在。
+分析视图最多保留 16384 行及 64 MiB 准入估算，与收集器/界面模型预算分别计算。可靠通道一个槽加生产者一份有界载荷，中途榜单和进度各一个可替换槽。回收与 junk/隔离共用进程级 mutation worker 配额，关闭取消待执行工作，不在界面 join 阻塞内核调用。系统 Trash 成功、真实云 provider 和目标宿主仍需运行验证，已有最终 pathname 检查到 Trash 调用之间的竞态仍在。
 
 普通 `scan` 的稀疏预览压缩保留原 top-K、必留边界及 Others 汇总规则，省去额度不足时反复复制和序列化全部行的开销。保存时直接写紧凑 JSON，沿用原校验摘要；实际 generation 编码最多 65 MiB，超额拒绝更新当前指针并报告缓存资源缺口，扫描事实仍保留。旧格式仍可解析，这一改造不提供删除权限。
 

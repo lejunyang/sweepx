@@ -1065,7 +1065,7 @@ pub fn scan_for_output_with_store<S: SnapshotStore>(
         store,
         ScannerOptions {
             accelerated_preview: false,
-            ..analysis.map_or_else(ScannerOptions::default, large_files::scanner_options)
+            ..analysis.map_or_else(ScannerOptions::default, |_| large_files::scanner_options())
         },
         None,
         None,
@@ -1492,12 +1492,12 @@ fn scan_with_store_options<'a, S: SnapshotStore>(
         } else {
             scan_status(&summary)
         };
-        let mut content_reader = sweepx_scanner::DetailRescanner::new(
+        let content_reader = sweepx_scanner::DetailRescanner::new(
             HostPlatformScanner::new(),
             sweepx_platform::ScanResourceLimits::default(),
         );
         let large_report = large_observer
-            .map(|observer| observer.finish(cancel.is_cancelled(), &mut content_reader, cancel));
+            .map(|observer| observer.finish(cancel.is_cancelled(), &content_reader, cancel));
         if cancel.is_cancelled() {
             status = OutputStatus::Cancelled;
         }

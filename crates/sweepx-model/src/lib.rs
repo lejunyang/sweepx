@@ -297,6 +297,13 @@ pub enum NativeName {
 }
 
 impl NativeName {
+    fn owned_bytes(&self) -> usize {
+        match self {
+            Self::UnixBytes(bytes) => bytes.capacity(),
+            Self::WindowsUtf16(units) => units.capacity().saturating_mul(2),
+        }
+    }
+
     pub fn unix(bytes: impl Into<Vec<u8>>) -> Self {
         Self::UnixBytes(bytes.into())
     }
@@ -1179,6 +1186,16 @@ pub struct NativePathComponent {
     pub metadata_fingerprint: String,
 }
 
+impl NativePathComponent {
+    fn estimated_owned_bytes(&self) -> usize {
+        self.native_basename
+            .owned_bytes()
+            .saturating_add(self.entry_id.0.len())
+            .saturating_add(self.parent_id.as_ref().map_or(0, |id| id.0.len()))
+            .saturating_add(self.metadata_fingerprint.capacity())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NativeLocatorEvidence {
@@ -1197,6 +1214,23 @@ pub struct NativeLocatorEvidence {
 /// is a plain list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ReopenRecipe(Arc<Vec<NativePathComponent>>);
+
+impl ReopenRecipe {
+    /// Tells apart recipes that share storage from separate ones, while any clone is alive.
+    pub fn shared_key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Owned bytes behind this recipe, counted once however many entries share it.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        self.0.iter().fold(
+            self.0
+                .capacity()
+                .saturating_mul(std::mem::size_of::<NativePathComponent>()),
+            |sum, part| sum.saturating_add(part.estimated_owned_bytes()),
+        )
+    }
+}
 
 impl Deref for ReopenRecipe {
     type Target = Vec<NativePathComponent>;
@@ -1453,12 +1487,6 @@ impl ScannedEntry {
     /// Saturation fails closed when compared against a finite retention budget. This is a memory
     /// admission estimate, never a filesystem allocation or reclaimable-space measurement.
     pub fn estimated_retained_bytes(&self) -> usize {
-        fn name(value: &NativeName) -> usize {
-            match value {
-                NativeName::UnixBytes(bytes) => bytes.capacity(),
-                NativeName::WindowsUtf16(units) => units.capacity().saturating_mul(2),
-            }
-        }
         fn provenance(value: &FieldProvenance) -> usize {
             match value {
                 FieldProvenance::LiveObservation { observed_at, .. }
@@ -1476,16 +1504,10 @@ impl ScannedEntry {
                 FieldProvenance::Unknown { .. } => 0,
             }
         }
-        fn component(value: &NativePathComponent) -> usize {
-            name(&value.native_basename)
-                .saturating_add(value.entry_id.0.len())
-                .saturating_add(value.parent_id.as_ref().map_or(0, |id| id.0.len()))
-                .saturating_add(value.metadata_fingerprint.capacity())
-        }
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.scan_id.value.capacity())
             .saturating_add(self.display_path.capacity())
-            .saturating_add(name(&self.native_basename))
+            .saturating_add(self.native_basename.owned_bytes())
             .saturating_add(self.metadata_fingerprint.capacity())
             .saturating_add(provenance(&self.provenance))
             .saturating_add(provenance(&self.coverage.provenance))
@@ -1503,17 +1525,9 @@ impl ScannedEntry {
         }
         if let Some(locator) = &self.native_locator {
             bytes = bytes
-                .saturating_add(component(&locator.scan_root))
-                .saturating_add(component(&locator.entry))
-                .saturating_add(
-                    locator
-                        .parent_reopen_recipe
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<NativePathComponent>()),
-                );
-            for part in &locator.parent_reopen_recipe {
-                bytes = bytes.saturating_add(component(part));
-            }
+                .saturating_add(locator.scan_root.estimated_owned_bytes())
+                .saturating_add(locator.entry.estimated_owned_bytes())
+                .saturating_add(locator.parent_reopen_recipe.estimated_retained_bytes());
             bytes = bytes.saturating_add(match &locator.scan_root_absolute_path {
                 Some(NativeAbsolutePath::UnixBytes(value)) => value.capacity(),
                 Some(NativeAbsolutePath::WindowsUtf16(value)) => value.capacity().saturating_mul(2),

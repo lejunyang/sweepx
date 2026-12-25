@@ -341,7 +341,12 @@ fn duplicate_options_require_opt_in_and_plain_scan_has_no_content_report() {
         vec!["scan", "--duplicates", "--large-files"],
         vec!["scan", "--duplicates", "--duplicate-read-bytes", "0"],
         vec!["scan", "--duplicates", "--duplicate-max-files", "100001"],
-        vec!["scan", "--duplicates", "--duplicate-deadline-ms", "300001"],
+        vec![
+            "scan",
+            "--duplicates",
+            "--duplicate-deadline-ms",
+            "86400001",
+        ],
     ] {
         cli_command().args(args).assert().code(2);
     }
