@@ -20,11 +20,18 @@ use sweepx_model::{
 use sweepx_protocol::{OutputKind, OutputStatus};
 use thiserror::Error;
 
+mod browse_page;
 pub mod junk;
 mod live;
 mod terminal_input;
+mod workspace;
 
+pub use browse_page::{BrowserTrash, BrowserTrashReview, run_browser_page};
 pub use terminal_input::TerminalEventSource;
+pub use workspace::{
+    MAX_WORKSPACE_PAGES, PageBackend, PageEvents, PageExit, PageHost, PageTerminal,
+    PageTermination, WorkspacePage, run_workspace,
+};
 
 pub use live::{
     BrowserAction, BrowserControl, BrowserError, BrowserEventSource, BrowserExit, BrowserKeyMapper,
@@ -32,7 +39,7 @@ pub use live::{
     BrowserRow, CrosstermEventSource, DETAIL_RESCAN_QUERY_DEADLINE, DefaultBrowserKeyMapper,
     DetailRescanBinding, DetailRescanBrowserReducer, DetailRescanFailure, DetailRescanProgress,
     DetailRescanProvider, DetailRescanReason, DetailRescanRequest, DetailRescanResult,
-    DetailRescanState, LiveDirectorySize, MAX_DETAIL_RESCAN_WORKERS, NeverTerminate,
+    DetailRescanState, LiveDirectorySize, MAX_DETAIL_RESCAN_WORKERS, NeverTerminate, PageState,
     ReadOnlyBrowserReducer, RefreshedDetail, TerminalGuard, TerminationFlag,
     UnavailableDetailRescanProvider, render_live_browser, run_browser_loop, run_browser_loop_until,
     run_live_browser, run_live_browser_with_detail_rescan,

@@ -1,0 +1,329 @@
+use super::*;
+use ratatui::backend::TestBackend;
+use std::collections::VecDeque;
+use std::sync::atomic::AtomicUsize;
+
+type Log = Arc<Mutex<Vec<String>>>;
+
+pub(crate) fn press(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+pub(crate) fn keys(text: &str) -> VecDeque<Event> {
+    text.chars()
+        .map(|character| press(KeyCode::Char(character)))
+        .collect()
+}
+
+/// Not a key: the scripted user waits here for work that ignores keys, such as a running move.
+pub(crate) const PAUSE: Event = Event::FocusLost;
+
+/// Delivers every key as fast as the workspace asks, then waits like an idle keyboard.
+struct Script {
+    events: VecDeque<Event>,
+    /// Ends a test that would otherwise wait forever for a missing reaction.
+    deadline: Instant,
+}
+
+impl Script {
+    fn new(events: VecDeque<Event>) -> Self {
+        Self {
+            events,
+            deadline: Instant::now() + Duration::from_secs(20),
+        }
+    }
+}
+
+impl BrowserEventSource for Script {
+    fn poll_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+        if let Some(event) = self.events.pop_front() {
+            if event == PAUSE {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            return Ok(Some(event));
+        }
+        assert!(Instant::now() < self.deadline, "workspace never ended");
+        std::thread::sleep(timeout.min(Duration::from_millis(5)));
+        Ok(None)
+    }
+}
+
+/// A view that records its keys, keeps them on screen and treats keys after `/` as text.
+fn recorder(name: &'static str, log: &Log) -> WorkspacePage {
+    let log = Arc::clone(log);
+    WorkspacePage::new(name, move |host| {
+        log.lock().unwrap().push(format!("{name} start"));
+        let mut taken = String::new();
+        let mut typing = false;
+        loop {
+            if host.termination.termination_signal().is_some() {
+                return Ok(PageExit {
+                    code: 0,
+                    notes: vec![format!("{name}:{taken}")],
+                });
+            }
+            host.terminal
+                .draw(|frame| {
+                    frame.render_widget(
+                        Paragraph::new(format!("{name} keys={taken}")),
+                        frame.area(),
+                    );
+                })
+                .map_err(|error| error.to_string())?;
+            host.events.report(PageState {
+                typing,
+                summary: format!("#{}", taken.len()),
+                ..PageState::default()
+            });
+            let event = host
+                .events
+                .poll_event(Duration::from_millis(5))
+                .map_err(|error| error.to_string())?;
+            match event {
+                Some(Event::Key(key)) => match key.code {
+                    KeyCode::Char('q') if !typing => {
+                        return Ok(PageExit {
+                            code: 0,
+                            notes: vec![format!("{name}:{taken}")],
+                        });
+                    }
+                    KeyCode::Char('/') => typing = true,
+                    KeyCode::Enter => typing = false,
+                    KeyCode::Char(character) => taken.push(character),
+                    _ => {}
+                },
+                _ => continue,
+            }
+        }
+    })
+}
+
+pub(crate) fn drive(
+    pages: Vec<WorkspacePage>,
+    events: VecDeque<Event>,
+) -> (u8, Vec<String>, String) {
+    let mut workspace = Workspace::new(Locale::EnUs, pages).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+    let code = run_loop(
+        &mut workspace,
+        &mut terminal,
+        &mut Script::new(events),
+        &PageTermination::default(),
+    )
+    .unwrap();
+    workspace.close();
+    let mut notes = workspace.join();
+    notes.sort();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(Cell::symbol)
+        .collect();
+    (code, notes, screen)
+}
+
+#[test]
+fn switching_pages_keeps_every_view_and_never_misroutes_keys_typed_ahead() {
+    let log = Log::default();
+    // All keys are available at once, so only the hand-over order separates the pages.
+    let (code, notes, screen) = drive(
+        vec![recorder("one", &log), recorder("two", &log)],
+        keys("ab2cd1e2fq"),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(notes, ["one:abe", "two:cdf"]);
+    // Both views ran once: switching never restarted them.
+    assert_eq!(*log.lock().unwrap(), ["one start", "two start"]);
+    assert!(screen.contains(" 1 one #3 "), "{screen}");
+    assert!(screen.contains("two keys=cdf"), "{screen}");
+}
+
+#[test]
+fn digits_belong_to_the_view_while_it_takes_text() {
+    let log = Log::default();
+    let mut events = keys("/12");
+    events.extend([press(KeyCode::Enter), press(KeyCode::Char('2'))]);
+    events.extend(keys("xq"));
+    let (_, notes, _) = drive(vec![recorder("one", &log), recorder("two", &log)], events);
+    assert_eq!(notes, ["one:12", "two:x"]);
+}
+
+#[test]
+fn tab_cycles_and_unknown_page_numbers_stay_ordinary_keys() {
+    let log = Log::default();
+    let mut events = keys("9");
+    events.push_back(press(KeyCode::BackTab));
+    events.extend(keys("b"));
+    events.push_back(press(KeyCode::Tab));
+    events.extend(keys("aq"));
+    let (_, notes, _) = drive(vec![recorder("one", &log), recorder("two", &log)], events);
+    assert_eq!(notes, ["one:9a", "two:b"]);
+}
+
+#[test]
+fn a_page_that_cannot_open_leaves_the_others_usable_and_can_be_retried() {
+    let log = Log::default();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    let broken = WorkspacePage::new("broken", move |_| {
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err("disk\u{1b}[31m unavailable".into())
+        } else {
+            panic!("second failure");
+        }
+    });
+    /// Lets a page end, and the workspace notice it, before the next key arrives.
+    struct Paced(Script, bool);
+    impl BrowserEventSource for Paced {
+        fn poll_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
+            self.1 = !self.1;
+            if self.1 {
+                std::thread::sleep(Duration::from_millis(60));
+                return Ok(None);
+            }
+            self.0.poll_event(timeout)
+        }
+    }
+    let mut workspace = Workspace::new(Locale::EnUs, vec![broken, recorder("one", &log)]).unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let result = run_loop(
+        &mut workspace,
+        &mut terminal,
+        &mut Paced(Script::new(keys("r2x1q")), false),
+        &PageTermination::default(),
+    );
+    std::panic::set_hook(hook);
+    assert_eq!(result.unwrap(), 8);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(Cell::symbol)
+        .collect();
+    assert!(
+        screen.contains("internal error: second failure"),
+        "{screen}"
+    );
+    workspace.close();
+    assert_eq!(workspace.join(), ["one:x"]);
+}
+
+#[test]
+fn quitting_first_shows_a_cleanup_still_running_on_another_page() {
+    let log = Log::default();
+    let cleaning = WorkspacePage::new("cleaning", |host| {
+        loop {
+            if host.termination.termination_signal().is_some() {
+                return Ok(PageExit::default());
+            }
+            host.events.report(PageState {
+                cleaning: true,
+                ..PageState::default()
+            });
+            if let Ok(Some(Event::Key(_))) = host.events.poll_event(Duration::from_millis(5)) {
+                return Ok(PageExit {
+                    code: 4,
+                    notes: vec!["left".into()],
+                });
+            }
+        }
+    });
+    let (code, notes, screen) = drive(
+        vec![cleaning, recorder("one", &log)],
+        keys("2q").into_iter().chain(keys("q")).collect(),
+    );
+    assert_eq!(code, 4);
+    assert_eq!(notes, ["left", "one:"]);
+    assert!(screen.contains("quit again to stop the rest"), "{screen}");
+}
+
+#[test]
+fn an_outside_signal_ends_every_page_and_keeps_its_exit_code() {
+    let log = Log::default();
+    let mut workspace = Workspace::new(
+        Locale::EnUs,
+        vec![recorder("one", &log), recorder("two", &log).in_background()],
+    )
+    .unwrap();
+    let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+    let termination = PageTermination::default();
+    let later = termination.clone();
+    let timer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        later.0.store(15, Ordering::Release);
+    });
+    let code = run_loop(
+        &mut workspace,
+        &mut terminal,
+        &mut Script::new(VecDeque::new()),
+        &termination,
+    )
+    .unwrap();
+    timer.join().unwrap();
+    assert_eq!(code, 143);
+    workspace.close();
+    let mut notes = workspace.join();
+    notes.sort();
+    assert_eq!(notes, ["one:", "two:"]);
+}
+
+#[test]
+fn page_surface_drops_text_covered_by_a_wide_character_and_follows_resizes() {
+    let (sender, _receiver) = channel();
+    let shared = Arc::new(PageShared {
+        surface: Mutex::new(Surface {
+            size: Size::new(6, 1),
+            ..Surface::default()
+        }),
+        visible: AtomicBool::new(true),
+    });
+    let mut terminal = Terminal::new(PageBackend {
+        shared: Arc::clone(&shared),
+        outbox: Outbox {
+            page: 0,
+            run: 1,
+            sender,
+        },
+    })
+    .unwrap();
+    let line = |shared: &PageShared| -> String {
+        shared
+            .surface()
+            .buffer
+            .content
+            .iter()
+            .map(Cell::symbol)
+            .collect()
+    };
+    for (text, expected) in [
+        ("abcdef", "abcdef"),
+        ("中文xy", "中 文 xy"),
+        ("abcd", "abcd  "),
+    ] {
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(text), frame.area()))
+            .unwrap();
+        assert_eq!(line(&shared), expected);
+    }
+    shared.surface().size = Size::new(3, 2);
+    terminal
+        .draw(|frame| frame.render_widget(Paragraph::new("abcd"), frame.area()))
+        .unwrap();
+    assert_eq!(line(&shared), "abc   ");
+}
+
+#[test]
+fn page_count_is_limited_to_the_number_keys() {
+    assert!(Workspace::new(Locale::EnUs, Vec::new()).is_err());
+    let log = Log::default();
+    let pages = (0..=MAX_WORKSPACE_PAGES)
+        .map(|_| recorder("page", &log))
+        .collect();
+    assert!(Workspace::new(Locale::EnUs, pages).is_err());
+}

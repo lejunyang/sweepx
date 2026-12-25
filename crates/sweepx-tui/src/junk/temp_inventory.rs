@@ -111,6 +111,10 @@ pub trait TempInventoryProvider {
     fn changed_keys(&self) -> Vec<String> {
         Vec::new()
     }
+    /// State of the view this inventory was opened from, for a surrounding page bar.
+    fn surrounding(&self) -> crate::PageState {
+        crate::PageState::default()
+    }
     /// Return one available event without blocking.
     fn poll(&mut self) -> Option<TempInventoryEvent>;
     /// Enqueue bounded work or explicitly report a full queue.
@@ -508,6 +512,16 @@ pub fn run_temp_inventory_loop<B: Backend, E: BrowserEventSource, T: Termination
             }
         }
         terminal.draw(|frame| render(frame, &view, locale, unit))?;
+        let surrounding = provider.surrounding();
+        events.report(crate::PageState {
+            typing: view.editing
+                || view
+                    .preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.permanent),
+            cleaning: surrounding.cleaning || !view.progress.is_empty(),
+            ..surrounding
+        });
         let Some(Event::Key(key)) = events.poll_event(Duration::from_millis(50))? else {
             continue;
         };
