@@ -3155,8 +3155,13 @@ mod tests {
                 Cli::try_parse_from(["sweepx", "delete", "--permanently", "/tmp/file",]).is_err()
             );
         }
+        // Elsewhere the word is an ordinary one, refused later unless a folder has that name.
         #[cfg(not(target_os = "linux"))]
-        assert!(Cli::try_parse_from(["sweepx", "delete"]).is_err());
+        {
+            let parsed = Cli::try_parse_from(["sweepx", "delete"]).unwrap();
+            assert!(parsed.command.is_none() && parsed.folders == ["delete"]);
+            assert!(Cli::try_parse_from(["sweepx", "delete", "--permanently"]).is_err());
+        }
         assert!(
             Cli::try_parse_from([
                 "sweepx",
