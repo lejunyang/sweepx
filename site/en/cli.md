@@ -6,6 +6,8 @@ title: CLI and guarded cleanup previews
 
 The current `sweepx` binary is the sole executable entry point. It exposes `scan`, `junk`, `explain`, `status`, `cancel`, `cache`, `cleaner`, `trash`, Linux `delete`, and `capabilities`; `scan --tui` enters after root admission and scans progressively in the background. Running `sweepx` without a subcommand opens the [workspace](#workspace) for browsing and every kind of cleanup.
 
+`sweepx --help` lists only the everyday `scan`, `junk`, `trash` and `delete`. `explain`, `status`, `cancel`, `cleaner`, `cache`, `npx-cache`, `pnpm-store`, `osdk-cache`, `browser-model`, `browser-extension`, `site-storage` and `capabilities` are left out of the list but still work; `sweepx COMMAND --help` shows their options. Help follows the display language.
+
 > [!CAUTION]
 > `trash` remains the default recoverable action and never falls back. Linux `delete` is a separate bounded file/directory R4 Permanent preview: it requires a resolved absolute path, full-digest foreground-terminal challenge, a closed manifest, per-action durable intent/outcome, and immediate identity revalidation. Link, unbounded/cross-platform Permanent, and general `plan`/`approve`/`execute` remain unimplemented.
 
@@ -55,7 +57,10 @@ Deep files in the ordinary browser use existing current native length observatio
 ## Workspace
 
 ```bash
-sweepx
+sweepx                     # the whole system disk
+sweepx ~/Projects ~/Movies # only these folders
+sweepx --large ~/Movies    # start on the large files page
+sweepx --duplicates        # start on the duplicates page
 ```
 
 Without a subcommand, a terminal shows one screen with four pages:
@@ -66,6 +71,8 @@ Without a subcommand, a terminal shows one screen with four pages:
 | `2` | Junk | Regular cleanup, like `junk --system --tui`; starts in the background together with the workspace |
 | `3` | Large files | Files of at least 100 MiB, like `scan --large-files --tui`; scans when first opened |
 | `4` | Duplicates | Choose folders and a smallest file size; comparing starts only on `Enter`. The default is files of at least 1 MiB in the home folder |
+
+Folders after `sweepx` limit all four pages to them: Browse opens the folder at once (or lists several to choose from), Junk looks for project build output and dependencies inside, Large files searches only there, and Duplicates starts with them chosen. A word that is neither a folder nor a command is refused with the reason and exit code 2. Write a folder named like a command as `./scan`.
 
 `Tab` and `Shift+Tab` cycle through the pages. Switching keeps results, cursor, filters and selection, and background scans go on. The top line shows what each page found and whether it is still scanning. Digits are text while a search or a typed confirmation is being entered.
 

@@ -6,6 +6,8 @@ title: CLI 与安全清理预览
 
 当前 `sweepx` 是唯一的可执行入口。它提供 `scan`、`junk`、`explain`、`status`、`cancel`、`cache`、`cleaner`、`trash`、Linux `delete` 和 `capabilities`；`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。不带子命令直接运行 `sweepx`，会打开包含浏览和各类清理的[统一界面](#统一界面)。
 
+`sweepx --help` 只列常用的 `scan`、`junk`、`trash`、`delete`。`explain`、`status`、`cancel`、`cleaner`、`cache`、`npx-cache`、`pnpm-store`、`osdk-cache`、`browser-model`、`browser-extension`、`site-storage` 和 `capabilities` 不在列表里，但照常可用，`sweepx 命令 --help` 查看各自的参数。帮助跟随界面语言。
+
 > [!CAUTION]
 > `trash` 仍是默认的可恢复动作，失败不会 fallback。Linux `delete` 是独立的有界文件/目录 R4 Permanent preview：要求解析后的绝对路径、前台终端完整摘要挑战、封闭 manifest、逐项 durable intent/outcome 与提交前身份重验。link、超限/跨平台 Permanent，以及通用 `plan`、`approve`、`execute` 仍未实现。
 
@@ -56,7 +58,10 @@ macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析
 ## 统一界面
 
 ```bash
-sweepx
+sweepx                     # 整个系统盘
+sweepx ~/Projects ~/Movies # 只看这些目录
+sweepx --large ~/Movies    # 先打开大文件页
+sweepx --duplicates        # 先打开重复文件页
 ```
 
 在终端里不带子命令运行，会打开一个四页的界面：
@@ -67,6 +72,8 @@ sweepx
 | `2` | 垃圾 | 常规清理，与 `junk --system --tui` 相同；随界面一起在后台开始扫描 |
 | `3` | 大文件 | 至少 100 MiB 的文件，与 `scan --large-files --tui` 相同；第一次打开时才扫描 |
 | `4` | 重复文件 | 先选目录和最小文件大小，按 `Enter` 才开始比对；默认是个人文件夹里至少 1 MiB 的文件 |
+
+后面写了目录时，四页都只看这些目录：浏览直接进入它（写了多个时先选一个），垃圾页改为找其中的项目构建产物和依赖，大文件只在里面找，重复文件页默认选中它们。写的不是目录也不是命令时会说明原因并返回退出码 2。和命令同名的目录要写成 `./scan` 这样。
 
 `Tab` / `Shift+Tab` 依次换页。换页不会丢掉结果、光标、筛选和选择，后台扫描也会继续；顶部显示每页的结果和是否还在扫描。正在输入搜索词或确认文字时，数字按文字处理。
 

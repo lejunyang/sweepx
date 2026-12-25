@@ -805,8 +805,13 @@ fn poll<E: BrowserEventSource, T: TerminationFlag>(
 ///
 /// The first page is shown at once. Pages marked [`WorkspacePage::in_background`] start with it,
 /// the others when first opened. Number keys, Tab and Shift-Tab switch pages.
-pub fn run_workspace(locale: Locale, pages: Vec<WorkspacePage>) -> Result<u8, BrowserError> {
+pub fn run_workspace(
+    locale: Locale,
+    pages: Vec<WorkspacePage>,
+    first: usize,
+) -> Result<u8, BrowserError> {
     let mut workspace = Workspace::new(locale, pages)?;
+    workspace.active = first.min(workspace.slots.len() - 1);
     let result = (|| {
         #[cfg(unix)]
         let termination = crate::live::UnixTerminationFlag::install()?;

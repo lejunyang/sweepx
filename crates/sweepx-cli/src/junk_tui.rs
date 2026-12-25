@@ -73,18 +73,19 @@ pub(crate) fn run(
 
 /// Runs regular cleanup as one page of the workspace.
 pub(crate) fn run_page(
+    folders: Vec<PathBuf>,
     locale: Locale,
     unit: HumanSizeUnit,
     sort: ScanSort,
     cache_state_root: Option<PathBuf>,
     host: &mut PageHost,
 ) -> Result<PageExit, String> {
-    let provider = start(
-        Vec::new(),
-        ScanScope::Regular(Vec::new()),
-        locale,
-        cache_state_root,
-    )?;
+    let scope = if folders.is_empty() {
+        ScanScope::Regular(Vec::new())
+    } else {
+        ScanScope::Directories
+    };
+    let provider = start(folders, scope, locale, cache_state_root)?;
     run_junk_page(locale, unit, sort, provider, host)
 }
 

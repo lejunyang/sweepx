@@ -46,6 +46,50 @@ fn bare_command_without_a_terminal_only_prints_usage() {
 }
 
 #[test]
+fn words_that_are_neither_folders_nor_commands_are_refused_by_name() {
+    let (_fixture, base) = duplicate_fixture();
+    let file = base.join("file");
+    fs::write(&file, b"text").unwrap();
+    let run = |arguments: &[&str]| {
+        let output = cli_command().args(arguments).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}");
+        assert!(output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let unknown = run(&["scna"]);
+    assert!(unknown.contains("\"scna\" is neither a folder nor a command"));
+    let unknown = run(&["--locale", "zh-CN", "scna"]);
+    assert!(unknown.contains("“scna” 不是目录，也不是命令"));
+    assert!(run(&[file.to_str().unwrap()]).contains("is not a folder"));
+    // These choose a page of the screen; a command would silently ignore them.
+    let root = base.to_str().unwrap();
+    for page in ["--large", "--duplicates"] {
+        assert!(run(&[page, "scan", root]).contains("only work without a command"));
+    }
+    assert!(run(&[root, "scan"]).contains("put it first"));
+}
+
+#[test]
+fn top_level_help_lists_everyday_commands_and_hidden_ones_still_run() {
+    let help = |arguments: &[&str]| {
+        let output = cli_command().args(arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for text in [help(&["--help"]), help(&["--locale", "zh-CN", "--help"])] {
+        for command in ["scan", "junk", "trash"] {
+            assert!(text.contains(&format!("\n  {command} ")), "{command}");
+        }
+        for command in ["cache", "cleaner", "npx-cache", "capabilities", "explain"] {
+            assert!(!text.contains(&format!("\n  {command}")), "{command}");
+        }
+    }
+    assert!(help(&["npx-cache", "--help"]).contains("npx"));
+    let capabilities = cli_command().arg("capabilities").output().unwrap();
+    assert!(!capabilities.stdout.is_empty());
+}
+
+#[test]
 fn cargo_context_reports_current_declarations_in_both_locales_without_ownership() {
     let (_fixture, base) = duplicate_fixture();
     let root = base.join("project");

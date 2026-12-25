@@ -4165,6 +4165,15 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
                         reason: sweepx_model::ReasonCode::NotRevalidated,
                     },
                     _,
+                ) if model.is_virtual_roots() => match model.locale {
+                    Locale::ZhCn => "打开后统计",
+                    Locale::EnUs => "Counted once opened",
+                },
+                (
+                    sweepx_model::EvidenceValue::NotChecked {
+                        reason: sweepx_model::ReasonCode::NotRevalidated,
+                    },
+                    _,
                 ) => match model.locale {
                     Locale::ZhCn => "已从其他路径统计",
                     Locale::EnUs => "Counted at another path",

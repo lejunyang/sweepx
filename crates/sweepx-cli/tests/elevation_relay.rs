@@ -109,8 +109,9 @@ fn the_relay_flag_is_not_advertised_to_users() {
         !help.contains("relay-stdout-to"),
         "an internal flag must not appear in help"
     );
-    assert!(
+    assert_eq!(
         help.contains("--elevate"),
-        "the user-facing elevation flag must still be documented"
+        cfg!(windows),
+        "the user-facing elevation flag is documented where it does something"
     );
 }

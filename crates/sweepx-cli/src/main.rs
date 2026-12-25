@@ -25,6 +25,7 @@ use sweepx_core::junk::load_project_rules as load_project_junk_rules;
 mod browser_extension;
 mod browser_model_command;
 mod file_tui;
+mod help;
 mod junk_report;
 mod junk_timings;
 mod junk_tui;
@@ -40,7 +41,7 @@ mod tui_adapter;
 mod workspace_command;
 use tui_adapter::tui_detail_rescan_provider;
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use sweepx_core::{CacheStatusRequest, cache_status, cache_status_state_error};
 use sweepx_core::{
@@ -174,14 +175,23 @@ struct Cli {
     /// accepted for portable scripts but has no effect.
     #[arg(long, global = true)]
     full_disk_access: bool,
-    /// Without a subcommand SweepX opens one screen for browsing, junk, large files and duplicates.
+    /// Open the large files page first.
+    #[arg(long, conflicts_with = "duplicates")]
+    large: bool,
+    /// Open the duplicates page first.
+    #[arg(long)]
+    duplicates: bool,
+    /// Folders to open; without any, the whole system disk.
+    #[arg(value_name = "FOLDER")]
+    folders: Vec<OsString>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Scan directories or analyze large files and duplicate content.
+    /// Print a scan, large files or duplicates, for example for a script.
+    ///
     /// On macOS, / includes verified System and Data volumes with native alias deduplication.
     Scan {
         /// Browse directories with live paths and file sizes, or show --large-files/--duplicates results.
@@ -224,6 +234,7 @@ enum Commands {
         #[arg(value_name = "ROOT")]
         roots: Vec<OsString>,
     },
+    #[command(hide = true)]
     Explain {
         #[arg(long, value_name = "ABSOLUTE_FILE")]
         scan_json: PathBuf,
@@ -233,6 +244,7 @@ enum Commands {
         max_input_bytes: usize,
     },
     /// Read existing operation state; missing state stays missing.
+    #[command(hide = true)]
     Status {
         #[arg(long)]
         operation_id: String,
@@ -242,14 +254,18 @@ enum Commands {
         after: Option<String>,
     },
     /// Report cancellation disposition; live cancellation remains disabled.
+    #[command(hide = true)]
     Cancel {
         #[arg(long)]
         operation_id: String,
     },
+    #[command(hide = true)]
     Cleaner {
         #[command(subcommand)]
         command: CleanerCommands,
     },
+    /// List known junk, or move it to Trash with --trash.
+    ///
     /// Discover known rebuildable or disposable artifacts. Defaults to regular cleanup.
     /// --regular/--system discovers known cache roots; --deep scans the system disk.
     /// Explicit roots retain project-only analysis.
@@ -337,11 +353,13 @@ enum Commands {
         #[arg(value_name = "ROOT")]
         roots: Vec<OsString>,
     },
+    #[command(hide = true)]
     Cache {
         #[command(subcommand)]
         command: CacheCommands,
     },
     /// Inspect Chrome foundation-model versions, Trash closed-browser payloads, or export a policy.
+    #[command(hide = true)]
     BrowserModel {
         /// Select one exact installed component version; otherwise list/select all known versions.
         #[arg(long)]
@@ -357,11 +375,13 @@ enum Commands {
     },
     /// Export the bundled Chrome/Edge extension, register its local bridge, or request cleanup.
     /// First installation and extension reload require confirmation inside the browser.
+    #[command(hide = true)]
     BrowserExtension {
         #[command(subcommand)]
         command: browser_extension::Commands,
     },
     /// List npx tool versions and whole-installation sizes; preview or Trash selected slots.
+    #[command(hide = true)]
     NpxCache {
         /// Explicit _npx root. Otherwise use NPM_CONFIG_CACHE or the platform npm cache default.
         #[arg(long, value_name = "ABSOLUTE_DIRECTORY")]
@@ -382,12 +402,15 @@ enum Commands {
         trash: bool,
     },
     /// Inspect individual pnpm packages, link counts, project references and project sizes.
+    #[command(hide = true)]
     PnpmStore(managed_cache::PnpmArguments),
     /// Inspect and select osdk model aliases and model/download cache units.
+    #[command(hide = true)]
     OsdkCache(managed_cache::Arguments),
     /// Report Chromium site data by domain, preserving each full storage key and bucket.
     /// Native scans cover default macOS/Linux/Windows profile locations. Shared databases remain
     /// unattributed; totals sum file bytes and do not establish disposable or reclaimable space.
+    #[command(hide = true)]
     SiteStorage {
         /// Restrict discovery to a browser/channel label, e.g. edge or chrome on macOS/Linux.
         #[arg(long)]
@@ -431,6 +454,7 @@ enum Commands {
         #[arg(required = true, value_name = "ABSOLUTE_FILE_OR_DIRECTORY")]
         path: OsString,
     },
+    #[command(hide = true)]
     Capabilities,
 }
 
@@ -457,10 +481,34 @@ fn main() -> ProcessExitCode {
     if browser_extension::is_host_invocation() {
         return browser_extension::host_main();
     }
-    let cli = Cli::parse();
+    let help_locale = help::locale(std::env::args_os());
+    let mut command = help::localized(Cli::command(), help_locale);
+    let cli = match command
+        .try_get_matches_from_mut(std::env::args_os())
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
+        Ok(cli) => cli,
+        Err(error) => error.exit(),
+    };
+    if cli.command.is_some() && (cli.large || cli.duplicates) {
+        // Only the screen takes these. `scan` has its own spelling for each of them.
+        command
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--large and --duplicates only work without a command",
+            )
+            .exit();
+    }
+    let folders = match opened_folders(&cli.folders, help_locale) {
+        Ok(folders) => folders,
+        Err(message) => {
+            eprintln!("{message}");
+            return ProcessExitCode::from(2);
+        }
+    };
     if cli.command.is_none() && !workspace_available(&cli) {
         // The bare command is only a screen. A script or a pipe gets the usage text, as before.
-        eprintln!("{}", Cli::command().render_help());
+        eprintln!("{}", command.render_help());
         return ProcessExitCode::from(2);
     }
 
@@ -525,14 +573,16 @@ fn main() -> ProcessExitCode {
     let sort: ScanSort = cli.sort.into();
 
     let Some(command) = cli.command else {
-        let cache_state_root = junk_cache_root(cli.state_dir.as_deref());
-        return workspace_command::run(
-            context,
-            default_full_scan_roots(),
-            size_unit,
-            sort,
-            cache_state_root,
-        );
+        let start = workspace_command::Start {
+            folders,
+            page: match (cli.large, cli.duplicates) {
+                (true, _) => workspace_command::LARGE_FILES,
+                (_, true) => workspace_command::DUPLICATES,
+                _ => workspace_command::BROWSE,
+            },
+            cache_state_root: junk_cache_root(cli.state_dir.as_deref()),
+        };
+        return workspace_command::run(context, start, size_unit, sort);
     };
     let result = match command {
         Commands::Scan {
@@ -2279,6 +2329,41 @@ fn junk_size_summary<'a>(
         }
     }
     (total, incomplete)
+}
+
+/// The folders named on the command line. A mistyped command also ends up here, so the message
+/// covers both.
+fn opened_folders(raw: &[OsString], locale: sweepx_i18n::Locale) -> Result<Vec<PathBuf>, String> {
+    use sweepx_i18n::Locale;
+    raw.iter()
+        .map(|raw| {
+            let path = expand_scan_root(raw);
+            let refused = |zh: &str, en: &str| {
+                let name = raw.to_string_lossy();
+                Err(match locale {
+                    Locale::ZhCn => format!("“{name}”{zh}"),
+                    Locale::EnUs => format!("\"{name}\" {en}"),
+                })
+            };
+            match std::fs::metadata(&path) {
+                // The page starts at the folder itself, so a link to it is followed here once.
+                Ok(entry) if entry.is_dir() => Ok(resolve_junk_scan_root(&path)),
+                Ok(_) => refused(" 不是目录", "is not a folder"),
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    refused(" 没有权限打开", "cannot be opened: permission denied")
+                }
+                // After a folder every word is a folder, so `sweepx DIR scan` arrives here.
+                Err(_) if Cli::command().find_subcommand(raw).is_some() => refused(
+                    " 是命令，要写在最前面，目录写在它后面",
+                    "is a command: put it first and the folder after it",
+                ),
+                Err(_) => refused(
+                    " 不是目录，也不是命令。sweepx --help 列出命令",
+                    "is neither a folder nor a command. sweepx --help lists the commands",
+                ),
+            }
+        })
+        .collect()
 }
 
 fn workspace_available(cli: &Cli) -> bool {
