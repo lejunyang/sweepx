@@ -594,6 +594,23 @@ impl JunkProvider for Provider {
     fn presentation(&self) -> ResultPresentation {
         self.options.presentation()
     }
+    fn forget_missing(&mut self) {
+        let gone = |entry: &ScannedEntry| {
+            super::trash_command::path_from_live_locator(entry).is_ok_and(|path| {
+                std::fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
+        };
+        let missing: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(_, row)| gone(&row.entry))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in missing {
+            self.remove(&key);
+        }
+    }
     fn poll(&mut self) -> Option<JunkEvent> {
         if let Some(event) = self.pending.pop_front() {
             return Some(event);

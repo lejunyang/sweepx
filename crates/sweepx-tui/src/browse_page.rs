@@ -101,6 +101,10 @@ fn browse<R: BrowserReducer>(
         }
         match move_to_trash(model, reducer, trash, &entry, &review, host)? {
             Ok(()) => {
+                host.events.report(PageState {
+                    cleaned: 1,
+                    ..PageState::default()
+                });
                 model.notice = Some(match model.locale() {
                     Locale::ZhCn => format!("已移到回收站，可以从回收站恢复：{}", review.path),
                     Locale::EnUs => {

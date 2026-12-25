@@ -3480,6 +3480,12 @@ pub trait BrowserEventSource {
     /// Views call this immediately before waiting for the next key, so a frame can tell a typed
     /// digit from a page switch. A view that owns the whole terminal has nobody to tell.
     fn report(&mut self, _state: PageState) {}
+
+    /// Whether another view of the same frame cleaned something since this was last asked, so
+    /// that what is shown here may be out of date. Each change is announced once.
+    fn cleaned_elsewhere(&mut self) -> bool {
+        false
+    }
 }
 
 /// What a view currently does, as far as a surrounding frame needs to know.
@@ -3491,6 +3497,8 @@ pub struct PageState {
     pub scanning: bool,
     /// Confirmed cleanup is still running; closing the view would stop the rest of it.
     pub cleaning: bool,
+    /// Items this view has cleaned so far. A new view starts again at zero.
+    pub cleaned: u64,
     /// Short result for the page bar, for example the total size found.
     pub summary: String,
 }
@@ -3757,6 +3765,14 @@ where
             });
         }
         reducer.poll_background(model);
+        // Sizes counted before another page moved something to Trash are wrong now.
+        if model.progressive_navigation
+            && model.inspection.is_none()
+            && !model.is_scanning()
+            && events.cleaned_elsewhere()
+        {
+            reducer.reduce(model, BrowserAction::RefreshChanged);
+        }
         // One cell per MARQUEE_TICK of elapsed time. Derived from the clock rather than counted in
         // frames so the scroll speed does not change when the poll interval or redraw rate does.
         let phase = (started_at.elapsed().as_millis() / MARQUEE_TICK.as_millis()) as usize;

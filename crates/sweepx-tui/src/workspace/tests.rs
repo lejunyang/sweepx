@@ -353,3 +353,41 @@ fn page_count_is_limited_to_the_number_keys() {
         .collect();
     assert!(Workspace::new(Locale::EnUs, pages).is_err());
 }
+
+#[test]
+fn a_page_learns_once_that_another_page_cleaned_something() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let page = |name: &'static str| {
+        let told = Arc::clone(&told);
+        WorkspacePage::new(name, move |host| {
+            let mut cleaned = 0;
+            while host.termination.termination_signal().is_none() {
+                host.events.report(PageState {
+                    cleaned,
+                    ..PageState::default()
+                });
+                if host.events.cleaned_elsewhere() {
+                    told.lock().unwrap().push(name);
+                }
+                let event = host.events.poll_event(Duration::from_millis(5));
+                match event.map_err(|error| error.to_string())? {
+                    Some(Event::Key(key)) if key.code == KeyCode::Char('d') => cleaned += 1,
+                    Some(Event::Key(key)) if key.code == KeyCode::Char('q') => break,
+                    _ => {}
+                }
+            }
+            Ok(PageExit::default())
+        })
+    };
+    let settle = CLEANUP_SETTLE.as_millis() as usize / 200 + 2;
+    let mut events = keys("21dd");
+    events.extend(vec![PAUSE; settle]);
+    // The page that cleaned twice hears nothing; the other one hears once, when it is opened.
+    events.extend(keys("2"));
+    events.extend(vec![PAUSE; 2]);
+    events.extend(keys("12"));
+    events.push_back(PAUSE);
+    events.extend(keys("q"));
+    drive(vec![page("cleaner"), page("viewer")], events);
+    assert_eq!(*told.lock().unwrap(), ["viewer"]);
+}

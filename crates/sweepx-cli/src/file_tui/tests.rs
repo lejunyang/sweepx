@@ -249,6 +249,25 @@ fn changed_keeper_blocks_content_preflight_and_final_native_trash_validation() {
 }
 
 #[test]
+fn only_rows_whose_file_is_gone_are_forgotten() {
+    let _guard = TEST_SESSION.lock().unwrap();
+    let (_fixture, root) = fixture();
+    let mut provider = duplicates(&root);
+    while provider.poll().is_some() {}
+    let rows: Vec<_> = provider.rows.values().cloned().collect();
+    fs::remove_file(rows[0].path()).unwrap();
+    fs::write(rows[1].path(), b"user payload").unwrap();
+    provider.forget_missing();
+    assert!(matches!(
+        provider.poll(),
+        Some(JunkEvent::Removed { key, .. }) if key == rows[0].key
+    ));
+    assert!(provider.poll().is_none());
+    assert!(!provider.live_keys.contains(&rows[0].key));
+    assert!(provider.rows.contains_key(&rows[1].key));
+}
+
+#[test]
 fn replacing_selected_object_or_parent_refuses_native_action_before_trash() {
     let _guard = TEST_SESSION.lock().unwrap();
     let (_fixture, root) = fixture();
