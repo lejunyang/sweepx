@@ -8,6 +8,9 @@ use sweepx_core::junk::session::JunkSessionCandidate;
 /// Purpose filter for a separate, single-directory user decision. Specialized package/browser
 /// inventories keep their own ownership/reference checks and cannot use this path.
 pub(crate) fn can_review(candidate: &JunkCandidate) -> bool {
+    if retained_project_data(candidate) {
+        return false;
+    }
     match candidate.execution_policy {
         JunkExecutionPolicy::NativeRevalidationRequired => {
             candidate.project_execution_blocker().is_none()
@@ -24,6 +27,44 @@ pub(crate) fn can_review(candidate: &JunkCandidate) -> bool {
         }
         _ => false,
     }
+}
+
+/// Current Git evidence that a project directory holds data its build cannot recreate.
+///
+/// Tracked files and nested repositories refuse every project rule. `project.build-output`
+/// matches generic names such as `build`, so an unanswered Git check refuses it as well:
+/// missing evidence is not proof that the directory was generated.
+pub(crate) fn retained_project_data(candidate: &JunkCandidate) -> bool {
+    candidate.blockers.iter().any(|blocker| {
+        matches!(blocker.as_str(), "tracked_descendant" | "nested_repository")
+            || (candidate.rule_id == "project.build-output"
+                && matches!(
+                    blocker.as_str(),
+                    "git_evidence_not_revalidated"
+                        | "git_scan_evidence_incomplete"
+                        | "git_path_binding_unavailable"
+                        | "git_identity_changed"
+                        | "git_query_budget_exhausted"
+                        | "git_query_failed"
+                        | "gitfile_repository_boundary"
+                        | "git_repository_boundary"
+                ))
+    })
+}
+
+/// Whether irreversible removal may be offered at all. Packaged applications can redirect
+/// ordinary AppData writes into `LocalCache`, so that rule never leaves the Recycle Bin path.
+/// Generic build-output names need a current positive ignore answer, not only a missing refusal.
+pub(crate) fn can_delete_permanently(candidate: &JunkCandidate) -> bool {
+    can_review(candidate)
+        && match candidate.rule_id.as_str() {
+            "windows.packaged-app-cache" => false,
+            "project.build-output" => candidate
+                .git
+                .as_ref()
+                .is_some_and(|evidence| evidence.status == "ignored"),
+            _ => true,
+        }
 }
 
 /// Worker-only execution of an explicitly reviewed whole directory, like the independent `trash`
@@ -47,7 +88,7 @@ pub(crate) fn delete_reviewed_candidate(
         if cancel.is_cancelled() {
             return Err("cancelled before direct deletion".into());
         }
-        if !can_review(&row.candidate) || row.directory_aggregate().is_none() {
+        if !can_delete_permanently(&row.candidate) || row.directory_aggregate().is_none() {
             return Err("direct deletion requires an explicitly selected native directory".into());
         }
         let entry = row

@@ -372,6 +372,75 @@ fn cleanup_cancellation_preserves_not_submitted_targets_without_starting_a_scan(
 }
 
 #[test]
+fn retained_project_data_is_never_selectable_or_permanently_removable() {
+    use crate::trash_command::reviewed::{can_delete_permanently, can_review};
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    let mut target = row.row.candidate.clone();
+    target.blockers.clear();
+    assert!(can_review(&target) && can_delete_permanently(&target));
+    for blocker in ["tracked_descendant", "nested_repository"] {
+        target.blockers = vec![blocker.into()];
+        assert!(!can_review(&target) && !can_delete_permanently(&target));
+    }
+    // A manifest-backed target stays usable when Git cannot answer; a generic name does not.
+    target.blockers = vec!["git_query_failed".into()];
+    assert!(can_review(&target));
+    let mut output = target.clone();
+    output.rule_id = "project.build-output".into();
+    assert!(!can_review(&output));
+    output.blockers.clear();
+    output.git = None;
+    assert!(can_review(&output) && !can_delete_permanently(&output));
+    let mut packaged = target;
+    packaged.rule_id = "windows.packaged-app-cache".into();
+    packaged.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+    packaged.project_context = None;
+    packaged.project_format = None;
+    packaged.blockers.clear();
+    assert!(can_review(&packaged) && !can_delete_permanently(&packaged));
+    close(&mut provider);
+}
+
+#[test]
+fn git_tracked_build_output_is_kept_by_select_all_and_review() {
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let owner = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let root = owner.path().canonicalize().unwrap();
+    #[cfg(windows)]
+    let root = owner.path().to_path_buf();
+    fs::write(root.join("package.json"), b"{}").unwrap();
+    fs::create_dir(root.join("build")).unwrap();
+    fs::write(root.join("build/webpack.config.js"), b"source").unwrap();
+    for args in [&["init", "-q", "."][..], &["add", "-A"][..]] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let mut provider =
+        Provider::new(JunkSession::start(JunkSessionRequest::new(vec![root.clone()])).unwrap());
+    complete(&mut provider);
+    let row = provider
+        .rows
+        .values()
+        .find(|row| row.row.candidate.rule_id == "project.build-output")
+        .unwrap()
+        .clone();
+    assert!(!row.allows_reviewed_trash() && !row.allows_batch_review());
+    assert!(!row.allows_permanent_delete());
+    assert!(provider.preview_reviewed_trash(&row.key).is_err());
+    assert_eq!(
+        fs::read(root.join("build/webpack.config.js")).unwrap(),
+        b"source"
+    );
+    close(&mut provider);
+}
+
+#[test]
 fn reviewed_trash_moves_only_the_confirmed_native_directory_and_is_one_shot() {
     let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
     let (_owner, mut provider, row, bin) = fixture();

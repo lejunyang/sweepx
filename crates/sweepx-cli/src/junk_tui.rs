@@ -171,6 +171,11 @@ impl JunkRow for Row {
         let candidate = &self.row.candidate;
         let (zh, en) = if self.preview || !self.current {
             ("等待本次检查。", "Waiting for the current check.")
+        } else if crate::trash_command::reviewed::retained_project_data(candidate) {
+            (
+                "包含 Git 已跟踪的文件、嵌套仓库，或 Git 检查未完成，当前保留。",
+                "Retained: holds Git-tracked files or a nested repository, or the Git check did not finish.",
+            )
         } else if !self.row.complete() {
             if self.allows_reviewed_trash() {
                 (
@@ -265,6 +270,7 @@ impl JunkRow for Row {
     }
     fn allows_permanent_delete(&self) -> bool {
         cfg!(windows)
+            && crate::trash_command::reviewed::can_delete_permanently(&self.row.candidate)
             && self.allows_reviewed_trash()
             && (self.rule() != "windows.user-temp" || self.allows_batch_review())
     }
