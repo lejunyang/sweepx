@@ -1,7 +1,8 @@
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -930,21 +931,17 @@ pub type RequestId = Id<RequestIdTag>;
 /// A scanner-issued identity that is unique within one `scan_id` and never derived from a display
 /// path. The identifier is intentionally scan-scoped: it binds records and aggregates produced by
 /// one traversal, but is not a durable cross-scan filesystem identity.
+///
+/// Every descendant row repeats the ids of its root, parent and ancestors, so clones share one
+/// allocation.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ScanEntryId(String);
+pub struct ScanEntryId(Arc<str>);
 
 impl ScanEntryId {
     const PREFIX: &'static str = "scan-entry:v1:";
 
     pub fn for_scan_ordinal(scan_id: &ScanId, ordinal: u128) -> Result<Self, ScanEntryIdError> {
-        if scan_id.is_empty() {
-            return Err(ScanEntryIdError::EmptyScanId);
-        }
-        if ordinal == 0 {
-            return Err(ScanEntryIdError::ZeroOrdinal);
-        }
-        let encoded_scan_id = URL_SAFE_NO_PAD.encode(scan_id.as_bytes());
-        Ok(Self(format!("{}{encoded_scan_id}:{ordinal}", Self::PREFIX)))
+        ScanEntryIds::new(scan_id)?.entry(ordinal)
     }
 
     pub fn as_str(&self) -> &str {
@@ -957,18 +954,26 @@ impl ScanEntryId {
     /// `directory_identity` back to the pending row produced earlier in the same scan. Callers
     /// must not use it to construct ids from display paths or other untrusted text.
     pub fn from_loaded(value: String) -> Self {
-        Self(value)
+        Self(value.into())
     }
 
     pub fn belongs_to(&self, scan_id: &ScanId) -> bool {
         if scan_id.is_empty() {
             return false;
         }
-        let encoded_scan_id = URL_SAFE_NO_PAD.encode(scan_id.as_bytes());
-        self.0
+        let Some((actual, _)) = self
+            .0
             .strip_prefix(Self::PREFIX)
             .and_then(|value| value.split_once(':'))
-            .is_some_and(|(actual, _)| actual == encoded_scan_id)
+        else {
+            return false;
+        };
+        // Every component of every checked locator asks this, and ordinary scan ids are short.
+        let mut buffer = [0u8; 128];
+        match URL_SAFE_NO_PAD.encode_slice(scan_id.as_bytes(), &mut buffer) {
+            Ok(length) => actual.as_bytes() == &buffer[..length],
+            Err(_) => actual == URL_SAFE_NO_PAD.encode(scan_id.as_bytes()),
+        }
     }
 
     fn validate(value: String) -> Result<Self, ScanEntryIdError> {
@@ -996,7 +1001,33 @@ impl ScanEntryId {
         if ordinal == DecimalU128::ZERO {
             return Err(ScanEntryIdError::ZeroOrdinal);
         }
-        Ok(Self(value))
+        Ok(Self(value.into()))
+    }
+}
+
+/// Issues the entry ids of one scan without encoding its scan id again for every entry.
+#[derive(Debug, Clone)]
+pub struct ScanEntryIds {
+    prefix: String,
+}
+
+impl ScanEntryIds {
+    pub fn new(scan_id: &ScanId) -> Result<Self, ScanEntryIdError> {
+        if scan_id.is_empty() {
+            return Err(ScanEntryIdError::EmptyScanId);
+        }
+        let encoded_scan_id = URL_SAFE_NO_PAD.encode(scan_id.as_bytes());
+        Ok(Self {
+            prefix: format!("{}{encoded_scan_id}:", ScanEntryId::PREFIX),
+        })
+    }
+
+    /// Id of the entry with this scan-local ordinal. Ordinals start at one.
+    pub fn entry(&self, ordinal: u128) -> Result<ScanEntryId, ScanEntryIdError> {
+        if ordinal == 0 {
+            return Err(ScanEntryIdError::ZeroOrdinal);
+        }
+        Ok(ScanEntryId(format!("{}{ordinal}", self.prefix).into()))
     }
 }
 
@@ -1154,8 +1185,64 @@ pub struct NativeLocatorEvidence {
     pub scan_root: NativePathComponent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scan_root_absolute_path: Option<NativeAbsolutePath>,
-    pub parent_reopen_recipe: Vec<NativePathComponent>,
+    #[schemars(with = "Vec<NativePathComponent>")]
+    pub parent_reopen_recipe: ReopenRecipe,
     pub entry: NativePathComponent,
+}
+
+/// Components from the scan root to an entry's direct parent, root first.
+///
+/// All children of one directory have the same recipe, and one deep tree repeats it for every
+/// row, so clones share the list. Changing a shared recipe copies it first. The serialized form
+/// is a plain list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ReopenRecipe(Arc<Vec<NativePathComponent>>);
+
+impl Deref for ReopenRecipe {
+    type Target = Vec<NativePathComponent>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for ReopenRecipe {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<NativePathComponent>> for ReopenRecipe {
+    fn from(components: Vec<NativePathComponent>) -> Self {
+        Self(Arc::new(components))
+    }
+}
+
+impl FromIterator<NativePathComponent> for ReopenRecipe {
+    fn from_iter<I: IntoIterator<Item = NativePathComponent>>(components: I) -> Self {
+        Vec::from_iter(components).into()
+    }
+}
+
+impl<'a> IntoIterator for &'a ReopenRecipe {
+    type Item = &'a NativePathComponent;
+    type IntoIter = std::slice::Iter<'a, NativePathComponent>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl Serialize for ReopenRecipe {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.as_ref().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ReopenRecipe {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::deserialize(deserializer).map(Self::from)
+    }
 }
 
 impl NativeLocatorEvidence {
@@ -1391,8 +1478,8 @@ impl ScannedEntry {
         }
         fn component(value: &NativePathComponent) -> usize {
             name(&value.native_basename)
-                .saturating_add(value.entry_id.0.capacity())
-                .saturating_add(value.parent_id.as_ref().map_or(0, |id| id.0.capacity()))
+                .saturating_add(value.entry_id.0.len())
+                .saturating_add(value.parent_id.as_ref().map_or(0, |id| id.0.len()))
                 .saturating_add(value.metadata_fingerprint.capacity())
         }
         let mut bytes = std::mem::size_of::<Self>()
@@ -1410,9 +1497,9 @@ impl ScannedEntry {
             );
         if let Some(identity) = &self.identity {
             bytes = bytes
-                .saturating_add(identity.entry_id.0.capacity())
-                .saturating_add(identity.scan_root_id.0.capacity())
-                .saturating_add(identity.parent_id.as_ref().map_or(0, |id| id.0.capacity()));
+                .saturating_add(identity.entry_id.0.len())
+                .saturating_add(identity.scan_root_id.0.len())
+                .saturating_add(identity.parent_id.as_ref().map_or(0, |id| id.0.len()));
         }
         if let Some(locator) = &self.native_locator {
             bytes = bytes
@@ -1824,7 +1911,7 @@ mod tests {
         let locator = NativeLocatorEvidence {
             scan_root: root.clone(),
             scan_root_absolute_path: Some(host_native_absolute_root()),
-            parent_reopen_recipe: vec![root, ancestor, parent],
+            parent_reopen_recipe: vec![root, ancestor, parent].into(),
             entry,
         };
         (scan_id, identity, locator)
@@ -1946,7 +2033,7 @@ mod tests {
         let locator = NativeLocatorEvidence {
             scan_root: root.clone(),
             scan_root_absolute_path: Some(absolute_root),
-            parent_reopen_recipe: vec![],
+            parent_reopen_recipe: vec![].into(),
             entry: root,
         };
 

@@ -290,10 +290,12 @@ impl DirectoryEntryRecord {
         file_name: NativeName,
     ) -> Result<Self, DirectoryEntryInvariantError> {
         let component = native_name_component(&file_name)?;
-        let record = Self {
-            path: parent_path.join(Path::new(&component)),
-            file_name,
-        };
+        let mut path = PathBuf::with_capacity(
+            parent_path.as_os_str().len() + std::path::MAIN_SEPARATOR_STR.len() + component.len(),
+        );
+        path.push(parent_path);
+        path.push(&component);
+        let record = Self { path, file_name };
         record.validate_for_parent(parent_path)?;
         Ok(record)
     }
@@ -306,6 +308,11 @@ impl DirectoryEntryRecord {
         &self,
         parent_path: &Path,
     ) -> Result<(), DirectoryEntryInvariantError> {
+        // Every layer repeats this check for every entry. Paths built from the same parent and
+        // name are identical byte for byte, so only a mismatch pays for the full comparison.
+        if is_direct_child_path(&self.path, parent_path, &self.file_name) {
+            return Ok(());
+        }
         let component = native_name_component(&self.file_name)?;
         let expected = parent_path.join(Path::new(&component));
         if self.path != expected {
@@ -327,6 +334,57 @@ impl DirectoryEntryRecord {
             .checked_add(name_bytes)?
             .checked_add(path_storage_bytes(&self.path)?)
     }
+}
+
+/// Whether `path` is exactly `parent`, one separator and one ordinary basename.
+///
+/// `false` proves nothing: an equivalent path can be spelled differently.
+#[cfg(unix)]
+fn is_direct_child_path(path: &Path, parent: &Path, name: &NativeName) -> bool {
+    let NativeName::UnixBytes(name) = name else {
+        return false;
+    };
+    if matches!(name.as_slice(), b"" | b"." | b"..") || name.iter().any(|&b| b == 0 || b == b'/') {
+        return false;
+    }
+    let parent = parent.as_os_str().as_bytes();
+    path.as_os_str()
+        .as_bytes()
+        .strip_prefix(parent)
+        .is_some_and(|rest| match rest.strip_prefix(b"/") {
+            Some(rest) if !parent.is_empty() && !parent.ends_with(b"/") => rest == name,
+            _ => parent.ends_with(b"/") && rest == name,
+        })
+}
+
+/// Whether `path` is exactly `parent`, one separator and one ordinary basename.
+///
+/// `false` proves nothing: an equivalent path can be spelled differently.
+#[cfg(windows)]
+fn is_direct_child_path(path: &Path, parent: &Path, name: &NativeName) -> bool {
+    const SEPARATOR: u16 = b'\\' as u16;
+    let NativeName::WindowsUtf16(name) = name else {
+        return false;
+    };
+    let dots = name.len() <= 2 && name.iter().all(|&unit| unit == u16::from(b'.'));
+    let reserved = [0, SEPARATOR, u16::from(b'/'), u16::from(b':')];
+    if dots || name.iter().any(|unit| reserved.contains(unit)) || !parent.has_root() {
+        return false;
+    }
+    let mut rest = path.as_os_str().encode_wide();
+    let mut last = 0;
+    for unit in parent.as_os_str().encode_wide() {
+        if rest.next() != Some(unit) {
+            return false;
+        }
+        last = unit;
+    }
+    (last == SEPARATOR || rest.next() == Some(SEPARATOR)) && rest.eq(name.iter().copied())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn is_direct_child_path(_path: &Path, _parent: &Path, _name: &NativeName) -> bool {
+    false
 }
 
 fn path_storage_bytes(path: &Path) -> Option<usize> {
@@ -1676,6 +1734,42 @@ mod tests {
 
         assert_eq!(record.path, PathBuf::from("/root/safe"));
         assert!(record.validate_for_parent(Path::new("/root")).is_ok());
+    }
+
+    #[test]
+    fn child_validation_accepts_every_spelling_the_joined_path_accepts() {
+        let parents = ["", "sub", "sub/deeper"].map(absolute_path);
+        for parent in &parents {
+            for name in ["safe", ".hidden", "...", "..x", " ", "\u{4e2d}"] {
+                let record =
+                    DirectoryEntryRecord::from_parent_and_name(parent, native_name(name)).unwrap();
+                assert_eq!(record.path, parent.join(name));
+                assert!(is_direct_child_path(
+                    &record.path,
+                    parent,
+                    &record.file_name
+                ));
+                record.validate_for_parent(parent).unwrap();
+                // A trailing separator on the parent is a different spelling of the same path.
+                record.validate_for_parent(&parent.join("")).unwrap();
+            }
+        }
+        for name in ["", ".", "..", "a/b"] {
+            let record = DirectoryEntryRecord {
+                path: parents[1].join(name),
+                file_name: native_name(name),
+            };
+            assert!(matches!(
+                record.validate_for_parent(&parents[1]),
+                Err(DirectoryEntryInvariantError::UnsafeNativeName)
+            ));
+        }
+        // A sibling whose name merely starts with the parent's name is not a child.
+        let sibling = DirectoryEntryRecord {
+            path: absolute_path("subsafe"),
+            file_name: native_name("safe"),
+        };
+        assert!(sibling.validate_for_parent(&parents[1]).is_err());
     }
 
     #[test]

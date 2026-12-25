@@ -4877,7 +4877,7 @@ mod tests {
         root.native_locator = Some(NativeLocatorEvidence {
             scan_root: root_component.clone(),
             scan_root_absolute_path: Some(native_absolute_path(&root.display_path)),
-            parent_reopen_recipe: Vec::new(),
+            parent_reopen_recipe: Vec::new().into(),
             entry: root_component,
         });
     }
@@ -7512,7 +7512,7 @@ mod tests {
         let child_component = native_component(&model.nodes[1].entry);
         if let Some(locator) = &mut model.nodes[1].entry.native_locator {
             locator.entry = child_component;
-            locator.parent_reopen_recipe = vec![locator.scan_root.clone()];
+            locator.parent_reopen_recipe = vec![locator.scan_root.clone()].into();
             locator.entry.entry_id = child_identity.entry_id.clone();
             locator.entry.parent_id = child_identity.parent_id.clone();
         }

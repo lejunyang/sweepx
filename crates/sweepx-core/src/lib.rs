@@ -1598,7 +1598,22 @@ fn scan_with_store_options<'a, S: SnapshotStore>(
         let events = {
             let mut events = events;
             if let Some(state_dir) = request.state_dir.as_deref() {
-                persist_scan_journal(state_dir, &snapshot, &mut events)?;
+                match persist_scan_journal(state_dir, &snapshot, &mut events) {
+                    Ok(()) => {}
+                    // The record only serves a later `status`. A finished scan whose record is
+                    // too large is still a finished scan, so say what was not saved instead of
+                    // discarding the result. Every other storage failure stays an error.
+                    Err(error) if is_journal_capacity_error(&error) => {
+                        output.warnings.push(protocol_error(
+                            SCAN_RECORD_TOO_LARGE,
+                            "state",
+                            SCAN_RECORD_TOO_LARGE,
+                            false,
+                            [],
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             } else if let Some(store) = store {
                 // In-memory callers retain the generic snapshot seam. Durable CLI
                 // scans always take the journal path above and never write legacy JSON.
@@ -3369,7 +3384,18 @@ fn append_human_protocol_messages(
     };
     let codes = messages
         .iter()
-        .map(|message| sanitize_terminal_text(&message.code))
+        .map(|message| match (locale, message.code.as_str()) {
+            (Locale::ZhCn, SCAN_RECORD_TOO_LARGE) => {
+                "结果太大，没有保存扫描记录，之后用 status 查不到这次扫描；上面的结果不受影响"
+                    .to_string()
+            }
+            (Locale::EnUs, SCAN_RECORD_TOO_LARGE) => {
+                "the result is too large to keep a scan record, so status cannot find this scan \
+                 later; the results above are not affected"
+                    .to_string()
+            }
+            (_, code) => sanitize_terminal_text(code),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     lines.push(format!("{label}: {codes}"));
@@ -4431,14 +4457,20 @@ fn load_snapshot_preferring_journal<S: SnapshotStore>(
             return load_snapshot(context, operation_id, store);
         };
         if let Some(journal) = durable.open_journal(&validated)? {
-            let snapshot = journal
-                .read_final_snapshot()
-                .map_err(StateError::from)?
-                .ok_or_else(|| {
+            let Some(snapshot) = journal.read_final_snapshot().map_err(StateError::from)? else {
+                // A stream is stored in one transaction. A journal without any event belongs to
+                // a scan whose record was never stored, which is missing rather than damaged.
+                let integrity = journal.verify_integrity().map_err(StateError::from)?;
+                if integrity.event_count == 0 {
+                    return Ok(None);
+                }
+                return Err(
                     StateError::from(sweepx_event_journal::JournalError::Corruption(
                         "terminal snapshot is missing",
                     ))
-                })?;
+                    .into(),
+                );
+            };
             let decoded: OperationSnapshot = serde_json::from_slice(snapshot.canonical_snapshot())?;
             if decoded.operation_id != validated.as_str() {
                 return Err(StateError::InvalidOperationId(operation_id.to_string()).into());
@@ -4449,6 +4481,13 @@ fn load_snapshot_preferring_journal<S: SnapshotStore>(
     #[cfg(not(target_os = "linux"))]
     let _ = state_dir;
     load_snapshot(context, operation_id, store)
+}
+
+const SCAN_RECORD_TOO_LARGE: &str = "state.scan_record_too_large";
+
+#[cfg(target_os = "linux")]
+fn is_journal_capacity_error(error: &CoreError) -> bool {
+    matches!(error, CoreError::State(StateError::EventJournal(error)) if error.is_capacity())
 }
 
 #[cfg(target_os = "linux")]
@@ -6469,6 +6508,53 @@ mod tests {
         )
         .unwrap();
         (context, store, scan)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_too_large_to_record_still_returns_its_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let root = temp.path().join("scan-root");
+        fs::create_dir(&root).unwrap();
+        // Long names make each stored event large enough to pass the limit with few files.
+        let suffix = "n".repeat(200);
+        for index in 0..4_000 {
+            fs::write(root.join(format!("{index:04}-{suffix}")), b"x").unwrap();
+        }
+        let context = CoreContext::new(LocaleResolution::new(
+            Locale::ZhCn,
+            sweepx_i18n::LocaleSource::Explicit,
+        ));
+        let store = DurableSnapshotStore::new(&state_dir).unwrap();
+        let scan = scan_with_store(
+            &context,
+            &ScanRequest {
+                roots: vec![root],
+                state_dir: Some(state_dir.clone()),
+            },
+            Some(&store),
+        )
+        .unwrap();
+
+        assert_eq!(scan.summary.entries.len(), 4_000);
+        assert!(
+            scan.output
+                .warnings
+                .iter()
+                .any(|warning| warning.code == SCAN_RECORD_TOO_LARGE)
+        );
+        // The record is missing, not damaged.
+        let status = status_with_store(
+            &context,
+            &StatusRequest {
+                operation_id: scan.snapshot.operation_id.clone(),
+                state_dir: Some(state_dir),
+            },
+            Some(&store),
+        )
+        .unwrap();
+        assert!(status.snapshot.is_none());
     }
 
     #[cfg(target_os = "linux")]

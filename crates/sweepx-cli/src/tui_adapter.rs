@@ -504,7 +504,7 @@ mod tui_detail_rescan_provider_tests {
                     NativeAbsolutePath::windows_utf16(r"C:\root".encode_utf16().collect::<Vec<_>>())
                 }
             }),
-            parent_reopen_recipe: Vec::new(),
+            parent_reopen_recipe: Vec::new().into(),
             entry: component,
         };
         let provider = tui_detail_rescan_provider(&ScanSummary {
