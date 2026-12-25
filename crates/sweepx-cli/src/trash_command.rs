@@ -12,6 +12,7 @@ use sweepx_model::IdentityEvidence;
 use sweepx_model::{NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
 
 pub(crate) mod progress;
+mod protected;
 pub(crate) mod reviewed;
 #[cfg(windows)]
 mod windows_recycle;
@@ -650,7 +651,7 @@ enum PathSafety {
 
 /// Classifies a path into the Trash safety tiers.
 fn classify_path_safety(path: &Path) -> PathSafety {
-    if is_protected_path(path) {
+    if protected::is_protected(path) {
         return PathSafety::Protected;
     }
     // Important directories are matched by exact identity, never as a tree: their ordinary
@@ -710,7 +711,11 @@ fn important_user_dirs(home: &Path) -> Vec<PathBuf> {
         "Music",
         ".ssh",
     ];
-    NAMES.iter().map(|name| home.join(name)).collect()
+    NAMES
+        .iter()
+        .map(|name| home.join(name))
+        .chain(protected::primary_user_folders())
+        .collect()
 }
 
 /// Exact-name directories treated as important/common on this platform.
@@ -738,95 +743,6 @@ fn same_path_identity(left: &Path, right: &Path) -> bool {
         (Ok(resolved_left), Ok(resolved_right)) => resolved_left == resolved_right,
         _ => left == right,
     }
-}
-
-/// Whether moving or removing `path` would take a user profile, primary user folder or Windows
-/// system root with it, because it is that directory or one of its ancestors.
-///
-/// A rule root can come from an environment variable such as `HF_HUB_CACHE`, so a matching rule
-/// alone does not prove that the directory is only a cache.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn holds_essential_root(path: &Path) -> bool {
-    const VARIABLES: &[&str] = &[
-        "HOME",
-        "USERPROFILE",
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PUBLIC",
-        "OneDrive",
-        "SystemRoot",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramData",
-    ];
-    let mut roots: Vec<PathBuf> = VARIABLES
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .collect();
-    if let Some(home) = user_home_for_safety() {
-        roots.extend(important_user_dirs(&home));
-    }
-    holds_any_root(path, &roots)
-}
-
-/// Compares resolved directories so case, short names and linked ancestors cannot hide a match.
-fn holds_any_root(path: &Path, roots: &[PathBuf]) -> bool {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    roots.iter().any(|root| {
-        root.starts_with(path)
-            || std::fs::canonicalize(root).is_ok_and(|root| root.starts_with(&resolved))
-    })
-}
-
-fn is_protected_path(path: &Path) -> bool {
-    if path.parent().is_none() {
-        return true;
-    }
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
-        && path == home
-    {
-        return true;
-    }
-    #[cfg(unix)]
-    let protected_exact: Vec<PathBuf> = ["/bin", "/home", "/tmp", "/var"]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect();
-    #[cfg(not(unix))]
-    let protected_exact: Vec<PathBuf> = Vec::new();
-    #[cfg(unix)]
-    let mut protected_trees: Vec<PathBuf> = [
-        "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/run", "/sbin", "/sys",
-        "/usr",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .collect();
-    #[cfg(not(unix))]
-    let mut protected_trees: Vec<PathBuf> = Vec::new();
-    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from) {
-        protected_trees.push(state_home.join("sweepx"));
-    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        protected_trees.push(home.join(".local/state/sweepx"));
-    }
-    // The desktop Trash is platform-specific: `~/.local/share/Trash` under the XDG layout, but
-    // `~/.Trash` on macOS. Trashing the Trash itself (or something already inside it) is refused.
-    #[cfg(not(target_os = "macos"))]
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from) {
-        protected_trees.push(data_home.join("Trash"));
-    } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        protected_trees.push(home.join(".local/share/Trash"));
-    }
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        protected_trees.push(home.join(".Trash"));
-    }
-    protected_exact.iter().any(|protected| path == protected)
-        || protected_trees
-            .iter()
-            .any(|protected| path.starts_with(protected))
 }
 
 pub(crate) fn confirm(path: &Path, locale: Locale) -> bool {
@@ -1198,30 +1114,6 @@ mod tests {
                 PathSafety::Protected
             );
         }
-    }
-
-    #[test]
-    fn essential_roots_cover_themselves_and_ancestors_but_not_contents() {
-        let owner = tempfile::tempdir().unwrap();
-        let profile = owner.path().join("Users").join("me");
-        let cache = profile.join("cache");
-        std::fs::create_dir_all(&cache).unwrap();
-        let roots = [profile.clone()];
-        assert!(holds_any_root(&profile, &roots));
-        assert!(holds_any_root(&owner.path().join("Users"), &roots));
-        assert!(!holds_any_root(&cache, &roots));
-        assert!(!holds_any_root(&owner.path().join("Users/other"), &roots));
-        #[cfg(unix)]
-        {
-            let alias = owner.path().join("alias");
-            std::os::unix::fs::symlink(owner.path().join("Users"), &alias).unwrap();
-            assert!(holds_any_root(&alias.join("me"), &roots));
-        }
-        let Some(home) = user_home_for_safety().filter(|home| home.is_absolute()) else {
-            return;
-        };
-        assert!(holds_essential_root(&home));
-        assert!(!holds_essential_root(&home.join("Downloads/old-build")));
     }
 
     #[test]
