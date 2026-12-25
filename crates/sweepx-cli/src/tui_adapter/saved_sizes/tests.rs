@@ -467,7 +467,7 @@ fn measure_a_whole_disk() {
         let summary = summary(&root);
         let started = std::time::Instant::now();
         let provider = tui_detail_rescan_provider(&summary);
-        let directory = store.path().join("sizes");
+        let directory = fs::canonicalize(store.path()).unwrap().join("sizes");
         let mut provider = provider;
         provider.live.as_mut().unwrap().saved = Some(Mutex::new(if cfg!(any(windows, target_os = "macos")) {
             SavedSizes::new(directory.clone())
