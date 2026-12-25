@@ -922,6 +922,7 @@ fn completed_directory_observations_match_each_independent_subtree_walk() {
             &CancellationToken::new(),
             |_| {},
             |size| sizes.push(size),
+            None,
         )
         .unwrap();
     assert_eq!(sizes.len(), directories.len());
@@ -962,6 +963,86 @@ fn completed_directory_observations_match_each_independent_subtree_walk() {
 }
 
 #[test]
+fn a_recorded_size_replaces_the_walk_below_it_and_keeps_every_total() {
+    let (_temp, root) = fixture();
+    for directory in ["same/deep", "changed/same"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    fs::write(root.join("same/a"), b"12345").unwrap();
+    fs::write(root.join("same/deep/b"), b"1234567").unwrap();
+    fs::write(root.join("changed/same/c"), b"123").unwrap();
+    let (scan_id, observed) = source(&root);
+    let scan = |unchanged: Option<super::UnchangedDirectories<'_>>| {
+        let mut sizes = Vec::new();
+        let result = DetailRescanner::new(HostPlatformScanner::new(), limits())
+            .rescan_logical_with_directory_observations(
+                request(&scan_id, &observed),
+                &mut DetailEntryIdAllocator::new(scan_id.clone()).unwrap(),
+                &CancellationToken::new(),
+                |_| {},
+                |size| sizes.push(size),
+                unchanged,
+            )
+            .unwrap();
+        (result, sizes)
+    };
+    let known = |value: &EvidenceValue<sweepx_model::DecimalU128>| match value {
+        EvidenceValue::Known { value } => value.0,
+        other => panic!("expected an exact value, found {other:?}"),
+    };
+    let (_, first) = scan(None);
+    // Depth and order alone describe the tree: everything below a directory precedes it.
+    assert_eq!(first.last().unwrap().depth, 0);
+    assert_eq!(first.iter().filter(|size| size.depth == 1).count(), 2);
+    assert_eq!(first.iter().filter(|size| size.depth == 2).count(), 2);
+
+    fs::write(root.join("changed/new"), b"1234567890").unwrap();
+    // A record is trusted, so a change it does not know about shows that nothing was read there.
+    fs::write(root.join("same/deep/unseen"), [0; 1000]).unwrap();
+    let walked: Vec<_> = [root.clone(), root.join("changed")]
+        .iter()
+        .map(|path| source(path).1.identity.unwrap().platform_file_identity)
+        .collect();
+    let unchanged = |identity: &ScanObjectIdentity| {
+        let file = &identity.platform_file_identity;
+        let size = first
+            .iter()
+            .find(|size| &size.identity.platform_file_identity == file)?;
+        (!walked.contains(file)).then(|| super::RecordedDirectorySize {
+            logical_bytes: known(&size.aggregate.apparent_logical_bytes),
+            direct_children: known(&size.aggregate.direct_child_count),
+            entries: known(&size.aggregate.recursive_entry_count),
+        })
+    };
+    let (result, second) = scan(Some(&unchanged));
+    assert_eq!(
+        known(&result.aggregate.apparent_logical_bytes),
+        5 + 7 + 3 + 10
+    );
+    // same, same/a, same/deep, same/deep/b, changed, changed/same, changed/same/c, changed/new
+    assert_eq!(known(&result.aggregate.recursive_entry_count), 8);
+    assert_eq!(known(&result.aggregate.direct_child_count), 2);
+    assert!(result.aggregate.coverage.complete);
+    assert!(matches!(
+        result.aggregate.coverage.provenance,
+        sweepx_model::FieldProvenance::DerivedFromCurrent { .. }
+    ));
+    let mut rows: Vec<_> = result
+        .rows
+        .iter()
+        .map(|row| known(&row.logical_bytes))
+        .collect();
+    rows.sort_unstable();
+    assert_eq!(rows, [12, 13]);
+    let mut seen: Vec<_> = second
+        .iter()
+        .map(|size| (size.depth, size.recorded))
+        .collect();
+    seen.sort_unstable();
+    assert_eq!(seen, [(0, false), (1, false), (1, true), (2, true)]);
+}
+
+#[test]
 fn active_nested_progress_includes_unfinished_descendants_without_double_counting() {
     let (_temp, root) = fixture();
     fs::create_dir_all(root.join("child/deep")).unwrap();
@@ -985,6 +1066,7 @@ fn active_nested_progress_includes_unfinished_descendants_without_double_countin
             &CancellationToken::new(),
             |progress| updates.push(progress),
             |_| {},
+            None,
         )
         .unwrap();
     let intermediate = updates.iter().find(|progress| {
@@ -1048,6 +1130,7 @@ fn final_directory_observation_cancellation_never_publishes_success() {
                     cancel.cancel();
                 }
             },
+            None,
         );
     assert_eq!(result, Err(DetailRescanError::Cancelled));
 }
@@ -1081,6 +1164,7 @@ fn nested_size_snapshot_inventory_matches_direct_listing_across_excluded_childre
                 &CancellationToken::new(),
                 |_| {},
                 |size| sizes.push(size),
+                None,
             )
             .unwrap();
         let child = detail
@@ -1560,6 +1644,7 @@ fn all_detail_modes_share_two_volume_admission_and_alias_deduplication() {
             &cancel,
             |_| {},
             |o| observations.push(o),
+            None,
         )
         .unwrap();
     assert_eq!(

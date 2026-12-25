@@ -69,8 +69,8 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     .areas(frame.area());
     frame.render_widget(
         Paragraph::new(model.text(
-            "扫描范围 · ↑↓ 选择位置 · Enter 重新检查该位置 · i 原因详情 · Esc 返回",
-            "Scan coverage · ↑↓ Select location · Enter Recheck location · i Reasons · Esc Back",
+            "检查过哪些位置 · ↑↓ 移动 · Enter 重新检查这个位置 · i 看原因 · Esc 返回",
+            "Checked places · ↑↓ Move · Enter Check this place again · i Reasons · Esc Back",
         ))
         .wrap(Wrap { trim: true }),
         header,

@@ -320,18 +320,27 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                 "Permanently delete selected directories",
             )
         } else {
-            model.text("确认清理所选目录", "Confirm selected directory cleanup")
+            model.text("移到回收站", "Move to Trash")
         },
         view.keys.len(),
         model.text("个目录", "directories"),
-        model.text("已统计大小", "Observed size"),
+        model.text("大小", "Size"),
         crate::byte_value_label_with_unit(&preview.bytes, model.unit),
         if preview.permanent {
             model.text("不会进入回收站。所选目录内全部内容将直接删除；中途取消或失败也无法撤销已删除的部分。", "Bypasses Trash. All selected contents are irreversibly deleted; cancellation or failure cannot restore completed removals.")
         } else {
-            model.text("目录内所有内容都会移入回收站，包括源码、模型或其他未被识别为垃圾的数据。", "All directory contents will move to Trash, including source, models or other data not classified as junk.")
+            model.text("目录里的所有东西都会移走，包括你自己放进去的文件。空间要等清空回收站后才会腾出来。", "Everything inside will move to Trash, including files you put there yourself. Space is freed only after the Trash is emptied.")
         },
-        if preview.incomplete {
+        if !preview.permanent {
+            if preview.incomplete {
+                model.text("有些内容没读到，实际会比显示的大。先确认没有程序在用这些目录。", "Some contents could not be read, so the real size is larger. First make sure no program is using these directories.")
+            } else {
+                model.text(
+                    "先确认没有程序在用这些目录。",
+                    "First make sure no program is using these directories.",
+                )
+            }
+        } else if preview.incomplete {
             model.text("部分内容未读完；大小不是完整总量。确认相关任务已停止，且整个目录无需保留。", "Some contents were not read; size is incomplete. Confirm related tasks are stopped and the entire directory is no longer needed.")
         } else {
             model.text("确认相关任务已停止，且整个目录无需保留。逻辑大小不代表实际释放空间。", "Confirm related tasks are stopped and the entire directory is no longer needed. Logical size is not space freed.")
@@ -352,15 +361,15 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         {
             model
                 .text(
-                    "Enter 确认回收 · p 改为直接删除 · Esc 取消",
-                    "Enter confirms Trash · p Direct delete · Esc cancels",
+                    "Enter 移到回收站 · p 改为直接删除 · Esc 返回",
+                    "Enter Move to Trash · p Direct delete · Esc Back",
                 )
                 .into()
         } else {
             model
                 .text(
-                    "Enter 确认回收 · Esc 取消 · 不自动转为直接删除",
-                    "Enter confirms Trash · Esc cancels · No permanent fallback",
+                    "Enter 移到回收站 · Esc 返回",
+                    "Enter Move to Trash · Esc Back",
                 )
                 .into()
         },
@@ -377,7 +386,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                     .title(if preview.permanent {
                         model.text("确认直接删除", "Confirm permanent deletion")
                     } else {
-                        model.text("清理确认", "Confirm cleanup")
+                        model.text("清理前确认", "Confirm the cleanup")
                     }),
             ),
         frame.area(),
@@ -577,8 +586,8 @@ mod tests {
         assert!(screen.contains("/native/only-confirmed-target"));
         assert!(!screen.contains("/display-only-label"));
         assert!(screen.contains("17 B"));
-        assert!(screen.contains("All directory contents will move to Trash"));
-        assert!(screen.contains("Some contents were not read"));
+        assert!(screen.contains("Everything inside will move to Trash"));
+        assert!(screen.contains("Some contents could not be read"));
         assert_eq!(provider.confirmed, 0);
         model.review_key(key(KeyCode::Enter), &mut provider);
         assert_eq!(provider.confirmed, 1);
