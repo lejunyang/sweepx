@@ -38,9 +38,10 @@ pub use inventory::DirectChildObservation;
 ))]
 mod traversal_tests;
 
+use super::directory_states::EvidenceAccumulator;
 use super::{
-    EvidenceAccumulator, ORDINARY_SCAN_MAX_ORDINAL, complete_coverage, native_locator_evidence,
-    native_path_component, scan_object_identity, scanned_entry_from_metadata,
+    ORDINARY_SCAN_MAX_ORDINAL, complete_coverage, native_locator_evidence, native_path_component,
+    scan_object_identity, scanned_entry_from_metadata,
 };
 
 pub const DETAIL_SCAN_MIN_ORDINAL: u128 = ORDINARY_SCAN_MAX_ORDINAL + 1;

@@ -1,5 +1,6 @@
 mod acceleration;
 mod detail_rescan;
+mod directory_states;
 mod locator_reader;
 mod volume_scope;
 
@@ -27,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 
+use directory_states::{ChildTotals, DirectoryState, DirectoryStates, StateId};
 use sweepx_model::{
     ArithmeticState, Coverage, CoverageState, DecimalU128, DirectoryAggregate, EvidenceValue,
     FieldProvenance, FilesystemObjectDomainIdentity, IdentityEvidence, NativeAbsolutePath,
@@ -35,8 +37,8 @@ use sweepx_model::{
 };
 use sweepx_platform::{
     BoundaryKind, BoundaryRecord, CancellationToken, DirectoryHandleAdmission, DirectoryReadLimits,
-    EntryKind, EntryMetadata, HardLinkKey, PlatformError, PlatformScanner, RootAdmission,
-    ScanResourceLimits, ScanRoot, WalkEntry, inspect_bound_child_with_directory_admission,
+    EntryKind, EntryMetadata, PlatformError, PlatformScanner, RootAdmission, ScanResourceLimits,
+    ScanRoot, WalkEntry, inspect_bound_child_with_directory_admission,
     inspect_bound_child_with_expected_directory, known_count, known_u128, lower_bound_u128,
     unknown_u128,
 };
@@ -1418,6 +1420,10 @@ pub struct Scanner<P> {
 #[derive(Debug)]
 struct FrontierDirectory<D> {
     path: PathBuf,
+    /// Running totals of this directory.
+    state: StateId,
+    /// Distance from the scan root, so scheduling never re-counts path components.
+    depth: usize,
     handle: D,
     identity: ScanObjectIdentity,
     native_component: NativePathComponent,
@@ -1487,7 +1493,7 @@ fn take_frontier_directory<D>(
                 } else {
                     return None;
                 };
-                Some(((relation, current.path.components().count(), index), index))
+                Some(((relation, current.depth, index), index))
             })
             .max_by_key(|(score, _)| *score)
             .map(|(_, index)| index)
@@ -1499,7 +1505,7 @@ fn take_frontier_directory<D>(
         None => frontier
             .iter()
             .enumerate()
-            .max_by_key(|(index, current)| (current.path.components().count(), *index))
+            .max_by_key(|(index, current)| (current.depth, *index))
             .map(|(index, _)| index)
             .and_then(|index| frontier.remove(index)),
     }
@@ -2412,8 +2418,21 @@ where
             }
         }
 
+        let mut directory_states = DirectoryStates::default();
+        let mut root_state = DirectoryState::new(
+            root_metadata.path.clone(),
+            None,
+            root_identity.entry_id.clone(),
+        );
+        if subtree_scope.is_some_and(|scope| !scope.selected(&root_metadata.path)) {
+            root_state
+                .incomplete_reasons
+                .insert(ReasonCode::IncompleteStreamCoverage);
+        }
         let mut frontier = VecDeque::from([FrontierDirectory {
             path: root_metadata.path.clone(),
+            state: directory_states.insert(root_state),
+            depth: 0,
             handle: directory,
             identity: root_identity.clone(),
             native_component: native_path_component(&root_identity, &root_metadata),
@@ -2425,18 +2444,6 @@ where
         }]);
         let mut active_frontier_entries = 1usize;
         let mut visited_directories = 0usize;
-        let mut directory_states = BTreeMap::<PathBuf, DirectoryState>::new();
-        directory_states.insert(
-            root_metadata.path.clone(),
-            DirectoryState::new(root_identity.entry_id.clone()),
-        );
-        if subtree_scope.is_some_and(|scope| !scope.selected(&root_metadata.path)) {
-            directory_states
-                .get_mut(&root_metadata.path)
-                .expect("root state retained")
-                .incomplete_reasons
-                .insert(ReasonCode::IncompleteStreamCoverage);
-        }
 
         let worker_count = self.options.max_workers.min(MAX_SCANNER_WORKERS);
         // A worker owns one retained handle for the whole enumerate-and-inspect batch. It cannot
@@ -2503,20 +2510,17 @@ where
                 // At most `worker_count` tickets are in flight, so this reorder buffer and both
                 // sync channels have a common, explicit bound.
                 let mut ready = BTreeMap::<u128, DirectoryTaskResult<P::DirectoryHandle>>::new();
-                let mut ticket_paths = BTreeMap::<u128, PathBuf>::new();
+                let mut in_flight = BTreeMap::<u128, (PathBuf, StateId)>::new();
                 let mut scheduled = VecDeque::<ScheduledDirectory<P::DirectoryHandle>>::new();
 
                 loop {
                     if cancel.is_cancelled() && next_commit_ticket == next_dispatch_ticket {
-                        let path = ticket_paths
+                        let path = in_flight
                             .get(&next_commit_ticket)
-                            .cloned()
+                            .map(|(path, _)| path.clone())
                             .or_else(|| frontier.front().map(|current| current.path.clone()))
                             .unwrap_or_else(|| root_path.clone());
-                        mark_all_open_incomplete(
-                            &mut directory_states,
-                            ReasonCode::IncompleteStreamCoverage,
-                        );
+                        directory_states.mark_all_incomplete(&ReasonCode::IncompleteStreamCoverage);
                         sink.push_progress(&root_path, ProgressEvent::Cancelled { path })?;
                         break;
                     }
@@ -2605,7 +2609,7 @@ where
                                     "directory scheduler ticket space exhausted".to_string(),
                                 )
                             })?;
-                        ticket_paths.insert(ticket, current.path.clone());
+                        in_flight.insert(ticket, (current.path.clone(), current.state));
 
                         if !current.started {
                             visited_directories =
@@ -2670,7 +2674,9 @@ where
                         outcome,
                         ..
                     } = result;
-                    ticket_paths.remove(&next_commit_ticket);
+                    let (_, state_id) = in_flight
+                        .remove(&next_commit_ticket)
+                        .expect("committed ticket was dispatched");
                     next_commit_ticket = next_commit_ticket.checked_add(1).ok_or_else(|| {
                         PlatformError::ResourceLimit(
                             "directory scheduler ticket space exhausted".to_string(),
@@ -2696,43 +2702,33 @@ where
                                 reason: ReasonCode::ResourceLimit,
                                 detail: "visited directory limit exceeded".to_string(),
                             };
-                            note_boundary(
-                                &mut directory_states,
-                                &boundary.path,
-                                boundary.reason.clone(),
-                            );
+                            directory_states.note_gap(state_id, &boundary.reason);
                             sink.push_progress(
                                 &root_path,
                                 ProgressEvent::ResourceLimit { path: path.clone() },
                             )?;
                             sink.push_boundary(&root_path, boundary)?;
                             if sink
-                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                                .streams_directory_coverage_for(directory_states.entry_id(state_id))
                             {
-                                finish_subtree_batch(
+                                directory_states.finish_subtree(
                                     &root_path,
-                                    &path,
+                                    state_id,
                                     &self.options.scan_id,
-                                    &mut directory_states,
                                     sink,
                                 )?;
                             }
                             continue;
                         }
                         DirectoryTaskOutcome::Cancelled { path } => {
-                            mark_all_open_incomplete(
-                                &mut directory_states,
-                                ReasonCode::IncompleteStreamCoverage,
-                            );
+                            directory_states
+                                .mark_all_incomplete(&ReasonCode::IncompleteStreamCoverage);
                             sink.push_progress(&root_path, ProgressEvent::Cancelled { path })?;
                             break;
                         }
                         DirectoryTaskOutcome::EnumerationIo { path } => {
-                            note_boundary(
-                                &mut directory_states,
-                                &path,
-                                ReasonCode::IncompleteStreamCoverage,
-                            );
+                            directory_states
+                                .note_gap(state_id, &ReasonCode::IncompleteStreamCoverage);
                             sink.push_progress(
                                 &root_path,
                                 ProgressEvent::Error {
@@ -2741,20 +2737,19 @@ where
                                 },
                             )?;
                             if sink
-                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                                .streams_directory_coverage_for(directory_states.entry_id(state_id))
                             {
-                                finish_subtree_batch(
+                                directory_states.finish_subtree(
                                     &root_path,
-                                    &path,
+                                    state_id,
                                     &self.options.scan_id,
-                                    &mut directory_states,
                                     sink,
                                 )?;
                             }
                             continue;
                         }
                         DirectoryTaskOutcome::EnumerationResourceLimit { path, detail } => {
-                            note_boundary(&mut directory_states, &path, ReasonCode::ResourceLimit);
+                            directory_states.note_gap(state_id, &ReasonCode::ResourceLimit);
                             sink.push_progress(
                                 &root_path,
                                 ProgressEvent::ResourceLimit { path: path.clone() },
@@ -2769,13 +2764,12 @@ where
                                 },
                             )?;
                             if sink
-                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                                .streams_directory_coverage_for(directory_states.entry_id(state_id))
                             {
-                                finish_subtree_batch(
+                                directory_states.finish_subtree(
                                     &root_path,
-                                    &path,
+                                    state_id,
                                     &self.options.scan_id,
-                                    &mut directory_states,
                                     sink,
                                 )?;
                             }
@@ -2804,6 +2798,7 @@ where
                         active_frontier_entries += 1;
                     }
 
+                    let mut children = ChildTotals::default();
                     for walk in inspected {
                         let entry_id =
                             allocate_scan_entry_id(&self.options.scan_id, next_entry_ordinal)?;
@@ -2836,11 +2831,7 @@ where
                                             Err(error) => return Err(error.into_platform_error(&path).into()),
                                             _ => return Err(PlatformError::Unsupported("volume admission changed directory kind".into()).into()),
                                         };
-                                        note_boundary(
-                                            &mut directory_states,
-                                            &boundary.path,
-                                            boundary.reason.clone(),
-                                        );
+                                        directory_states.note_child_gap(state_id, &boundary.reason);
                                         sink.push_progress(
                                             &root_path,
                                             ProgressEvent::Boundary {
@@ -2892,11 +2883,7 @@ where
                                         reason: ReasonCode::ResourceLimit,
                                         detail: "retained aggregate limit exceeded".to_string(),
                                     };
-                                    note_boundary(
-                                        &mut directory_states,
-                                        &metadata.path,
-                                        boundary.reason.clone(),
-                                    );
+                                    directory_states.note_child_gap(state_id, &boundary.reason);
                                     sink.push_progress(
                                         &root_path,
                                         ProgressEvent::Boundary {
@@ -2941,7 +2928,7 @@ where
                                         kind: ObjectType::Directory,
                                     },
                                 )?;
-                                propagate_directory_entry(&mut directory_states, &metadata.path);
+                                children.add_directory();
                                 sink.push_entry(&root_path, scanned)?;
                                 if !descend {
                                     continue;
@@ -2956,26 +2943,29 @@ where
                                         monitor,
                                     );
                                 }
-                                directory_states
-                                    .entry(metadata.path.clone())
-                                    .or_insert_with(|| DirectoryState::new(entry_id.clone()));
+                                let mut child_state = DirectoryState::new(
+                                    metadata.path.clone(),
+                                    Some(state_id),
+                                    entry_id.clone(),
+                                );
                                 if subtree_scope
                                     .is_some_and(|scope| !scope.selected(&metadata.path))
                                 {
-                                    directory_states
-                                        .get_mut(&metadata.path)
-                                        .expect("child state retained")
+                                    child_state
                                         .incomplete_reasons
                                         .insert(ReasonCode::IncompleteStreamCoverage);
                                 }
+                                let child_state = directory_states.insert(child_state);
                                 if sink.accepts_closed_subtrees() {
                                     directory_states
-                                        .get_mut(&path)
+                                        .get_mut(state_id)
                                         .expect("parent state retained")
                                         .open_subtrees += 1;
                                 }
                                 frontier.push_back(FrontierDirectory {
                                     path: metadata.path.clone(),
+                                    state: child_state,
+                                    depth: current.depth + 1,
                                     handle: opened.handle,
                                     identity,
                                     native_component,
@@ -2997,11 +2987,7 @@ where
                                         kind: ObjectType::File,
                                     },
                                 )?;
-                                propagate_cached_file(
-                                    &mut directory_states,
-                                    &cached.path,
-                                    cached.logical_bytes,
-                                );
+                                children.add_length_only(cached.logical_bytes);
                                 sink.note_cached_file(&current.identity.entry_id, &cached);
                             }
                             WalkEntry::File(metadata) => {
@@ -3038,17 +3024,11 @@ where
                                     // The ranking keeps only bounded native file rows. Directory
                                     // totals need logical lengths, not a whole-tree hard-link set;
                                     // unique/allocation totals stay unknown in this projection.
-                                    propagate_cached_file(
-                                        &mut directory_states,
-                                        &metadata.path,
+                                    children.add_length_only(
                                         extract_known_u128(&metadata.logical_bytes).unwrap_or(0),
                                     );
                                 } else {
-                                    propagate_file_entry(
-                                        &mut directory_states,
-                                        &metadata.path,
-                                        &metadata,
-                                    );
+                                    children.add_file(&metadata);
                                 }
                                 sink.push_entry(&root_path, scanned)?;
                             }
@@ -3103,11 +3083,7 @@ where
                                 )?;
                             }
                             WalkEntry::Boundary(boundary) => {
-                                note_boundary(
-                                    &mut directory_states,
-                                    &boundary.path,
-                                    boundary.reason.clone(),
-                                );
+                                directory_states.note_child_gap(state_id, &boundary.reason);
                                 sink.push_progress(
                                     &root_path,
                                     ProgressEvent::Boundary {
@@ -3118,11 +3094,7 @@ where
                                 sink.push_boundary(&root_path, boundary)?;
                             }
                             WalkEntry::Error(error) => {
-                                note_boundary(
-                                    &mut directory_states,
-                                    &error.path,
-                                    error.reason.clone(),
-                                );
+                                directory_states.note_child_gap(state_id, &error.reason);
                                 sink.push_progress(
                                     &root_path,
                                     ProgressEvent::Error {
@@ -3171,14 +3143,13 @@ where
                             }
                         }
                     }
+                    directory_states.add_children(state_id, &children);
                     let cancelled_during_inspection = match terminal {
                         Some(InspectionTerminal::Cancelled {
                             path: cancelled_path,
                         }) => {
-                            mark_all_open_incomplete(
-                                &mut directory_states,
-                                ReasonCode::IncompleteStreamCoverage,
-                            );
+                            directory_states
+                                .mark_all_incomplete(&ReasonCode::IncompleteStreamCoverage);
                             sink.push_progress(
                                 &root_path,
                                 ProgressEvent::Cancelled {
@@ -3200,7 +3171,7 @@ where
                         break;
                     }
                     if directory_limit_blocks_continuation {
-                        note_boundary(&mut directory_states, &path, ReasonCode::ResourceLimit);
+                        directory_states.note_gap(state_id, &ReasonCode::ResourceLimit);
                         sink.push_progress(
                             &root_path,
                             ProgressEvent::ResourceLimit { path: path.clone() },
@@ -3220,7 +3191,7 @@ where
                         frontier.push_back(current);
                     }
                     if sink.wants_directory_progress()
-                        && let Some(state) = directory_states.get(&path)
+                        && let Some(state) = directory_states.get(state_id)
                     {
                         // Only committed batches reach consumers. Outstanding worker results
                         // and unvisited descendants make every interim total a lower bound.
@@ -3232,23 +3203,18 @@ where
                     if sink.accepts_closed_subtrees()
                         && !continuation_reserved
                         && ((end_of_directory && !directory_limit_blocks_continuation)
-                            || sink
-                                .streams_directory_coverage_for(&directory_states[&path].entry_id))
+                            || sink.streams_directory_coverage_for(
+                                directory_states.entry_id(state_id),
+                            ))
                         && !cancel.is_cancelled()
                     {
                         if end_of_directory && !directory_limit_blocks_continuation {
-                            sink.note_directory_enumerated(
-                                &directory_states
-                                    .get(&path)
-                                    .expect("enumerated state retained")
-                                    .entry_id,
-                            );
+                            sink.note_directory_enumerated(directory_states.entry_id(state_id));
                         }
-                        finish_subtree_batch(
+                        directory_states.finish_subtree(
                             &root_path,
-                            &path,
+                            state_id,
                             &self.options.scan_id,
-                            &mut directory_states,
                             sink,
                         )?;
                     }
@@ -3276,18 +3242,17 @@ where
             // Live consumers already received each boundary. Preserve the native walk's coverage
             // separately while keeping stored summaries and reuse indexes conservative. Normal
             // scans reuse the final aggregate below, avoiding a second aggregate computation.
-            for (path, state) in &directory_states {
+            for (path, state) in directory_states.iter() {
                 sink.note_native_directory_coverage(
                     path,
                     &state.aggregate(&self.options.scan_id, true).coverage,
                 );
             }
-            mark_all_open_incomplete(&mut directory_states, ReasonCode::ResourceLimit);
+            directory_states.mark_all_incomplete(&ReasonCode::ResourceLimit);
         }
 
-        let mut aggregates: Vec<(PathBuf, DirectoryAggregate)> = directory_states
-            .into_iter()
-            .map(|(path, state)| (path, state.into_aggregate(&self.options.scan_id)))
+        let mut aggregates: Vec<_> = directory_states
+            .into_aggregates(&self.options.scan_id)
             .collect();
         aggregates.sort_by(|(_, left), (_, right)| {
             left.directory_identity.cmp(&right.directory_identity)
@@ -3302,239 +3267,6 @@ where
             sink.push_aggregate(&root_path, aggregate)?;
         }
         Ok(())
-    }
-}
-
-/// Closes admitted subtrees on the sequencer after their final committed batch. File bytes
-/// have already been folded into every open ancestor, so removing a closed state loses no
-/// accounting. Marker-dependent consumers wait for parent markers and keep failed streams
-/// until root-end lower bounds. Independent file consumers can close terminal gaps immediately.
-/// The short-lived waiting-path list is bounded by the admitted state count.
-fn finish_subtree_batch(
-    root: &Path,
-    path: &Path,
-    scan_id: &ScanId,
-    states: &mut BTreeMap<PathBuf, DirectoryState>,
-    sink: &mut dyn ScanSink,
-) -> Result<(), ScanError> {
-    if sink.streams_directory_coverage() {
-        return finish_independent_subtree(root, path, scan_id, states, sink);
-    }
-    states
-        .get_mut(path)
-        .expect("enumerated state retained")
-        .enumeration_finished = true;
-    let waiting: Vec<_> = states
-        .range(path.to_path_buf()..)
-        .take_while(|(child, _)| child.starts_with(path))
-        .filter(|(child, state)| {
-            child.parent() == Some(path)
-                && state.subtree_closed
-                && state.incomplete_reasons.is_empty()
-        })
-        .map(|(child, _)| child.clone())
-        .collect();
-    for child in waiting {
-        emit_closed_subtree(root, &child, scan_id, states, sink)?;
-    }
-    let mut current = path.to_path_buf();
-    while let Some(state) = states.get_mut(&current) {
-        if state.subtree_closed || !state.enumeration_finished || state.open_subtrees != 0 {
-            break;
-        }
-        state.subtree_closed = true;
-        let complete = state.incomplete_reasons.is_empty();
-        let parent = current
-            .parent()
-            .filter(|parent| states.contains_key(*parent))
-            .map(Path::to_path_buf);
-        let parent_enumerated = if let Some(parent) = &parent {
-            let state = states.get_mut(parent).expect("parent retained");
-            state.open_subtrees = state.open_subtrees.checked_sub(1).ok_or_else(|| {
-                PlatformError::Unsupported("closed subtree accounting underflow".into())
-            })?;
-            state.enumeration_finished
-        } else {
-            true
-        };
-        let independent = states
-            .get(&current)
-            .is_some_and(|state| sink.streams_directory_coverage_for(&state.entry_id));
-        if independent || (complete && parent_enumerated) {
-            emit_closed_subtree(root, &current, scan_id, states, sink)?;
-        }
-        let Some(parent) = parent else {
-            break;
-        };
-        current = parent;
-    }
-    Ok(())
-}
-
-// File-only consumers do not depend on a parent's complete sibling-marker set. Release each
-// terminal subtree, even one with a gap, after all admitted children finish. Its observations
-// and failure reasons already reached every ancestor. Keeping failed or sibling-waiting states
-// would turn a wide directory into another unbounded retained inventory.
-fn finish_independent_subtree(
-    root: &Path,
-    path: &Path,
-    scan_id: &ScanId,
-    states: &mut BTreeMap<PathBuf, DirectoryState>,
-    sink: &mut dyn ScanSink,
-) -> Result<(), ScanError> {
-    states
-        .get_mut(path)
-        .expect("terminal state retained")
-        .enumeration_finished = true;
-    let mut current = path.to_path_buf();
-    while let Some(state) = states.get(&current) {
-        if !state.enumeration_finished || state.open_subtrees != 0 {
-            break;
-        }
-        let parent = current
-            .parent()
-            .filter(|parent| states.contains_key(*parent))
-            .map(Path::to_path_buf);
-        emit_closed_subtree(root, &current, scan_id, states, sink)?;
-        let Some(parent) = parent else {
-            break;
-        };
-        let state = states.get_mut(&parent).expect("parent state retained");
-        state.open_subtrees = state.open_subtrees.checked_sub(1).ok_or_else(|| {
-            PlatformError::Unsupported("closed subtree accounting underflow".into())
-        })?;
-        current = parent;
-    }
-    Ok(())
-}
-
-fn emit_closed_subtree(
-    root: &Path,
-    path: &Path,
-    scan_id: &ScanId,
-    states: &mut BTreeMap<PathBuf, DirectoryState>,
-    sink: &mut dyn ScanSink,
-) -> Result<(), ScanError> {
-    let state = states.remove(path).expect("closed subtree retained");
-    let aggregate = state.into_aggregate(scan_id);
-    sink.note_native_directory_coverage(path, &aggregate.coverage);
-    sink.note_directory_coverage(path, &aggregate.coverage);
-    sink.push_aggregate(root, aggregate)
-}
-
-#[derive(Debug, Clone)]
-struct DirectoryState {
-    entry_id: ScanEntryId,
-    direct_child_count: u128,
-    recursive_entry_count: u128,
-    apparent_logical_bytes: u128,
-    unique_logical_bytes: Option<u128>,
-    allocated_bytes: EvidenceAccumulator,
-    reclaimable_bytes: EvidenceAccumulator,
-    incomplete_reasons: BTreeSet<ReasonCode>,
-    counted_hard_links: BTreeSet<HardLinkKey>,
-    // Only used by sinks accepting completed subtrees. No child paths or hard-link sets are
-    // copied into the closure tracker. A parent closes after all admitted children close.
-    enumeration_finished: bool,
-    open_subtrees: usize,
-    subtree_closed: bool,
-}
-
-impl DirectoryState {
-    fn new(entry_id: ScanEntryId) -> Self {
-        Self {
-            entry_id,
-            direct_child_count: 0,
-            recursive_entry_count: 0,
-            apparent_logical_bytes: 0,
-            unique_logical_bytes: Some(0),
-            allocated_bytes: EvidenceAccumulator::known_zero(),
-            reclaimable_bytes: EvidenceAccumulator::known_zero(),
-            incomplete_reasons: BTreeSet::new(),
-            counted_hard_links: BTreeSet::new(),
-            enumeration_finished: false,
-            open_subtrees: 0,
-            subtree_closed: false,
-        }
-    }
-
-    fn note_direct_child(&mut self) {
-        self.direct_child_count += 1;
-    }
-
-    fn note_recursive_entry(&mut self) {
-        self.recursive_entry_count += 1;
-    }
-
-    fn into_aggregate(self, scan_id: &ScanId) -> DirectoryAggregate {
-        self.aggregate(scan_id, true)
-    }
-
-    /// Borrows the small scalar state without cloning the retained hard-link identity set.
-    /// A progress snapshot deliberately leaves recursive coverage incomplete.
-    fn aggregate(&self, scan_id: &ScanId, final_observation: bool) -> DirectoryAggregate {
-        let complete = final_observation && self.incomplete_reasons.is_empty();
-        let mut reasons: Vec<_> = self.incomplete_reasons.iter().cloned().collect();
-        if !final_observation && !reasons.contains(&ReasonCode::IncompleteStreamCoverage) {
-            reasons.push(ReasonCode::IncompleteStreamCoverage);
-        }
-        let apparent = if complete {
-            known_u128(self.apparent_logical_bytes)
-        } else {
-            lower_bound_u128(
-                self.apparent_logical_bytes,
-                ReasonCode::IncompleteStreamCoverage,
-            )
-        };
-        let unique = match self.unique_logical_bytes {
-            Some(value) if complete => known_u128(value),
-            Some(value) => lower_bound_u128(value, ReasonCode::IncompleteStreamCoverage),
-            None => unknown_u128(ReasonCode::UnknownIdentity),
-        };
-        let allocated = self.allocated_bytes.clone().into_value(complete);
-        let reclaimable = self.reclaimable_bytes.clone().into_value(complete);
-
-        DirectoryAggregate {
-            scan_id: scan_id.clone(),
-            directory_identity: self.entry_id.to_string(),
-            revision: DecimalU128::new(1),
-            apparent_logical_bytes: apparent,
-            unique_logical_bytes: unique,
-            filesystem_reported_allocated_bytes: allocated.clone(),
-            potentially_reclaimable_bytes: reclaimable,
-            direct_child_count: if final_observation {
-                known_count(self.direct_child_count)
-            } else {
-                lower_bound_u128(
-                    self.direct_child_count,
-                    ReasonCode::IncompleteStreamCoverage,
-                )
-            },
-            recursive_entry_count: if final_observation {
-                known_count(self.recursive_entry_count)
-            } else {
-                lower_bound_u128(
-                    self.recursive_entry_count,
-                    ReasonCode::IncompleteStreamCoverage,
-                )
-            },
-            coverage: Coverage {
-                state: if complete {
-                    CoverageState::Complete
-                } else {
-                    CoverageState::Incomplete
-                },
-                complete,
-                incomplete_reasons: reasons,
-                details_lost: false,
-                provenance: live_provenance(),
-            },
-            arithmetic_state: if complete {
-                ArithmeticState::Exact
-            } else {
-                ArithmeticState::LowerBound
-            },
-        }
     }
 }
 
@@ -3559,217 +3291,6 @@ fn allocate_scan_entry_id(
     };
     ScanEntryId::for_scan_ordinal(scan_id, ordinal)
         .map_err(|error| ScanError::RootValidation(error.to_string()))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EvidenceAccumulator {
-    Known(u128),
-    LowerBound { value: u128, reason: ReasonCode },
-    Unknown { reason: ReasonCode },
-}
-
-impl EvidenceAccumulator {
-    fn known_zero() -> Self {
-        Self::Known(0)
-    }
-
-    fn add(&mut self, value: &sweepx_platform::ByteValue) {
-        let incoming = Self::from_value(value);
-        *self = match (&*self, incoming) {
-            (Self::Unknown { reason }, _) => Self::Unknown {
-                reason: reason.clone(),
-            },
-            (_, Self::Unknown { reason }) => Self::Unknown { reason },
-            (Self::Known(current), Self::Known(next)) => match current.checked_add(next) {
-                Some(value) => Self::Known(value),
-                None => Self::Unknown {
-                    reason: ReasonCode::Overflow,
-                },
-            },
-            (Self::Known(current), Self::LowerBound { value, reason }) => Self::LowerBound {
-                value: match current.checked_add(value) {
-                    Some(value) => value,
-                    None => {
-                        return *self = Self::Unknown {
-                            reason: ReasonCode::Overflow,
-                        };
-                    }
-                },
-                reason,
-            },
-            (Self::LowerBound { value, reason }, Self::Known(current)) => Self::LowerBound {
-                value: match value.checked_add(current) {
-                    Some(value) => value,
-                    None => {
-                        return *self = Self::Unknown {
-                            reason: ReasonCode::Overflow,
-                        };
-                    }
-                },
-                reason: reason.clone(),
-            },
-            (
-                Self::LowerBound {
-                    value: left_value,
-                    reason: left_reason,
-                },
-                Self::LowerBound {
-                    value: right_value,
-                    reason,
-                },
-            ) => Self::LowerBound {
-                value: match left_value.checked_add(right_value) {
-                    Some(value) => value,
-                    None => {
-                        return *self = Self::Unknown {
-                            reason: ReasonCode::Overflow,
-                        };
-                    }
-                },
-                reason: combine_reasons(left_reason, &reason),
-            },
-        };
-    }
-
-    fn into_value(self, complete: bool) -> sweepx_platform::ByteValue {
-        match self {
-            Self::Known(value) if complete => known_u128(value),
-            Self::Known(value) => lower_bound_u128(value, ReasonCode::IncompleteStreamCoverage),
-            Self::LowerBound { value, reason } => lower_bound_u128(value, reason),
-            Self::Unknown { reason } => unknown_u128(reason),
-        }
-    }
-
-    fn from_value(value: &sweepx_platform::ByteValue) -> Self {
-        match value {
-            EvidenceValue::Known { value } => Self::Known(value.0),
-            EvidenceValue::LowerBound { value, reason } => Self::LowerBound {
-                value: value.0,
-                reason: reason.clone(),
-            },
-            EvidenceValue::Unknown { reason }
-            | EvidenceValue::Unsupported { reason }
-            | EvidenceValue::NotChecked { reason } => Self::Unknown {
-                reason: reason.clone(),
-            },
-        }
-    }
-}
-
-fn combine_reasons(left: &ReasonCode, right: &ReasonCode) -> ReasonCode {
-    if left == right {
-        left.clone()
-    } else {
-        ReasonCode::UnknownIdentity
-    }
-}
-
-fn propagate_directory_entry(states: &mut BTreeMap<PathBuf, DirectoryState>, path: &Path) {
-    for ancestor in path.ancestors().skip(1) {
-        if let Some(state) = states.get_mut(ancestor) {
-            state.note_recursive_entry();
-            if path.parent() == Some(ancestor) {
-                state.note_direct_child();
-            }
-        }
-    }
-}
-
-fn propagate_file_entry(
-    states: &mut BTreeMap<PathBuf, DirectoryState>,
-    path: &Path,
-    metadata: &EntryMetadata,
-) {
-    let logical = extract_known_u128(&metadata.logical_bytes).unwrap_or(0);
-    let has_multiple_links = matches!(
-        &metadata.hard_link_count,
-        sweepx_model::EvidenceValue::Known { value } if value.0 > 1
-    );
-
-    for ancestor in path.ancestors().skip(1) {
-        if let Some(state) = states.get_mut(ancestor) {
-            state.note_recursive_entry();
-            state.apparent_logical_bytes += logical;
-            if path.parent() == Some(ancestor) {
-                state.note_direct_child();
-            }
-
-            match metadata.hard_link_key.as_ref() {
-                Some(key) => {
-                    if state.counted_hard_links.insert(key.clone()) {
-                        add_option_u128(&mut state.unique_logical_bytes, logical);
-                        state.allocated_bytes.add(&metadata.allocated_bytes);
-                    }
-                    if has_multiple_links {
-                        state.reclaimable_bytes = EvidenceAccumulator::Unknown {
-                            reason: ReasonCode::UnknownIdentity,
-                        };
-                    } else if state.counted_hard_links.contains(key) {
-                        state.reclaimable_bytes.add(&metadata.allocated_bytes);
-                    }
-                }
-                None => {
-                    state.unique_logical_bytes = None;
-                    state.allocated_bytes = EvidenceAccumulator::Unknown {
-                        reason: ReasonCode::UnknownIdentity,
-                    };
-                    state.reclaimable_bytes = EvidenceAccumulator::Unknown {
-                        reason: ReasonCode::UnknownIdentity,
-                    };
-                }
-            }
-        }
-    }
-}
-
-/// Folds a regular file's length-only observation into every ancestor state.
-///
-/// Bulk and cached shortcuts carry logical length only, not allocation or hard-link identity.
-/// Propagate those missing fields as unknown; logical length is never a reclaimable estimate.
-fn propagate_cached_file(
-    states: &mut BTreeMap<PathBuf, DirectoryState>,
-    path: &Path,
-    logical: u128,
-) {
-    for ancestor in path.ancestors().skip(1) {
-        if let Some(state) = states.get_mut(ancestor) {
-            state.note_recursive_entry();
-            state.apparent_logical_bytes += logical;
-            state.unique_logical_bytes = None;
-            state.allocated_bytes = EvidenceAccumulator::Unknown {
-                reason: ReasonCode::UnknownIdentity,
-            };
-            state.reclaimable_bytes = EvidenceAccumulator::Unknown {
-                reason: ReasonCode::UnknownIdentity,
-            };
-            if path.parent() == Some(ancestor) {
-                state.note_direct_child();
-            }
-        }
-    }
-}
-
-fn add_option_u128(slot: &mut Option<u128>, value: u128) {
-    if let Some(current) = slot.as_mut() {
-        *current += value;
-    }
-}
-
-fn note_boundary(states: &mut BTreeMap<PathBuf, DirectoryState>, path: &Path, reason: ReasonCode) {
-    for ancestor in path.ancestors() {
-        if let Some(state) = states.get_mut(ancestor) {
-            state.incomplete_reasons.insert(reason.clone());
-            if path.parent() == Some(ancestor) {
-                state.note_direct_child();
-            }
-        }
-    }
-}
-
-fn mark_all_open_incomplete(states: &mut BTreeMap<PathBuf, DirectoryState>, reason: ReasonCode) {
-    for state in states.values_mut() {
-        state.incomplete_reasons.insert(reason.clone());
-    }
 }
 
 fn scanned_entry_from_metadata(
@@ -4024,7 +3545,8 @@ mod tests {
         }
     }
     use sweepx_platform::{
-        DirectoryEntryBatch, DirectoryEntryRecord, EntryIdentity, FilesystemIdentity, MountIdentity,
+        DirectoryEntryBatch, DirectoryEntryRecord, EntryIdentity, FilesystemIdentity, HardLinkKey,
+        MountIdentity,
     };
 
     #[cfg(all(target_os = "linux", feature = "platform-linux"))]
@@ -6399,19 +5921,21 @@ mod tests {
     fn cached_logical_size_never_claims_unique_allocated_or_reclaimable_bytes() {
         let root = test_path("root");
         let child = root.join("nested");
-        let mut states = BTreeMap::from([
-            (
-                root.clone(),
-                DirectoryState::new(ScanEntryId::from_loaded("root".into())),
-            ),
-            (
-                child.clone(),
-                DirectoryState::new(ScanEntryId::from_loaded("child".into())),
-            ),
-        ]);
-        propagate_cached_file(&mut states, &child.join("sparse-or-linked"), 123);
-        for (path, state) in states {
-            let aggregate = state.into_aggregate(&ScanId::new("test"));
+        let mut states = DirectoryStates::default();
+        let root_id = states.insert(DirectoryState::new(
+            root,
+            None,
+            ScanEntryId::from_loaded("root".into()),
+        ));
+        let child_id = states.insert(DirectoryState::new(
+            child.clone(),
+            Some(root_id),
+            ScanEntryId::from_loaded("child".into()),
+        ));
+        let mut files = ChildTotals::default();
+        files.add_length_only(123);
+        states.add_children(child_id, &files);
+        for (path, aggregate) in states.into_aggregates(&ScanId::new("test")) {
             assert_eq!(aggregate.apparent_logical_bytes, known_u128(123));
             assert_eq!(aggregate.recursive_entry_count, known_count(1));
             assert_eq!(
@@ -6481,14 +6005,14 @@ mod tests {
 
     #[test]
     fn aggregate_overflow_becomes_unknown_instead_of_wrapping() {
-        let mut accumulator = EvidenceAccumulator::Known(u128::MAX);
+        let mut accumulator = directory_states::EvidenceAccumulator::Known(u128::MAX);
         accumulator.add(&known_u128(1));
         assert_eq!(
             accumulator.into_value(true),
             unknown_u128(ReasonCode::Overflow)
         );
 
-        let mut lower = EvidenceAccumulator::LowerBound {
+        let mut lower = directory_states::EvidenceAccumulator::LowerBound {
             value: u128::MAX,
             reason: ReasonCode::UnknownLayout,
         };
@@ -7380,10 +6904,18 @@ mod tests {
         };
         let mut sink = CollectingScanSink::new(limits);
         let scan_id = ScanId::new("scan");
-        let first = DirectoryState::new(ScanEntryId::for_scan_ordinal(&scan_id, 1).unwrap())
-            .into_aggregate(&scan_id);
-        let second = DirectoryState::new(ScanEntryId::for_scan_ordinal(&scan_id, 2).unwrap())
-            .into_aggregate(&scan_id);
+        let first = DirectoryState::new(
+            test_path("first"),
+            None,
+            ScanEntryId::for_scan_ordinal(&scan_id, 1).unwrap(),
+        )
+        .into_aggregate(&scan_id);
+        let second = DirectoryState::new(
+            test_path("second"),
+            None,
+            ScanEntryId::for_scan_ordinal(&scan_id, 2).unwrap(),
+        )
+        .into_aggregate(&scan_id);
 
         sink.push_aggregate(test_path("first").as_path(), first)
             .unwrap();
