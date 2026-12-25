@@ -69,7 +69,7 @@ Without a subcommand, a terminal shows one screen with four pages:
 |---|---|---|
 | `1` | Browse | The system disk (`/` on macOS and Linux), like `scan --tui` |
 | `2` | Junk | Regular cleanup, like `junk --system --tui`; starts in the background together with the workspace |
-| `3` | Large files | Files of at least 100 MiB, like `scan --large-files --tui`; scans when first opened |
+| `3` | Large files | Collects the 5,000 largest files of at least 10 MiB and starts by showing those of 100 MiB or more; `f` changes that. Scans when first opened |
 | `4` | Duplicates | Choose folders and a smallest file size; comparing starts only on `Enter`. The default is files of at least 1 MiB in the home folder |
 
 Folders after `sweepx` limit all four pages to them: Browse opens the folder at once (or lists several to choose from), Junk looks for project build output and dependencies inside, Large files searches only there, and Duplicates starts with them chosen. A word that is neither a folder nor a command is refused with the reason and exit code 2. Write a folder named like a command as `./scan`.
@@ -123,9 +123,27 @@ Both views require human output and terminal stdin/stdout. Metadata/content work
 
 After delivering results, the worker returns final status and gaps directly, avoiding another complete scan/analysis JSON conversion at completion. Cancellation, state-persistence failure and incomplete scans still block Trash. Native observations, content verification and their retention budgets continue to apply.
 
-Use arrows/j/k to move, Space to mark, a to mark all (at most 256), u to clear, c to cancel, r/R to rescan the whole analysis scope, and q/Esc to leave. In duplicate mode, p toggles the highlighted file as that group's explicit keeper; only one keeper per group is allowed, and no keeper is chosen automatically. Groups remain adjacent in the list. A keeper is visibly marked and cannot be selected for Trash. Refresh preserves stable native keys/selection but clears every keeper choice; cancelled/partial refresh keeps old rows visibly historical.
+Both views share their keys:
 
-After complete successful scope analysis, d/Delete submits the marked files (or the highlighted file when nothing is marked). Every selected duplicate group requires an unselected keeper. A bounded background worker rechecks live source stamps, then recomputes the selected copies and keepers with the original shared content-byte/file/request budget and a cooperative deadline covering preflight and content. Up to 512 distinct source/keeper rows have additional metadata-only prechecks. Changed content/stamps, hard-link aliasing, missing evidence, provider/mount/link boundaries or incomplete verification refuse the batch before Trash. The keeper and selected native binding are revalidated again before each move. File ranking uses native file identity/length validation without reading payloads. Important/protected paths are refused; there is no background stdin challenge or permanent-delete fallback.
+| Key | Effect |
+|---|---|
+| `↑` `↓` `PgUp` `PgDn` `Home` `End` | Move; until then the cursor stays on the first row |
+| `Space` / `a` / `u` | Select one / all listed / none, at most 256 at a time |
+| `f` | Filter by size, type (judged by file name) and time since the last change, and choose the order; `←` `→` change a value at once |
+| `/` | Search names and folders; every word has to appear, and `Esc` clears the search |
+| `s` | Next order: largest first, longest unchanged first, by path |
+| `d` / `Delete` | Open the confirmation with every file, its size and the copy that stays; only `Enter` moves them to Trash |
+| `l` | What the last cleanup moved, and why anything failed |
+| `o` | Show the folder in the system file manager |
+| `r` / `c` | Scan again / stop |
+| `p` / `n` | Duplicates: keep this copy / next group |
+| `?` | All keys |
+
+Filters and search only hide existing results. They neither scan again nor clear the selection, and the confirmation always lists every selected file. Duplicates are filtered by group: one matching copy shows the whole group. Change times serve display, filtering and order only.
+
+Duplicates are ordered by the space their extra copies take, and one copy of each group always stays: the last unselected copy cannot be selected, and `a` leaves the chosen keeper or else the oldest copy. Without a chosen keeper, the confirmation names one unselected copy, and the selected ones are compared with it again before the move. Refresh keeps the selection but clears every keeper choice; a cancelled or partial refresh keeps the old rows.
+
+Cleaning needs a complete successful scan of the whole scope; with nothing selected it applies to the highlighted file. A bounded background worker rechecks live source stamps, then recomputes the selected copies and keepers with the original shared content-byte/file/request budget and a cooperative deadline covering preflight and content. Up to 512 distinct source/keeper rows have additional metadata-only prechecks. Changed content/stamps, hard-link aliasing, missing evidence, provider/mount/link boundaries or incomplete verification refuse the batch before Trash. The keeper and selected native binding are revalidated again before each move. File ranking uses native file identity/length validation without reading payloads. Important/protected paths are refused; there is no background stdin challenge or permanent-delete fallback.
 
 Each analysis retains at most 16384 view rows and a 64 MiB admission estimate, independently of collector/model bounds. A reliable channel has one slot, plus one bounded producer payload; ranking preview and progress each have one replaceable slot. Trash shares the process-wide mutation worker quota with junk/quarantine; closing cancels pending work and does not join a blocked kernel call. System Trash success, real cloud providers and target-host behavior still require runtime qualification; the existing final pathname-check-to-Trash race remains.
 

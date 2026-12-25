@@ -286,10 +286,22 @@ impl Picker<'_> {
             ),
             None => format!(
                 "{}\n{}",
-                self.text(
-                    "Enter 开始 · 空格 选择 · a 添加目录 · ←/→ 改大小 · q 退出",
-                    "Enter Start · Space Choose · a Add folder · ←/→ Change size · q Quit",
-                ),
+                crate::key_help(match self.locale {
+                    Locale::ZhCn => [
+                        "Enter 开始",
+                        "空格 勾选",
+                        "a 添加目录",
+                        "←→ 改大小",
+                        "q 退出"
+                    ],
+                    Locale::EnUs => [
+                        "Enter Start",
+                        "Space Select",
+                        "a Add folder",
+                        "←→ Change size",
+                        "q Quit",
+                    ],
+                }),
                 self.message
             ),
         };

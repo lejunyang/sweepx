@@ -28,6 +28,7 @@ fn provider(root: PathBuf, options: Options) -> Provider {
         },
         None,
         options,
+        None,
     )
     .unwrap()
 }
@@ -337,12 +338,11 @@ fn refresh_preserves_native_keys_but_clears_keeper_authority_and_loaded_stamps()
         files: rows.iter().map(|row| (*row.entry).clone()).collect(),
         live_observations: Vec::new(),
     };
-    let loaded = Row::new(&group.files[0], Some((&group, 0)), true, Locale::ZhCn);
+    let loaded = Row::new(&group.files[0], Some((&group, 0)), true, None);
     assert!(
         !loaded.complete(),
         "JSON-restored hashes lack live execution stamps"
     );
-    assert!(loaded.evidence().contains("内容相同"));
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn closing_releases_a_backpressured_sender_and_progress_keeps_utf8_bounds() {
         last_progress: None,
         cancel: CancellationToken::new(),
         rejected: false,
-        locale: Locale::ZhCn,
+        modified: BTreeMap::new(),
     };
     sink.on_progress("content", 8, &"中文".repeat(2000));
     let value = progress.lock().unwrap().take().unwrap();
@@ -436,7 +436,7 @@ fn ranking_snapshots_coalesce_without_occupying_the_reliable_final_result_slot()
         last_progress: None,
         cancel: CancellationToken::new(),
         rejected: false,
-        locale: Locale::EnUs,
+        modified: BTreeMap::new(),
     };
     let mut report = LargeFileReport {
         options: LargeFileOptions::default(),
@@ -467,4 +467,64 @@ fn ranking_snapshots_coalesce_without_occupying_the_reliable_final_result_slot()
     };
     assert!(rows[0].complete());
     assert_eq!(rows[0].path(), "display-only-99");
+}
+
+#[test]
+fn listed_files_carry_their_change_time_and_repeated_previews_stay_quiet() {
+    let _guard = TEST_SESSION.lock().unwrap();
+    let (_fixture, root) = fixture();
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    let file = fs::File::create(root.join("old")).unwrap();
+    file.set_len(4096).unwrap();
+    file.set_modified(old).unwrap();
+    let options = LargeFileOptions {
+        minimum_logical_bytes: 10.into(),
+        ..Default::default()
+    };
+    let mut provider = provider(root.clone(), Options::Large(options));
+    finish(&mut provider);
+    assert_eq!(provider.file_sizes(), (10, 10));
+    let row = provider.rows.values().next().unwrap().clone();
+    assert_eq!(row.modified(), Some(old));
+    provider.admit(row.clone());
+    assert!(provider.pending.is_empty(), "nothing changed on screen");
+    let mut grown = (*row).clone();
+    let mut entry = (*grown.entry).clone();
+    entry.logical_bytes = sweepx_platform::known_u128(8192);
+    grown.entry = Arc::new(entry);
+    provider.admit(Arc::new(grown));
+    assert_eq!(provider.pending.len(), 1);
+}
+
+#[test]
+fn copies_named_to_stay_serve_one_cleanup_and_are_never_moved_themselves() {
+    let _guard = TEST_SESSION.lock().unwrap();
+    let (_fixture, root) = fixture();
+    let mut provider = duplicates(&root);
+    let keys: Vec<_> = provider.rows.keys().cloned().collect();
+    assert!(provider.trash_keeping(&keys, &keys[1..]).is_err());
+    assert!(provider.trash_keeping(&keys[1..], &keys[1..]).is_err());
+    assert!(
+        provider
+            .trash_keeping(&keys[..1], &["gone".into()])
+            .is_err()
+    );
+    assert!(provider.keepers.is_empty() && provider.trash.is_none());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+}
+
+#[test]
+fn incomplete_scans_are_explained_without_internal_names() {
+    for reasons in [
+        &["traversal_incomplete"][..],
+        &["retention_limit", "traversal_incomplete"],
+        &["changed_or_unbound"],
+        &[],
+    ] {
+        let reasons: Vec<_> = reasons.iter().map(|reason| reason.to_string()).collect();
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            let text = incomplete_text(&reasons, locale);
+            assert!(!text.is_empty() && !text.contains(['_', '[']), "{text}");
+        }
+    }
 }

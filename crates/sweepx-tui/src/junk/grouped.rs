@@ -949,7 +949,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             .iter()
             .all(|key| effectively_selected(model, view, key))
         {
-            "●"
+            "☑"
         } else {
             "◐"
         };
@@ -1049,41 +1049,34 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let help_text = if view.editing {
         model.text("搜索路径或规则；空格分隔多个词，匹配任意一个\nEnter 应用 · Esc 取消编辑 · Backspace 删除字符 · Ctrl-U 清空搜索", "Search paths or rules; space-separated terms match any\nEnter Apply · Esc Cancel editing · Backspace Erase · Ctrl-U Clear search").to_owned()
     } else {
-        format!(
-            "{} · {} · {}\n{}{}{}\n{}",
-            model.text("Enter 展开 · Space 选择", "Enter Open · Space Select"),
-            if matches!(view.location, Location::Search) {
-                model.text("a 全选匹配项", "a Select matches")
-            } else {
-                model.text("a 全选当前列表", "a Select current list")
-            },
-            model.text("d 清理确认", "d Confirm cleanup"),
-            if model.directory_results_available {
-                model.text(
-                    "/ 搜索本轮全部结果 · i 文件 · e 未检查",
-                    "/ Search this scan · i Files · e Unchecked",
-                )
-            } else {
-                model.text(
-                    "/ 筛选已列候选 · i 文件详情 · e 未检查项",
-                    "/ Filter listed candidates · i Files · e Unchecked locations",
-                )
-            },
-            if model.marked.is_empty() {
-                ""
-            } else {
-                model.text(" · u 清空选中", " · u Clear selection")
-            },
-            if model.cleanup_summary().is_empty() {
-                ""
-            } else {
-                model.text(" · l 清理结果", " · l Cleanup result")
-            },
-            model.text(
-                "Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 取消 · q 退出",
-                "Esc Back/Clear filter · f Update · r/R Refresh · c Cancel · q Quit"
-            )
-        )
+        let mut keys = vec![
+            model.text("Enter 展开", "Enter Open"),
+            model.text("空格 勾选", "Space Select"),
+            model.text("a 全选列出的", "a Select all listed"),
+        ];
+        if !model.marked.is_empty() {
+            keys.push(model.text("u 清空勾选", "u Clear selection"));
+        }
+        keys.push(model.text("d 移到回收站", "d Move to Trash"));
+        if !model.cleanup_summary().is_empty() {
+            keys.push(model.text("l 清理结果", "l Cleanup result"));
+        }
+        keys.extend([
+            model.text("/ 搜名字", "/ Search names"),
+            model.text("i 看里面的文件", "i Show files"),
+            model.text("e 没检查的位置", "e Unchecked places"),
+            model.text("f 只更新有变动的", "f Update what changed"),
+            model.text("r 重新检查", "r Check again"),
+            model.text("R 全部重扫", "R Scan everything"),
+        ]);
+        if model.busy {
+            keys.push(model.text("c 停止", "c Stop"));
+        }
+        keys.extend([
+            model.text("Esc 上一层", "Esc Up"),
+            model.text("q 退出", "q Quit"),
+        ]);
+        crate::key_help(keys)
     };
     frame.render_widget(
         Paragraph::new(help_text)
@@ -1139,7 +1132,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     }
 }
 
-fn render_overlay(frame: &mut Frame<'_>, text: &str, offset: u16, title: &str) {
+pub(super) fn render_overlay(frame: &mut Frame<'_>, text: &str, offset: u16, title: &str) {
     frame.render_widget(ratatui::widgets::Clear, frame.area());
     frame.render_widget(
         Paragraph::new(
@@ -1536,7 +1529,7 @@ mod tests {
                     .collect::<String>()
             };
             let clear = model
-                .text("u 清空选中", "u Clear selection")
+                .text("u 清空勾选", "u Clear selection")
                 .split_whitespace()
                 .collect::<String>();
             assert!(!screen(&model).contains(&clear));
@@ -1610,7 +1603,7 @@ mod tests {
                             row.iter()
                                 .map(|cell| cell.symbol())
                                 .collect::<String>()
-                                .replace(' ', "")
+                                .replace([' ', '\u{a0}'], "")
                         })
                         .collect::<Vec<_>>();
                     let context_row = lines
@@ -1625,8 +1618,8 @@ mod tests {
                         assert!(!lines.iter().any(|line| line.contains('\u{fffd}')));
                     }
                     let help = lines[lines.len() - 4..].join("");
-                    assert!(help.contains(model.text("e未检查项", "eUncheckedlocations")));
-                    assert!(help.contains(model.text("d清理确认", "dConfirmcleanup")));
+                    assert!(help.contains(model.text("e没检查的位置", "eUncheckedplaces")));
+                    assert!(help.contains(model.text("d移到回收站", "dMovetoTrash")));
                 }
             }
         }

@@ -102,6 +102,26 @@ pub(super) fn localized(message: &str, locale: Locale) -> Option<&'static str> {
             "这里不能打开目录查看。",
             "Directories cannot be opened from this view.",
         ),
+        "complete the content analysis and pending updates first"
+        | "complete or refresh the analysis and pending updates first" => (
+            "这次扫描还没有完整结束。按 r 重新扫描后再试。",
+            "This scan has not finished completely. Press r to scan again, then try once more.",
+        ),
+        "refresh complete current files; keeper rows cannot be moved" => (
+            "有文件没有检查完整。按 r 重新扫描后再试。",
+            "Some files were not checked completely. Press r to scan again.",
+        ),
+        "file view retention limit; results incomplete" => (
+            "文件太多，只列出了一部分。",
+            "Too many files; only some of them are listed.",
+        ),
+        "no file manager could be opened" => {
+            ("没能打开文件管理器。", "No file manager could be opened.")
+        }
+        "a file analysis worker is still running" => (
+            "上一次扫描还没停下来，请稍等。",
+            "The previous scan has not stopped yet.",
+        ),
         _ => return None,
     };
     Some(if locale == Locale::ZhCn { zh } else { en })

@@ -77,8 +77,9 @@ pub(crate) fn run(
         WorkspacePage::new(text("大文件", "Large files"), {
             let (context, roots) = (context.clone(), roots.clone());
             move |host| {
-                let options = file_tui::Options::Large(Default::default());
-                file_tui::run_page(context.clone(), roots.clone(), options, unit, sort, host)
+                let (options, shown) = file_tui::browsable_large_files();
+                let (context, roots) = (context.clone(), roots.clone());
+                file_tui::run_page(context, roots, options, Some(shown), unit, sort, host)
             }
         }),
         WorkspacePage::new(text("重复文件", "Duplicates"), move |host| {
@@ -130,7 +131,8 @@ fn duplicates(
             max_duration_ms: file_tui::INTERACTIVE_DEADLINE_MS,
             ..Default::default()
         });
-        let exit = file_tui::run_page(context.clone(), choice.roots(), options, unit, sort, host)?;
+        let (context, roots) = (context.clone(), choice.roots());
+        let exit = file_tui::run_page(context, roots, options, None, unit, sort, host)?;
         if exit.code >= 128 {
             return Ok(exit);
         }
