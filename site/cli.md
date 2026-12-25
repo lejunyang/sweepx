@@ -398,7 +398,7 @@ sweepx junk --system --clean-temp
 | `Windows.old`、Windows 更新下载 | 只看 | 在 Windows 设置的“临时文件”里清理 |
 | VS Code 的 `CachedData`、`CachedExtensionVSIXs`，AMD 着色器缓存 | 只看 | 厂商没有说明可以直接删 |
 
-`CARGO_HOME` 和 `GRADLE_USER_HOME` 设成绝对路径时以它们为准。设置、登录状态、扩展、未保存文件的备份和浏览器配置都不在这些位置里。这些缓存每个只列成一项，里面的 `node_modules` 之类不再单独列出。只看的位置不计入垃圾页的总大小，也不能勾选。依据和链接见[识别约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md)。
+`CARGO_HOME` 和 `GRADLE_USER_HOME` 设成绝对路径时以它们为准。设置、登录状态、扩展、未保存文件的备份和浏览器配置都不在这些位置里。这些缓存每个只列成一项，里面的 `node_modules` 之类不再单独列出。只看的位置不计入垃圾页的总大小，也不能勾选。Linux 和 macOS 上，缓存目录里的 uv 和 JetBrains 也只看：uv 不允许直接删，JetBrains 的目录里还有 IDE 的本地历史。依据和链接见[识别约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md)。
 
 ### 浏览器渲染缓存
 

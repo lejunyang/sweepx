@@ -325,7 +325,11 @@ fn view_only_reason(rule_id: &str) -> Option<(&'static str, &'static str)> {
             "可能混有应用的设置和真实数据，只能查看。要清理请在应用里操作。",
             "May mix application settings and real data; view only. Clean it from the application.",
         ),
-        "windows.uv-cache" => (
+        "macos.jetbrains-cache" | "linux.jetbrains-cache" => (
+            "里面有 IDE 的本地历史，只能查看。要清理请在 IDE 里用 File > Invalidate Caches。",
+            "Holds the IDE's Local History; view only. Use File > Invalidate Caches in the IDE.",
+        ),
+        "windows.uv-cache" | "macos.uv-cache" | "linux.uv-cache" => (
             "uv 不允许直接删这里的文件，只能查看。要清理请运行 uv cache clean。",
             "uv forbids removing files here directly; view only. Run uv cache clean instead.",
         ),

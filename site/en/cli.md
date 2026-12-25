@@ -399,7 +399,7 @@ On Windows the junk page and `junk --system` also look in the places below. For 
 | `Windows.old` and Windows Update downloads | View only | Use Temporary files in Windows Settings |
 | VS Code `CachedData` and `CachedExtensionVSIXs`, AMD shader caches | View only | The vendor does not say they can be removed |
 
-Absolute `CARGO_HOME` and `GRADLE_USER_HOME` values take precedence. Settings, sign-ins, extensions, backups of unsaved files and browser profiles are not in these places. Each cache is one item; a `node_modules` inside it is not listed by itself. View-only places do not count towards the junk page total and cannot be selected. Sources are linked in the [classification contract](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md).
+Absolute `CARGO_HOME` and `GRADLE_USER_HOME` values take precedence. Settings, sign-ins, extensions, backups of unsaved files and browser profiles are not in these places. Each cache is one item; a `node_modules` inside it is not listed by itself. View-only places do not count towards the junk page total and cannot be selected. On Linux and macOS, uv and JetBrains in the cache directory are view only too: uv forbids direct removal, and the JetBrains folder also holds Local History. Sources are linked in the [classification contract](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md).
 
 ### Browser render caches
 

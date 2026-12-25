@@ -1236,11 +1236,8 @@ fn returning_from_items_defers_refresh_until_the_native_worker_releases_its_leas
 }
 
 #[test]
-fn every_view_only_windows_place_says_where_to_clean_it_instead() {
+fn every_view_only_place_says_where_to_clean_it_instead() {
     for rule in sweepx_core::junk::platform::load_platform_junk_rules().unwrap() {
-        if rule.platform != "windows" {
-            continue;
-        }
         assert_eq!(
             view_only_reason(&rule.id).is_some(),
             rule.report_only,

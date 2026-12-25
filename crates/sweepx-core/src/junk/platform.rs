@@ -2779,7 +2779,7 @@ mod tests {
     #[test]
     fn embedded_platform_junk_rules_are_narrow_and_evidence_bearing() {
         let rules = load_platform_junk_rules().unwrap();
-        assert_eq!(rules.len(), 50);
+        assert_eq!(rules.len(), 52);
         let osdk = rules
             .iter()
             .find(|rule| rule.id == "tool.osdk-data")
@@ -2844,6 +2844,7 @@ mod tests {
                 );
                 assert!(
                     rule.known_roots.iter().all(|known| known.base == "home"
+                        || (rule.platform == "linux" && known.base == "xdg_cache_home")
                         || (rule.platform == "windows"
                             && sweepx_catalog::junk::platform::is_windows_known_root_base(
                                 &known.base

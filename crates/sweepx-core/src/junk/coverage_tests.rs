@@ -277,6 +277,66 @@ fn packaged_app_local_cache_is_visible_but_never_admitted_for_cleanup() {
     assert!(rows[1].project_execution_blocker().is_none());
 }
 
+/// Generic cache rules select every folder of the user's cache directory. These two hold work or
+/// must only be cleaned by their own tool, so the specific rule has to win over the generic one.
+#[test]
+fn ide_history_and_uv_stay_view_only_below_a_generic_cache_rule() {
+    for platform in ["linux", "macos"] {
+        let owner = tempfile::tempdir().unwrap();
+        let base = fixture_root(&owner);
+        let caches = base.join("Library").join("Caches");
+        for name in ["JetBrains/IntelliJIdea2026.3/LocalHistory", "uv", "thumbs"] {
+            std::fs::create_dir_all(caches.join(name)).unwrap();
+            std::fs::write(caches.join(name).join("payload"), b"data").unwrap();
+        }
+        let mut rules: Vec<_> = load_platform_junk_rules()
+            .unwrap()
+            .into_iter()
+            .filter(|rule| {
+                rule.platform == platform
+                    && (rule.id.ends_with(".uv-cache")
+                        || rule.id.ends_with(".jetbrains-cache")
+                        || rule.match_kind == "direct_children")
+            })
+            .collect();
+        assert_eq!(rules.len(), 3);
+        for rule in &mut rules {
+            rule.platform = "any".into();
+        }
+        let evidence = PlatformJunkEvidence::precompute_with_layout(
+            &rules,
+            |_| None,
+            Vec::new(),
+            LayoutDiscoveryLimits::default(),
+            CancellationToken::new(),
+            |anchor| {
+                Some(if anchor == "home" {
+                    base.clone()
+                } else {
+                    caches.clone()
+                })
+            },
+        );
+        let policies: std::collections::BTreeMap<_, _> = scan(&caches, &rules, &evidence)
+            .into_iter()
+            .map(|row| (row.path, row.execution_policy))
+            .collect();
+        let row = |name: &str| caches.join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            policies,
+            [
+                (row("JetBrains"), JunkExecutionPolicy::ReportOnly),
+                (row("uv"), JunkExecutionPolicy::ReportOnly),
+                (
+                    row("thumbs"),
+                    JunkExecutionPolicy::NativeRevalidationRequired
+                ),
+            ]
+            .into()
+        );
+    }
+}
+
 #[test]
 fn configured_tool_homes_win_over_defaults_and_relative_ones_are_refused() {
     let owner = tempfile::tempdir().unwrap();
@@ -290,6 +350,31 @@ fn configured_tool_homes_win_over_defaults_and_relative_ones_are_refused() {
     assert_eq!(resolve(Some("".as_ref())), Some(home.join(".cargo")));
     assert_eq!(resolve(Some("relative".as_ref())), None);
     assert_eq!(tool_home_or_default(None, None, ".cargo"), None);
+}
+
+/// A missing anchor would mark every Windows junk scan as incomplete.
+#[cfg(windows)]
+#[test]
+fn windows_rule_anchors_resolve_on_a_real_system() {
+    for rule in load_platform_junk_rules().unwrap() {
+        if rule.platform != "windows" {
+            continue;
+        }
+        let known = rule.known_roots.iter().map(|root| root.base.as_str());
+        for base in known.chain(rule.browser_caches.iter().map(|spec| spec.base.as_str())) {
+            assert!(
+                browser_base_dir(base).is_some_and(|path| path.is_absolute()),
+                "{base}"
+            );
+        }
+    }
+    let drive = browser_base_dir("system_drive").unwrap();
+    assert!(drive.parent().is_none(), "{}", drive.display());
+    assert!(
+        browser_base_dir("windows_directory")
+            .unwrap()
+            .starts_with(&drive)
+    );
 }
 
 /// Every location of the shipped developer, browser, application and view-only Windows rules,

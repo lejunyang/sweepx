@@ -265,6 +265,7 @@
     "matchKind": "verified_known_root",
     "names": [],
     "requiredMarkers": [],
+    "reportOnly": true,
     "knownRoots": [
       {
         "base": "home",
@@ -276,12 +277,12 @@
       }
     ],
     "depth": 0,
-    "risk": "R2",
-    "evidence": "uv documents its cache directory as disposable derived data and provides `uv cache clean`/`cache prune`; persistent installed tools, managed Python interpreters, configuration and project environments remain outside the selected cache roots.",
-    "sourceReviewedAt": "2026-09-29",
+    "risk": "R3",
+    "evidence": "uv documents that modifying its cache directly, for example by removing a file or directory, is never safe, and provides `uv cache clean` and `uv cache prune` instead. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
     "references": [
-      "https://docs.astral.sh/uv/reference/storage/#cache-directory",
-      "https://docs.astral.sh/uv/concepts/cache/#clearing-the-cache"
+      "https://docs.astral.sh/uv/concepts/cache/",
+      "https://docs.astral.sh/uv/reference/storage/#cache-directory"
     ]
   },
   {
@@ -379,6 +380,7 @@
     "matchKind": "verified_known_root",
     "names": [],
     "requiredMarkers": [],
+    "reportOnly": true,
     "knownRoots": [
       {
         "base": "home",
@@ -386,11 +388,12 @@
       }
     ],
     "depth": 0,
-    "risk": "R2",
-    "evidence": "JetBrains documents the IDE system directory's caches and indexes as generated content rebuilt on next startup; user settings, plugins, opened projects and Local History remain outside the selected cache root.",
-    "sourceReviewedAt": "2026-09-29",
+    "risk": "R3",
+    "evidence": "JetBrains documents that the IDE system directory contains caches and Local History, the only record of edits that never reached version control. The IDE's own Invalidate Caches keeps Local History unless asked otherwise, so the directory is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
     "references": [
-      "https://www.jetbrains.com/help/idea/tuning-the-ide.html#system-directory"
+      "https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html",
+      "https://www.jetbrains.com/help/idea/invalidate-caches.html"
     ]
   },
   {
@@ -1327,6 +1330,42 @@
     "references": [
       "https://code.visualstudio.com/docs/setup/portable",
       "https://gpuopen.com/manuals/adlx/adlx-cpp__reset_shader_cache/"
+    ]
+  },
+  {
+    "id": "linux.uv-cache",
+    "platform": "linux",
+    "rootKind": "linux_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [{ "base": "xdg_cache_home", "components": ["uv"] }],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "uv documents that modifying its cache directly, for example by removing a file or directory, is never safe, and provides `uv cache clean` and `uv cache prune` instead. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://docs.astral.sh/uv/concepts/cache/",
+      "https://docs.astral.sh/uv/reference/storage/#cache-directory"
+    ]
+  },
+  {
+    "id": "linux.jetbrains-cache",
+    "platform": "linux",
+    "rootKind": "linux_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [{ "base": "xdg_cache_home", "components": ["JetBrains"] }],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "JetBrains documents that the IDE system directory contains caches and Local History, the only record of edits that never reached version control. The IDE's own Invalidate Caches keeps Local History unless asked otherwise, so the directory is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html",
+      "https://www.jetbrains.com/help/idea/invalidate-caches.html"
     ]
   }
 ]

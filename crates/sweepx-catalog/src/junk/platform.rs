@@ -18,7 +18,8 @@ pub const PLATFORM_JUNK_RULES_JSON: &str = include_str!("../../resources/platfor
 pub struct KnownRoot {
     /// Anchor the components are joined onto. `home` resolves to the current user's home
     /// directory. Windows rules also admit `local_app_data`, `roaming_app_data`, `cargo_home`,
-    /// `gradle_user_home`, `windows_directory`, `system_drive`, `temp` and `hf_hub_cache`.
+    /// `gradle_user_home`, `windows_directory`, `system_drive`, `temp` and `hf_hub_cache`,
+    /// and Linux rules `xdg_cache_home`.
     /// Resolved anchors must be absolute; unknown bases are rejected.
     pub base: String,
     /// Path components appended to `base`, in order. Every component must be a single non-empty
@@ -191,6 +192,7 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
         let expected = match rule.platform.as_str() {
             "linux" => match rule.root_kind.as_str() {
                 "xdg_cache_home" => ("xdg_cache_home", "direct_children", 1),
+                "linux_review_cache" => ("linux_review_cache", "verified_known_root", 0),
                 "linux_tmp" => ("linux_tmp", "stale_inactive_direct_child", 0),
                 _ => return Err(format!("invalid platform junk rule: {}", rule.id)),
             },
@@ -281,7 +283,7 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
             || !matches!(rule.risk.as_str(), "R1" | "R2" | "R3")
             || (matches!(rule.root_kind.as_str(), "windows_diagnostics" | "windows_temp" | "windows_model_cache") && rule.risk != "R3")
             // Showing a location must never turn into cleaning it through an edited flag.
-            || (rule.root_kind == "windows_review_cache" && (!rule.report_only || rule.risk != "R3"))
+            || (matches!(rule.root_kind.as_str(), "windows_review_cache" | "linux_review_cache") && (!rule.report_only || rule.risk != "R3"))
             || rule.item_inventory.as_deref().is_some_and(|kind| !matches!((kind,rule.root_kind.as_str()),("pnpm","pnpm_reported_store")|("osdk","osdk_reported_data")|("npx","npm_npx")))
             || rule.evidence.trim().is_empty()
             || !valid_verification_date(&rule.source_reviewed_at)
@@ -328,6 +330,7 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 .iter()
                 .all(|known| {
                     (known.base == "home"
+                        || (rule.platform == "linux" && known.base == "xdg_cache_home")
                         || (rule.platform == "windows" && is_windows_known_root_base(&known.base)))
                         && (!known.components.is_empty()
                             || (known.base == "temp" && rule.root_kind == "windows_temp")

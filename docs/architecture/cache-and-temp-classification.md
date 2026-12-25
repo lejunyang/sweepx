@@ -60,6 +60,11 @@ parts of a view-only location for cleanup.
 | Playwright, view only | [Managing browsers](https://playwright.dev/docs/browsers): tests need them until reinstalled |
 | Windows Update, view only | [Previous version of Windows](https://support.microsoft.com/en-us/windows/deployment/install-upgrade/delete-your-previous-version-of-windows): removal cannot be undone |
 
+On Linux and macOS the same reasoning keeps two folders of the user cache directory view only,
+ahead of the generic rule that would clean them: uv, for the reason above, and JetBrains, whose
+[system directory](https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html)
+also contains Local History.
+
 Hub discovery follows `HF_HUB_CACHE`, legacy `HUGGINGFACE_HUB_CACHE`, then `HF_HOME/hub`.
 Without those overrides it uses `XDG_CACHE_HOME/huggingface/hub`, or
 `~/.cache/huggingface/hub`. An explicitly relative configured path is unavailable, not a

@@ -94,7 +94,8 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         "linux.stale-temp-object" => location(Temporary, source.parent().unwrap_or(source)),
         "windows.user-temp" | "windows.crash-diagnostics" => location(Temporary, source),
         // View-only locations keep their name, but never sit among caches that can be cleaned.
-        "windows.uv-cache" => named(Review, "uv"),
+        "windows.uv-cache" | "macos.uv-cache" | "linux.uv-cache" => named(Review, "uv"),
+        "macos.jetbrains-cache" | "linux.jetbrains-cache" => named(Review, "JetBrains"),
         "windows.maven-repository" => named(Review, "Maven"),
         "windows.playwright-browsers" => named(Review, "Playwright"),
         "windows.thumbnail-cache" | "windows.update-leftovers" => named(Review, "Windows"),
@@ -126,12 +127,10 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         | "windows.packaged-app-cache"
         | "windows.packaged-app-local-cache" => location(Applications, source),
         "macos.tencent-meeting-cache" => named(Applications, "Tencent Meeting"),
-        "macos.jetbrains-cache" => named(DeveloperTools, "JetBrains"),
         "macos.xcode-derived-data" => named(DeveloperTools, "Xcode"),
         "macos.cargo-registry-cache" => named(DeveloperTools, "Cargo"),
         "macos.homebrew-cache" => named(DeveloperTools, "Homebrew"),
         "macos.go-cache" => named(DeveloperTools, "Go"),
-        "macos.uv-cache" => named(DeveloperTools, "uv"),
         "macos.bun-cache" => named(DeveloperTools, "Bun"),
         "macos.yarn-cache" => named(DeveloperTools, "Yarn"),
         "macos.gradle-cache" => named(DeveloperTools, "Gradle"),

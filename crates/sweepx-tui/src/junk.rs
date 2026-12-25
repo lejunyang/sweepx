@@ -1317,7 +1317,9 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
             ("应用缓存目录", "Application cache directory")
         }
         "windows.desktop-app-cache" => ("应用缓存目录", "Application cache directory"),
-        "windows.uv-cache" => ("uv 缓存：只查看", "uv cache: view only"),
+        "windows.uv-cache" | "macos.uv-cache" | "linux.uv-cache" => {
+            ("uv 缓存：只查看", "uv cache: view only")
+        }
         "windows.maven-repository" => (
             "Maven 本地仓库：只查看",
             "Maven local repository: view only",
@@ -1361,7 +1363,6 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         | "tool.pip-cache"
         | "macos.cargo-registry-cache"
         | "macos.go-cache"
-        | "macos.uv-cache"
         | "macos.bun-cache"
         | "macos.yarn-cache"
         | "macos.gradle-cache"
@@ -1374,7 +1375,10 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         | "windows.yarn-cache"
         | "windows.bun-cache" => ("工具缓存目录", "Tool cache directory"),
         "macos.xcode-derived-data" => ("Xcode 构建与索引", "Xcode builds and indexes"),
-        "macos.jetbrains-cache" => ("JetBrains 缓存", "JetBrains caches"),
+        "macos.jetbrains-cache" | "linux.jetbrains-cache" => (
+            "JetBrains 缓存和本地历史：只查看",
+            "JetBrains caches and Local History: view only",
+        ),
         "macos.tencent-meeting-cache" => ("腾讯会议缓存", "Tencent Meeting caches"),
         "rust.incremental" => ("Rust 增量缓存", "Rust incremental cache"),
         "rust.dependencies" => ("Rust 依赖与测试产物", "Rust dependencies/tests"),
