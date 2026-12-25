@@ -655,6 +655,22 @@ pub enum JournalError {
     Io(#[from] std::io::Error),
 }
 
+impl JournalError {
+    /// Whether a record is refused only because it is larger than one journal may be.
+    ///
+    /// The record itself is sound and the journal was not damaged.
+    pub const fn is_capacity(&self) -> bool {
+        matches!(
+            self,
+            Self::QuotaExceeded
+                | Self::EventTooLarge
+                | Self::ReplayMemoryLimitExceeded
+                | Self::SnapshotTooLarge
+                | Self::EventLimitExceeded
+        )
+    }
+}
+
 impl EventJournal {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, JournalError> {
         Self::open_inner(root.as_ref(), true, true)

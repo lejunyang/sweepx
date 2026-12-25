@@ -1691,7 +1691,7 @@ mod tests {
             native_locator: Some(NativeLocatorEvidence {
                 scan_root: component.clone(),
                 scan_root_absolute_path: Some(native_absolute_root()),
-                parent_reopen_recipe: Vec::new(),
+                parent_reopen_recipe: Vec::new().into(),
                 entry: component,
             }),
             display_path: "/scan/root".to_string(),
@@ -1738,7 +1738,7 @@ mod tests {
             native_locator: Some(NativeLocatorEvidence {
                 scan_root: root_locator.scan_root.clone(),
                 scan_root_absolute_path: root_locator.scan_root_absolute_path.clone(),
-                parent_reopen_recipe: vec![root_locator.scan_root.clone()],
+                parent_reopen_recipe: vec![root_locator.scan_root.clone()].into(),
                 entry: entry_component,
             }),
             display_path: format!("/scan/root/{basename}"),
