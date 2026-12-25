@@ -22,6 +22,7 @@ pub use locator_reader::{
     LocatorReadError, LocatorReadFailure, LocatorReadLimits, LocatorReader,
 };
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -33,7 +34,8 @@ use sweepx_model::{
     ArithmeticState, Coverage, CoverageState, DecimalU128, DirectoryAggregate, EvidenceValue,
     FieldProvenance, FilesystemObjectDomainIdentity, IdentityEvidence, NativeAbsolutePath,
     NativeLocatorEvidence, NativeName, NativePathComponent, ObjectType, PlatformFileIdentity,
-    ReasonCode, ScanEntryId, ScanId, ScanObjectIdentity, ScannedEntry, VolumeOrMountIdentity,
+    ReasonCode, ReopenRecipe, ScanEntryId, ScanEntryIds, ScanId, ScanObjectIdentity, ScannedEntry,
+    VolumeOrMountIdentity,
 };
 use sweepx_platform::{
     BoundaryKind, BoundaryRecord, CancellationToken, DirectoryHandleAdmission, DirectoryReadLimits,
@@ -1427,7 +1429,7 @@ struct FrontierDirectory<D> {
     handle: D,
     identity: ScanObjectIdentity,
     native_component: NativePathComponent,
-    parent_reopen_recipe: Vec<NativePathComponent>,
+    parent_reopen_recipe: ReopenRecipe,
     started: bool,
     consumed_entries: usize,
     consumed_bytes: usize,
@@ -1573,10 +1575,12 @@ enum InspectionTerminal {
 }
 
 impl<D> FrontierDirectory<D> {
-    fn parent_recipe_with_self(&self) -> Vec<NativePathComponent> {
-        let mut recipe = self.parent_reopen_recipe.clone();
+    /// Recipe shared by every direct child of this directory.
+    fn child_reopen_recipe(&self) -> ReopenRecipe {
+        let mut recipe = Vec::with_capacity(self.parent_reopen_recipe.len() + 1);
+        recipe.extend_from_slice(&self.parent_reopen_recipe);
         recipe.push(self.native_component.clone());
-        recipe
+        recipe.into()
     }
 }
 
@@ -2102,7 +2106,7 @@ where
                 native_locator_evidence(
                     &admission.root_locator,
                     &native_path_component(&root_identity, &admission.metadata),
-                    &[],
+                    &ReopenRecipe::default(),
                     &native_path_component(&root_identity, &admission.metadata),
                 ),
                 complete_coverage(),
@@ -2277,7 +2281,7 @@ where
                     native_locator_evidence(
                         &admission.root_locator,
                         &native_path_component(&root_identity, &admission.metadata),
-                        &[],
+                        &ReopenRecipe::default(),
                         &native_path_component(&root_identity, &admission.metadata),
                     ),
                     complete_coverage(),
@@ -2429,14 +2433,15 @@ where
                 .incomplete_reasons
                 .insert(ReasonCode::IncompleteStreamCoverage);
         }
+        let root_component = native_path_component(&root_identity, &root_metadata);
         let mut frontier = VecDeque::from([FrontierDirectory {
             path: root_metadata.path.clone(),
             state: directory_states.insert(root_state),
             depth: 0,
             handle: directory,
             identity: root_identity.clone(),
-            native_component: native_path_component(&root_identity, &root_metadata),
-            parent_reopen_recipe: Vec::new(),
+            native_component: root_component.clone(),
+            parent_reopen_recipe: ReopenRecipe::default(),
             started: false,
             consumed_entries: 0,
             consumed_bytes: 0,
@@ -2445,6 +2450,8 @@ where
         let mut active_frontier_entries = 1usize;
         let mut visited_directories = 0usize;
 
+        let entry_ids = ScanEntryIds::new(&self.options.scan_id)
+            .map_err(|error| ScanError::RootValidation(error.to_string()))?;
         let worker_count = self.options.max_workers.min(MAX_SCANNER_WORKERS);
         // A worker owns one retained handle for the whole enumerate-and-inspect batch. It cannot
         // allocate ids, update aggregates, or call the sink. The scoped caller below is the sole
@@ -2799,9 +2806,15 @@ where
                     }
 
                     let mut children = ChildTotals::default();
+                    let child_recipe = LazyCell::new(|| current.child_reopen_recipe());
                     for walk in inspected {
-                        let entry_id =
-                            allocate_scan_entry_id(&self.options.scan_id, next_entry_ordinal)?;
+                        let ordinal = reserve_scan_ordinal(next_entry_ordinal)?;
+                        // Length-only files keep their ordinal but never need the id itself.
+                        let entry_id = || {
+                            entry_ids
+                                .entry(ordinal)
+                                .map_err(|error| ScanError::RootValidation(error.to_string()))
+                        };
                         match walk {
                             WalkEntry::Directory(opened) => {
                                 if opened_child_permits == 0 {
@@ -2895,6 +2908,7 @@ where
                                     continue;
                                 }
 
+                                let entry_id = entry_id()?;
                                 let identity = scan_object_identity(
                                     entry_id.clone(),
                                     root_identity.entry_id.clone(),
@@ -2908,8 +2922,8 @@ where
                                     identity.clone(),
                                     native_locator_evidence(
                                         &root_locator,
-                                        &native_path_component(&root_identity, &root_metadata),
-                                        &current.parent_recipe_with_self(),
+                                        &root_component,
+                                        &child_recipe,
                                         &native_component,
                                     ),
                                     complete_coverage(),
@@ -2969,7 +2983,7 @@ where
                                     handle: opened.handle,
                                     identity,
                                     native_component,
-                                    parent_reopen_recipe: current.parent_recipe_with_self(),
+                                    parent_reopen_recipe: child_recipe.clone(),
                                     started: false,
                                     consumed_entries: 0,
                                     consumed_bytes: 0,
@@ -2995,7 +3009,7 @@ where
                                     .verify_entrance(&metadata)
                                     .map_err(|error| error.into_platform_error(&metadata.path))?;
                                 let identity = scan_object_identity(
-                                    entry_id,
+                                    entry_id()?,
                                     root_identity.entry_id.clone(),
                                     Some(current.identity.entry_id.clone()),
                                     &metadata,
@@ -3007,8 +3021,8 @@ where
                                     identity.clone(),
                                     native_locator_evidence(
                                         &root_locator,
-                                        &native_path_component(&root_identity, &root_metadata),
-                                        &current.parent_recipe_with_self(),
+                                        &root_component,
+                                        &child_recipe,
                                         &native_component,
                                     ),
                                     complete_coverage(),
@@ -3037,7 +3051,7 @@ where
                                     .verify_entrance(&metadata)
                                     .map_err(|error| error.into_platform_error(&metadata.path))?;
                                 let identity = scan_object_identity(
-                                    entry_id,
+                                    entry_id()?,
                                     root_identity.entry_id.clone(),
                                     Some(current.identity.entry_id.clone()),
                                     &metadata,
@@ -3074,8 +3088,8 @@ where
                                         identity.clone(),
                                         native_locator_evidence(
                                             &root_locator,
-                                            &native_path_component(&root_identity, &root_metadata),
-                                            &current.parent_recipe_with_self(),
+                                            &root_component,
+                                            &child_recipe,
                                             &native_component,
                                         ),
                                         coverage,
@@ -3107,7 +3121,7 @@ where
                                     ScannedEntry {
                                         scan_id: self.options.scan_id.clone(),
                                         identity: Some(ScanObjectIdentity {
-                                            entry_id,
+                                            entry_id: entry_id()?,
                                             scan_root_id: root_identity.entry_id.clone(),
                                             parent_id: Some(current.identity.entry_id.clone()),
                                             platform_file_identity: IdentityEvidence::unknown(
@@ -3143,6 +3157,7 @@ where
                             }
                         }
                     }
+                    drop(child_recipe);
                     directory_states.add_children(state_id, &children);
                     let cancelled_during_inspection = match terminal {
                         Some(InspectionTerminal::Cancelled {
@@ -3274,6 +3289,12 @@ fn allocate_scan_entry_id(
     scan_id: &ScanId,
     next_ordinal: &mut Option<u128>,
 ) -> Result<ScanEntryId, ScanError> {
+    let ordinal = reserve_scan_ordinal(next_ordinal)?;
+    ScanEntryId::for_scan_ordinal(scan_id, ordinal)
+        .map_err(|error| ScanError::RootValidation(error.to_string()))
+}
+
+fn reserve_scan_ordinal(next_ordinal: &mut Option<u128>) -> Result<u128, ScanError> {
     let ordinal = next_ordinal.take().ok_or_else(|| {
         ScanError::Platform(PlatformError::ResourceLimit(
             "scan entry identity space exhausted".to_string(),
@@ -3289,8 +3310,7 @@ fn allocate_scan_entry_id(
     } else {
         Some(ordinal + 1)
     };
-    ScanEntryId::for_scan_ordinal(scan_id, ordinal)
-        .map_err(|error| ScanError::RootValidation(error.to_string()))
+    Ok(ordinal)
 }
 
 fn scanned_entry_from_metadata(
@@ -3399,13 +3419,13 @@ fn scan_object_identity(
 fn native_locator_evidence(
     root_absolute_path: &NativeAbsolutePath,
     root_component: &NativePathComponent,
-    parent_reopen_recipe: &[NativePathComponent],
+    parent_reopen_recipe: &ReopenRecipe,
     entry_component: &NativePathComponent,
 ) -> NativeLocatorEvidence {
     NativeLocatorEvidence {
         scan_root: root_component.clone(),
         scan_root_absolute_path: Some(root_absolute_path.clone()),
-        parent_reopen_recipe: parent_reopen_recipe.to_vec(),
+        parent_reopen_recipe: parent_reopen_recipe.clone(),
         entry: entry_component.clone(),
     }
 }

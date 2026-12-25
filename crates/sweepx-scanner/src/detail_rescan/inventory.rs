@@ -141,7 +141,12 @@ impl<P: PlatformScanner> DetailRescanner<P> {
             scan_id,
             &admission.metadata,
             identity,
-            native_locator_evidence(&admission.root_locator, &component, &[], &component),
+            native_locator_evidence(
+                &admission.root_locator,
+                &component,
+                &ReopenRecipe::default(),
+                &component,
+            ),
             complete_coverage(),
         ))
     }

@@ -11,7 +11,7 @@ use std::os::windows::ffi::OsStringExt;
 use sweepx_model::{
     ArithmeticState, Coverage, CoverageState, DecimalU128, DirectoryAggregate, EvidenceValue,
     IdentityEvidence, NativeAbsolutePath, NativeLocatorEvidence, NativePathComponent, ObjectType,
-    ReasonCode, ScanEntryId, ScanId, ScanObjectIdentity, ScannedEntry,
+    ReasonCode, ReopenRecipe, ScanEntryId, ScanId, ScanObjectIdentity, ScannedEntry,
 };
 use sweepx_platform::{
     BoundaryKind, BoundaryRecord, CancellationToken, DirectoryEntryRecord,
@@ -648,7 +648,7 @@ where
         let observed_root_locator = NativeLocatorEvidence {
             scan_root: observed_root_component.clone(),
             scan_root_absolute_path: Some(root_locator.clone()),
-            parent_reopen_recipe: Vec::new(),
+            parent_reopen_recipe: ReopenRecipe::default(),
             entry: observed_root_component.clone(),
         };
         let observed_root = scanned_entry_from_metadata(
@@ -669,7 +669,7 @@ where
                 observed_locator: NativeLocatorEvidence {
                     scan_root: observed_root_component.clone(),
                     scan_root_absolute_path: Some(root_locator),
-                    parent_reopen_recipe: Vec::new(),
+                    parent_reopen_recipe: ReopenRecipe::default(),
                     entry: observed_root_component,
                 },
                 scope,
@@ -739,7 +739,7 @@ where
         let observed_locator = NativeLocatorEvidence {
             scan_root: observed_root_component,
             scan_root_absolute_path: Some(root_locator),
-            parent_reopen_recipe: observed_parent_recipe,
+            parent_reopen_recipe: observed_parent_recipe.into(),
             entry: target_component,
         };
         let observed_directory = scanned_entry_from_metadata(
@@ -1539,7 +1539,7 @@ struct TargetDirectory<D> {
     path: PathBuf,
     handle: D,
     identity: ScanObjectIdentity,
-    parent_reopen_recipe: Vec<NativePathComponent>,
+    parent_reopen_recipe: ReopenRecipe,
     native_component: NativePathComponent,
 }
 
@@ -1625,7 +1625,7 @@ fn active_directory_sizes<D>(
 }
 
 impl<D> TargetDirectory<D> {
-    fn parent_recipe_with_self(&self) -> Vec<NativePathComponent> {
+    fn parent_recipe_with_self(&self) -> ReopenRecipe {
         let mut recipe = self.parent_reopen_recipe.clone();
         recipe.push(self.native_component.clone());
         recipe
