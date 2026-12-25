@@ -528,3 +528,46 @@ fn incomplete_scans_are_explained_without_internal_names() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_directory_elsewhere_leaves_found_files_cleanable() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = TEST_SESSION.lock().unwrap();
+    let (_fixture, root) = fixture();
+    let closed = root.join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::write(root.join("one"), b"same payload").unwrap();
+    fs::write(root.join("two"), b"same payload").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads everything, so the gap this test is about cannot be made.
+    let readable = fs::read_dir(&closed).is_ok();
+    let large = Options::Large(LargeFileOptions {
+        minimum_logical_bytes: 0.into(),
+        ..Default::default()
+    });
+    for options in [large, duplicate_options()] {
+        let mut provider = provider(root.clone(), options);
+        let events = finish(&mut provider);
+        let keys: Vec<_> = provider.rows.keys().cloned().collect();
+        assert_eq!(keys.len(), 2);
+        if !readable {
+            assert!(!provider.complete && provider.settled);
+            assert!(events.iter().any(|event| matches!(
+                event,
+                JunkEvent::Completed {
+                    outcome: JunkOutcome::Partial,
+                    ..
+                }
+            )));
+        }
+        assert!(provider.rows.values().all(|row| row.complete()));
+        assert_eq!(provider.selected(&keys).unwrap().len(), 2);
+        if provider.rows[&keys[0]].group.is_some() {
+            let rows: Vec<_> = provider.rows.values().cloned().collect();
+            let cancel = CancellationToken::new();
+            preflight(&rows[..1], &rows[1..], &provider.options, &cancel).unwrap();
+        }
+    }
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+}

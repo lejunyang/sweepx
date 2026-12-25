@@ -953,7 +953,7 @@ fn duplicate_keeper_key_updates_the_row_and_prevents_its_trash_selection() {
 }
 
 #[test]
-fn file_views_require_complete_scope_and_preserve_group_adjacency() {
+fn file_views_require_a_finished_scan_and_preserve_group_adjacency() {
     struct GroupRow {
         row: Arc<dyn JunkRow>,
         group: &'static str,
@@ -992,7 +992,7 @@ fn file_views_require_complete_scope_and_preserve_group_adjacency() {
         ("z", "/z", "digest-1"),
         ("y", "/y", "digest-2"),
     ];
-    for (revision, outcome) in [(1, JunkOutcome::Partial), (2, JunkOutcome::Complete)] {
+    for (revision, outcome) in [(1, JunkOutcome::Cancelled), (2, JunkOutcome::Complete)] {
         model.apply(JunkEvent::Started {
             revision,
             keys: None,

@@ -483,10 +483,21 @@ impl JunkModel {
                     "This copy is kept. Press p on another copy first to clean this one",
                 );
             } else {
-                self.note(
-                    "这次扫描不完整，现在不能清理。按 r 重新扫描后再试",
-                    "This scan is incomplete, so nothing can be cleaned yet. Press r to scan again",
+                let stopped = !matches!(
+                    self.outcome,
+                    Some(JunkOutcome::Complete | JunkOutcome::Partial)
                 );
+                if stopped {
+                    self.note(
+                        "扫描没有做完，不能清理。按 r 重新扫描后再试",
+                        "The scan did not finish, so nothing can be cleaned. Press r to scan again",
+                    );
+                } else {
+                    self.note(
+                        "勾选里有上次没移走、或没检查完整的文件。按 r 重新扫描后再试",
+                        "Some selected files could not be moved or checked. Press r to scan again",
+                    );
+                }
             }
             return;
         }
@@ -1410,7 +1421,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_cleaned_without_a_complete_scan_and_a_confirmation() {
+    fn nothing_is_cleaned_without_a_finished_scan_and_a_confirmation() {
         let files = [("/a", "", 900, None), ("/b", "", 800, None)];
         let mut provider = Recorder::default();
         let clean = [KeyCode::Char('d'), KeyCode::Enter];
@@ -1421,11 +1432,7 @@ mod tests {
         assert!(scanning.files.as_ref().unwrap().confirm.is_none());
         assert!(screen(&scanning).contains("还在扫描"));
 
-        for outcome in [
-            JunkOutcome::Partial,
-            JunkOutcome::Cancelled,
-            JunkOutcome::Failed,
-        ] {
+        for outcome in [JunkOutcome::Cancelled, JunkOutcome::Failed] {
             let mut model = model(ResultPresentation::LargeFiles, &files);
             finish(&mut model, outcome);
             model.files_key(key, &mut provider);
@@ -1446,6 +1453,31 @@ mod tests {
         let all = vec!["/a".to_owned(), "/b".to_owned()];
         assert_eq!(provider.trashed, [(all, Vec::new())]);
         assert!(model.marked.is_empty() && model.trash_pending.len() == 2);
+    }
+
+    #[test]
+    fn an_unread_place_elsewhere_blocks_only_files_that_were_not_checked() {
+        let files = [("/a", "", 900, None), ("/b", "", 800, None)];
+        let mut model = model(ResultPresentation::LargeFiles, &files);
+        let mut provider = Recorder::default();
+        finish(&mut model, JunkOutcome::Partial);
+        press(&mut model, &mut provider, &typed("ad"));
+        press(&mut model, &mut provider, &[KeyCode::Enter]);
+        assert_eq!(provider.trashed[0].0.len(), 2);
+        // A file that failed to move needs a new scan; the others do not.
+        model.apply(JunkEvent::TrashResult {
+            key: "/a".into(),
+            error: Some("denied".into()),
+        });
+        model.apply(JunkEvent::TrashResult {
+            key: "/b".into(),
+            error: None,
+        });
+        add(&mut model, "/c", "", 700, None, false);
+        model.reorder();
+        assert!(!model.eligible("/a") && model.eligible("/c"));
+        press(&mut model, &mut provider, &typed("ad"));
+        assert!(model.files.as_ref().unwrap().confirm.is_none());
     }
 
     #[test]
