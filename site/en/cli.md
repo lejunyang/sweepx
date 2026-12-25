@@ -4,7 +4,7 @@ title: CLI and guarded cleanup previews
 
 # CLI and guarded cleanup previews
 
-The current `sweepx` binary is the sole executable entry point. It exposes `scan`, `junk`, `explain`, `status`, `cancel`, `cache`, `cleaner`, `trash`, Linux `delete`, and `capabilities`; `scan --tui` enters after root admission and scans progressively in the background.
+The current `sweepx` binary is the sole executable entry point. It exposes `scan`, `junk`, `explain`, `status`, `cancel`, `cache`, `cleaner`, `trash`, Linux `delete`, and `capabilities`; `scan --tui` enters after root admission and scans progressively in the background. Running `sweepx` without a subcommand opens the [workspace](#workspace) for browsing and every kind of cleanup.
 
 > [!CAUTION]
 > `trash` remains the default recoverable action and never falls back. Linux `delete` is a separate bounded file/directory R4 Permanent preview: it requires a resolved absolute path, full-digest foreground-terminal challenge, a closed manifest, per-action durable intent/outcome, and immediate identity revalidation. Link, unbounded/cross-platform Permanent, and general `plan`/`approve`/`execute` remain unimplemented.
@@ -51,6 +51,27 @@ Navigation reuses results from this scan. First opening an already measured chil
 On macOS, ordinary scans, large-file, duplicate-content and junk analyses rooted at `/` combine verified System and Data volumes in one tree. Reports and TUI views share admission rules, retaining `/Users`, `/Applications`, `/Library` and other entrances. The same directories also appear under `/System/Volumes/Data`. Bounded system firmlink mappings and independently admitted, matching native object/filesystem/mount identities establish which alternate entrances are counted elsewhere; totals and analyses include them once. Alternate entrances remain browsable in the ordinary TUI. Unreadable, vanished and excluded-volume entries retain reasons; unknown sizes display `—` and affected ancestors retain partial totals. Other volumes still need separate admission. Content reads and Trash continue to revalidate the captured native identity chain. Streamed ordinary browsing preserves batch, retained-row and handle budgets and cooperative cancellation without a cumulative traversal-work cap; junk and duplicate-content analyses retain cumulative work and storage limits; large-file ranking keeps batch, active-state, handle and detail budgets. See [volume admission and deduplication design](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/scanner-and-cache.md).
 
 Deep files in the ordinary browser use existing current native length observations: macOS bulk directory attributes, Linux handle-relative statx and Windows current directory records. Direct visible rows and directories retain full native identity checks; unqualified files fall back to full inspection. Persistent previews remain historical, and quiet change notifications do not establish an unchanged tree. This acceleration uses current system facts, not a whole-tree cache hit. Machine fields and evidence states remain unchanged.
+
+## Workspace
+
+```bash
+sweepx
+```
+
+Without a subcommand, a terminal shows one screen with four pages:
+
+| Key | Page | Scope |
+|---|---|---|
+| `1` | Browse | The system disk (`/` on macOS and Linux), like `scan --tui` |
+| `2` | Junk | Regular cleanup, like `junk --system --tui`; starts in the background together with the workspace |
+| `3` | Large files | Files of at least 100 MiB, like `scan --large-files --tui`; scans when first opened |
+| `4` | Duplicates | Files of at least 1 MiB, like `scan --duplicates --tui`; scans when first opened |
+
+`Tab` and `Shift+Tab` cycle through the pages. Switching keeps results, cursor, filters and selection, and background scans go on. The top line shows what each page found and whether it is still scanning. Digits are text while a search or a typed confirmation is being entered.
+
+Each page cleans under the same conditions as its command. On the browse page `d` first shows the path and size: `Enter` moves an ordinary item to Trash, a common or important directory needs `y`. The view then stays where it was and counts the directory again. Until the cursor is moved it stays on the largest item.
+
+Quitting while another page is still cleaning first switches to that page; quitting again stops the rest. Without a terminal, or with `--format json` or `ndjson`, the bare command only prints its usage and exits with 2.
 
 ## Independent large-file ranking
 

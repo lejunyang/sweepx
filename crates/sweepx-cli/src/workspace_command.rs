@@ -1,0 +1,156 @@
+//! `sweepx` without a subcommand: browsing and every kind of cleanup in one screen.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use sweepx_core::{CoreContext, ScanRequest, scan_for_tui_with_store};
+use sweepx_i18n::Locale;
+use sweepx_model::{HumanSizeUnit, ScanSort, ScannedEntry};
+use sweepx_tui::{
+    BrowserModel, BrowserTrash, BrowserTrashReview, PageExit, PageHost, WorkspacePage,
+    run_browser_page, run_workspace,
+};
+
+use crate::trash_command::{TrashCandidate, TrashError};
+use crate::{file_tui, junk_tui, tui_adapter::tui_detail_rescan_provider};
+
+/// Small duplicates cost far more reading than the space they give back.
+const DUPLICATE_MINIMUM_BYTES: u128 = 1024 * 1024;
+
+/// Opens the workspace on an interactive terminal and returns when the user leaves it.
+pub(crate) fn run(
+    context: CoreContext,
+    roots: Vec<PathBuf>,
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    cache_state_root: Option<PathBuf>,
+) -> ExitCode {
+    let locale = context.locale();
+    let text = |zh: &str, en: &str| match locale {
+        Locale::ZhCn => zh.to_owned(),
+        Locale::EnUs => en.to_owned(),
+    };
+    let pages = vec![
+        WorkspacePage::new(text("浏览", "Browse"), {
+            let (context, roots) = (context.clone(), roots.clone());
+            move |host| browse(&context, roots.clone(), unit, sort, host)
+        }),
+        // Known cache locations are few, so their result is usually ready before it is opened.
+        WorkspacePage::new(text("垃圾", "Junk"), move |host| {
+            junk_tui::run_page(locale, unit, sort, cache_state_root.clone(), host)
+        })
+        .in_background(),
+        WorkspacePage::new(text("大文件", "Large files"), {
+            let (context, roots) = (context.clone(), roots.clone());
+            move |host| {
+                let options = file_tui::Options::Large(Default::default());
+                file_tui::run_page(context.clone(), roots.clone(), options, unit, sort, host)
+            }
+        }),
+        WorkspacePage::new(text("重复文件", "Duplicates"), move |host| {
+            let options = file_tui::Options::Duplicates(sweepx_core::DuplicateOptions {
+                minimum_logical_bytes: DUPLICATE_MINIMUM_BYTES.into(),
+                ..Default::default()
+            });
+            file_tui::run_page(context.clone(), roots.clone(), options, unit, sort, host)
+        }),
+    ];
+    match run_workspace(locale, pages) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(8)
+        }
+    }
+}
+
+fn browse(
+    context: &CoreContext,
+    roots: Vec<PathBuf>,
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    host: &mut PageHost,
+) -> Result<PageExit, String> {
+    let request = ScanRequest {
+        roots,
+        state_dir: None,
+    };
+    let scan = scan_for_tui_with_store(
+        context,
+        &request,
+        Option::<&sweepx_core::MemorySnapshotStore>::None,
+    )
+    .map_err(|error| error.to_string())?;
+    let sweepx_core::TuiScanParts {
+        status,
+        scan_id,
+        summary,
+        ..
+    } = scan.into_tui_parts();
+    let provider = tui_detail_rescan_provider(&summary);
+    let model = BrowserModel::from_progressive_roots(
+        context.locale(),
+        status,
+        scan_id,
+        summary.roots,
+        Vec::new(),
+        unit,
+        sort,
+    )
+    .map_err(|error| error.to_string())?;
+    run_browser_page(
+        model,
+        provider,
+        Arc::new(SystemTrash(context.locale())),
+        host,
+    )
+}
+
+/// The same identity-checked move to the system Trash as `sweepx scan --tui`.
+struct SystemTrash(Locale);
+
+impl SystemTrash {
+    fn capture(&self, entry: &ScannedEntry) -> Result<TrashCandidate, String> {
+        TrashCandidate::from_scanned_entry(entry).map_err(|error| self.message(&error))
+    }
+
+    fn message(&self, error: &TrashError) -> String {
+        if self.0 == Locale::EnUs {
+            return error.to_string();
+        }
+        match error {
+            #[cfg(unix)]
+            TrashError::ElevatedRuntime => "以管理员（root）身份运行时不能移到回收站".into(),
+            TrashError::ProtectedPath => "这是系统、个人主目录或回收站本身，不能清理".into(),
+            TrashError::UnsupportedType => "只能清理普通文件和目录".into(),
+            TrashError::Changed | TrashError::MissingLiveIdentity => {
+                "扫描后它有变化，按 r 重新扫描后再试".into()
+            }
+            TrashError::OutcomeUnknown => {
+                "系统说移动成功，但原位置还有这个文件，请先看看回收站".into()
+            }
+            TrashError::Backend {
+                cross_filesystem_linux: true,
+                ..
+            } => "它和回收站不在同一个文件系统，系统不支持移动".into(),
+            other => other.to_string(),
+        }
+    }
+}
+
+impl BrowserTrash for SystemTrash {
+    fn review(&self, entry: &ScannedEntry) -> Result<BrowserTrashReview, String> {
+        let candidate = self.capture(entry)?;
+        Ok(BrowserTrashReview {
+            path: candidate.path().display().to_string(),
+            important: candidate.requires_confirmation(),
+        })
+    }
+
+    fn submit(&self, entry: &ScannedEntry) -> Result<(), String> {
+        self.capture(entry)?
+            .submit()
+            .map_err(|error| self.message(&error))
+    }
+}

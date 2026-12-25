@@ -560,7 +560,7 @@ impl TrashCandidate {
         Self::capture(path, Some(entry))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
