@@ -152,6 +152,15 @@ impl SizeSnapshots {
         self.insert_value(key, observation.aggregate);
     }
 
+    /// Whether a directory of this size would currently be kept.
+    pub(super) fn admits(&self, bytes: u128) -> bool {
+        self.values.len() < MAX_DIRECTORIES
+            || self
+                .order
+                .first_key_value()
+                .is_some_and(|((least, _), _)| *least < bytes)
+    }
+
     fn insert_value(&mut self, key: Key, aggregate: DirectoryAggregate) {
         // Include owned strings, reason vectors, map overhead and both key/value storage. The
         // second cap prevents unusually long scan IDs from defeating the directory-count cap.
@@ -322,6 +331,8 @@ mod tests {
                 },
                 arithmetic_state: ArithmeticState::Exact,
             },
+            depth: 1,
+            recorded: false,
         }
     }
 

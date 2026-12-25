@@ -6,6 +6,8 @@
 use std::sync::Mutex;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod saved_sizes;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod size_snapshots;
 
 use sweepx_core::{CancellationToken, ScanSummary};
@@ -37,6 +39,8 @@ struct LiveTuiDetailRescanProvider {
     logical_only: bool,
     sizes: Mutex<size_snapshots::SizeSnapshots>,
     live_sizes: Mutex<size_snapshots::LiveSizeSnapshots>,
+    /// Sizes kept between runs. Absent where nothing should be written or reused.
+    saved: Option<Mutex<saved_sizes::SavedSizes>>,
     ids: Mutex<DetailEntryIdAllocator>,
     cancel: Mutex<CancellationToken>,
     listing_cancel: Mutex<CancellationToken>,
@@ -132,6 +136,7 @@ fn live_tui_detail_rescan_provider(
         logical_only,
         sizes: Mutex::new(Default::default()),
         live_sizes: Mutex::new(Default::default()),
+        saved: None,
         ids: Mutex::new(ids),
         cancel: Mutex::new(CancellationToken::new()),
         listing_cancel: Mutex::new(CancellationToken::new()),
@@ -239,6 +244,17 @@ impl DetailRescanProvider for TuiDetailRescanProvider {
 }
 
 impl TuiDetailRescanProvider {
+    /// Keeps the measured sizes of whole roots in `directory` and starts from them next time.
+    pub(crate) fn with_saved_sizes(mut self, directory: std::path::PathBuf) -> Self {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if let Some(live) = &mut self.live {
+            live.saved = Some(Mutex::new(saved_sizes::SavedSizes::new(directory)));
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        let _ = directory;
+        self
+    }
+
     fn rescan_for_lane(
         &self,
         request: &TuiDetailRescanRequest,
@@ -286,12 +302,22 @@ impl TuiDetailRescanProvider {
             let mut staged = size_snapshots::SizeSnapshots::default();
             let listing = matches!(
                 request.reason,
-                DetailRescanReason::ProgressiveListing | DetailRescanReason::RefreshListing
+                DetailRescanReason::ProgressiveListing
+                    | DetailRescanReason::RefreshListing
+                    | DetailRescanReason::RefreshChanged
             );
-            if request.reason == DetailRescanReason::RefreshListing
-                && let Ok(mut sizes) = live.sizes.lock()
+            if matches!(
+                request.reason,
+                DetailRescanReason::RefreshListing | DetailRescanReason::RefreshChanged
+            ) && let Ok(mut sizes) = live.sizes.lock()
             {
                 *sizes = Default::default();
+            }
+            if request.reason == DetailRescanReason::RefreshListing
+                && let Some(saved) = &live.saved
+                && let Ok(mut saved) = saved.lock()
+            {
+                saved.forget();
             }
             let scanned = if listing {
                 live.scanner
@@ -319,7 +345,18 @@ impl TuiDetailRescanProvider {
                     });
                 };
                 if live.logical_only {
-                    live.scanner.rescan_logical_with_directory_observations(
+                    // Taken before the walk, so that later changes are found next time.
+                    let (unchanged, mut record) = live
+                        .saved
+                        .as_ref()
+                        .and_then(|saved| saved.lock().ok())
+                        .map_or((None, None), |mut saved| {
+                            saved.start(&request.directory_locator, &cancel)
+                        });
+                    let answer = unchanged.as_ref().map(|unchanged| {
+                        |identity: &sweepx_model::ScanObjectIdentity| unchanged.size_of(identity)
+                    });
+                    let scanned = live.scanner.rescan_logical_with_directory_observations(
                         scanner_request,
                         &mut ids,
                         &cancel,
@@ -328,9 +365,30 @@ impl TuiDetailRescanProvider {
                             if let Ok(mut sizes) = live.live_sizes.lock() {
                                 sizes.insert(&observation);
                             }
+                            if let Some(record) = &mut record {
+                                record.note(&observation, unchanged.as_ref());
+                            }
+                            if observation.recorded
+                                && let Some(unchanged) = &unchanged
+                            {
+                                unchanged.describe_below(&observation, |bytes, size| {
+                                    if staged.admits(bytes) {
+                                        staged.insert(size());
+                                    }
+                                });
+                            }
                             staged.insert(observation);
                         },
-                    )
+                        answer.as_ref().map(|answer| answer as _),
+                    );
+                    if scanned.is_ok()
+                        && let Some(record) = record
+                        && let Some(saved) = &live.saved
+                        && let Ok(mut saved) = saved.lock()
+                    {
+                        saved.finish(record);
+                    }
+                    scanned
                 } else {
                     live.scanner.rescan_with_progress(
                         scanner_request,
@@ -607,6 +665,7 @@ mod tui_detail_rescan_provider_tests {
                 logical_only: true,
                 sizes: Mutex::new(Default::default()),
                 live_sizes: Mutex::new(Default::default()),
+                saved: None,
                 ids: Mutex::new(ids),
                 cancel: Mutex::new(CancellationToken::new()),
                 listing_cancel: Mutex::new(CancellationToken::new()),

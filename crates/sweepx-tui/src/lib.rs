@@ -23,10 +23,12 @@ use thiserror::Error;
 mod browse_page;
 pub mod junk;
 mod live;
+mod scope_page;
 mod terminal_input;
 mod workspace;
 
 pub use browse_page::{BrowserTrash, BrowserTrashReview, run_browser_page};
+pub use scope_page::{ScopeAnswer, ScopeChoice, ScopeFolder, run_scope_picker};
 pub use terminal_input::TerminalEventSource;
 pub use workspace::{
     MAX_WORKSPACE_PAGES, PageBackend, PageEvents, PageExit, PageHost, PageTerminal,

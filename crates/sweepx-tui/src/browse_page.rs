@@ -115,7 +115,7 @@ fn browse<R: BrowserReducer>(
                     reducer.poll_background(model);
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                reducer.reduce(model, BrowserAction::Refresh);
+                reducer.reduce(model, BrowserAction::RefreshChanged);
             }
             Err(message) => {
                 model.notice = Some(match model.locale() {

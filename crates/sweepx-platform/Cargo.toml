@@ -49,5 +49,5 @@ backend-linux = ["dep:libc"]
 backend-macos = ["dep:libc"]
 backend-windows = ["dep:windows-sys"]
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
 tempfile = "3.21.0"

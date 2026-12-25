@@ -41,9 +41,11 @@ use thiserror::Error;
 pub mod change_monitor;
 /// Bounded, handle-relative content streams for explicit content analyses.
 pub mod content;
+pub mod directory_changes;
 /// Nonblocking native I/O admission shared by scanning and private storage.
 pub mod native_handles;
 pub mod privilege;
+pub mod storage;
 
 pub use content::{RegularFileStreamRequest, RegularFileStreamResult, stream_bound_regular_file};
 
