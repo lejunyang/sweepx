@@ -35,6 +35,9 @@ pub mod platform;
 mod quarantine_operation_tests;
 /// Worker-owned junk scans with bounded events and identity-bound refresh.
 pub mod session;
+/// Disk-backed, complete direct-directory inventories for explicit Windows Temp cleanup.
+#[cfg(windows)]
+pub mod temp_inventory;
 /// Native tool-cache formats and independent log-content checks shared by all junk entry points.
 pub mod tool_cache;
 
@@ -277,16 +280,30 @@ impl JunkService {
             .get(&name)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        // Pattern rules are few, admitted and bounded. Merge in catalog order so a pattern cannot
-        // change precedence for exact rules. Ordinary non-target names avoid an allocation.
+        // Pattern rules are few, admitted and bounded. Merge in catalog order; only directories
+        // with the relevant identity-bound markers pay for pattern matching/allocation.
         let observed_parent = parent.and_then(|id| markers.get(id));
+        let observed_own = own.and_then(|id| markers.get(id));
         let mut indices = std::borrow::Cow::Borrowed(exact);
-        if observed_parent.is_some_and(|markers| markers.contains(".rustc_info.json"))
-            && cargo_target_name(&name)
-            && !self.pattern_rules.is_empty()
-        {
-            let owned = indices.to_mut();
-            owned.extend(&self.pattern_rules);
+        for &index in &self.pattern_rules {
+            let matches = match self.rules[index].name_pattern {
+                Some(sweepx_catalog::junk::ProjectNamePattern::CargoTargetName) => {
+                    observed_parent.is_some_and(|markers| markers.contains(".rustc_info.json"))
+                        && cargo_target_name(&name)
+                }
+                Some(sweepx_catalog::junk::ProjectNamePattern::CargoCacheDirectory) => observed_own
+                    .is_some_and(|markers| {
+                        self.own_markers[index]
+                            .iter()
+                            .all(|marker| markers.contains(marker))
+                    }),
+                None => false,
+            };
+            if matches {
+                indices.to_mut().push(index);
+            }
+        }
+        if let std::borrow::Cow::Owned(owned) = &mut indices {
             owned.sort_unstable();
             owned.dedup();
         }
@@ -424,7 +441,13 @@ fn cargo_profile_artifact(entry: &ScannedEntry) -> bool {
 /// must not share the small ordinary detail scan's cumulative directory allowance.
 pub fn scan_limits() -> sweepx_platform::ScanResourceLimits {
     sweepx_platform::ScanResourceLimits {
-        max_visited_entries: 4_194_304,
+        // Traversal work is streamed in bounded batches. Cumulative counts/bytes are not
+        // retained memory: a wide Temp directory must not stop at the old 131,072-child
+        // or 16 MiB enumeration allowance. Metadata, candidate, queue and handle limits
+        // remain independent; cancellation and real permission/identity failures still apply.
+        max_directory_entries: usize::MAX,
+        max_directory_bytes: usize::MAX,
+        max_visited_entries: usize::MAX,
         // A disk-wide request is one root. Let it use the existing global allowance
         // rather than stopping classification at half that budget; total retention
         // remains bounded by the same 256 MiB shared limit.

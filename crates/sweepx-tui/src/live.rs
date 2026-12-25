@@ -1210,6 +1210,10 @@ impl BrowserModel {
         self.levels.is_empty()
     }
 
+    pub(crate) fn at_inspection_root(&self) -> bool {
+        self.inspection.is_some() && self.levels.len() <= 1
+    }
+
     pub fn breadcrumbs(&self) -> Vec<String> {
         std::iter::once(virtual_roots_label(self.locale).to_string())
             .chain(
@@ -2868,6 +2872,11 @@ impl BrowserReducer for ReadOnlyBrowserReducer {
             BrowserAction::MoveUp => model.move_up(),
             BrowserAction::MoveDown => model.move_down(),
             BrowserAction::EnterDirectory => model.enter_selected(),
+            // Inspection is a layer over an existing junk result. At its root, Back closes
+            // that layer; it must never manufacture a new scan scope or silently do nothing.
+            BrowserAction::ReturnToParent if model.at_inspection_root() => {
+                return BrowserControl::Quit;
+            }
             BrowserAction::ReturnToParent => model.return_to_parent(),
             BrowserAction::TogglePathDetail => model.toggle_path_detail(),
             BrowserAction::ToggleReviewPath => model.toggle_review_path(),
@@ -4267,9 +4276,21 @@ fn inspection_state_label(model: &BrowserModel) -> &'static str {
             failure: DetailRescanFailure::AccessDenied,
             ..
         }) => ("没有权限读取", "Permission denied"),
-        Some(DetailRescanState::Stale { .. }) => {
-            ("读取失败，r 重试", "Could not read files; r retries")
-        }
+        Some(DetailRescanState::Stale { failure, .. }) => match failure {
+            DetailRescanFailure::ResourceLimit => (
+                "文件列表达到容量上限",
+                "File listing reached its capacity limit",
+            ),
+            DetailRescanFailure::IdentityMismatch => (
+                "目录已变化，请返回后刷新",
+                "Directory changed; go back and refresh",
+            ),
+            DetailRescanFailure::TimedOut => ("读取超时，r 重试", "Reading timed out; r retries"),
+            DetailRescanFailure::Cancelled => {
+                ("读取已取消，r 重试", "Reading cancelled; r retries")
+            }
+            _ => ("读取失败，r 重试", "Could not read files; r retries"),
+        },
         Some(DetailRescanState::Pending { .. }) => ("正在读取", "Loading"),
         _ if model.current_size_scanning() => ("正在统计大小", "Calculating sizes"),
         _ => ("文件列表", "File list"),
@@ -4456,10 +4477,10 @@ fn inspection_label(locale: Locale) -> &'static str {
 fn inspection_help(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => {
-            "↑/↓ 选择  Enter/→ 进入  Esc/← 返回  Space 标记(≤32)  p 完整路径  q 返回列表"
+            "q 返回列表  ↑/↓ 选择  Enter/→ 进入  Esc/← 上级  Space 标记(≤32)  p 完整路径"
         }
         Locale::EnUs => {
-            "↑/↓ select  Enter/→ open  Esc/← back  Space mark (≤32)  p full path  q back to results"
+            "q back to results  ↑/↓ select  Enter/→ open  Esc/← parent  Space mark (≤32)  p full path"
         }
     }
 }
@@ -4879,6 +4900,111 @@ mod tests {
     }
 
     #[test]
+    fn inspection_back_leaves_children_then_exits_to_the_parent_result_at_its_root() {
+        for code in [KeyCode::Left, KeyCode::Esc, KeyCode::Backspace] {
+            let root = rescan_model(coverage()).nodes[0].entry.clone();
+            let inspection = BrowserModel::from_progressive_inspection(
+                Locale::EnUs,
+                root.clone(),
+                HumanSizeUnit::Bytes,
+                ScanSort::Path,
+            )
+            .unwrap();
+            let mut model = BrowserModel::from_parts_with_inspection(
+                Locale::EnUs,
+                OutputStatus::Partial,
+                Some("scan-live".into()),
+                vec![root],
+                vec![
+                    entry("/root/child", ObjectType::Directory, 2, 1, Some(1)),
+                    entry("/root/child/file", ObjectType::File, 3, 1, Some(2)),
+                ],
+                Vec::new(),
+                BrowserLoadLimits::default(),
+                inspection.inspection,
+            )
+            .unwrap();
+            ReadOnlyBrowserReducer.reduce(&mut model, BrowserAction::EnterDirectory);
+            ReadOnlyBrowserReducer.reduce(&mut model, BrowserAction::EnterDirectory);
+            assert_eq!(model.current_directory(), Some("/root/child"));
+            let action = DefaultBrowserKeyMapper
+                .map_key(&KeyEvent::new(code, KeyModifiers::NONE))
+                .unwrap();
+            assert_eq!(
+                ReadOnlyBrowserReducer.reduce(&mut model, action),
+                BrowserControl::Continue
+            );
+            assert_eq!(model.current_directory(), Some("/root"));
+            assert_eq!(
+                ReadOnlyBrowserReducer.reduce(&mut model, action),
+                BrowserControl::Quit
+            );
+            assert_eq!(model.current_directory(), Some("/root"));
+        }
+        let mut ordinary = rescan_model(coverage());
+        assert_eq!(
+            ReadOnlyBrowserReducer.reduce(&mut ordinary, BrowserAction::ReturnToParent),
+            BrowserControl::Continue
+        );
+        let mut loading = BrowserModel::from_progressive_inspection(
+            Locale::EnUs,
+            rescan_model(coverage()).nodes[0].entry.clone(),
+            HumanSizeUnit::Bytes,
+            ScanSort::Path,
+        )
+        .unwrap();
+        let reducer = DetailRescanBrowserReducer::new(UnavailableDetailRescanProvider).unwrap();
+        reducer.reduce(&mut loading, BrowserAction::EnterDirectory);
+        assert_eq!(
+            reducer.reduce(&mut loading, BrowserAction::ReturnToParent),
+            BrowserControl::Quit
+        );
+        reducer.cancel_background();
+    }
+
+    #[test]
+    fn inspection_distinguishes_capacity_permissions_changes_and_timeout() {
+        for (failure, zh, en) in [
+            (
+                DetailRescanFailure::ResourceLimit,
+                "文件列表达到容量上限",
+                "File listing reached its capacity limit",
+            ),
+            (
+                DetailRescanFailure::AccessDenied,
+                "没有权限读取",
+                "Permission denied",
+            ),
+            (
+                DetailRescanFailure::IdentityMismatch,
+                "目录已变化，请返回后刷新",
+                "Directory changed; go back and refresh",
+            ),
+            (
+                DetailRescanFailure::TimedOut,
+                "读取超时，r 重试",
+                "Reading timed out; r retries",
+            ),
+        ] {
+            for (locale, expected) in [(Locale::ZhCn, zh), (Locale::EnUs, en)] {
+                let mut model = BrowserModel::from_progressive_inspection(
+                    locale,
+                    rescan_model(coverage()).nodes[0].entry.clone(),
+                    HumanSizeUnit::Bytes,
+                    ScanSort::Path,
+                )
+                .unwrap();
+                model.enter_selected();
+                model.nodes[0].detail_rescan_state = DetailRescanState::Stale {
+                    revision: DecimalU128::new(2),
+                    failure,
+                };
+                assert_eq!(inspection_state_label(&model), expected);
+            }
+        }
+    }
+
+    #[test]
     fn inspection_header_and_footer_show_file_state_without_internal_scan_identifiers() {
         let root = rescan_model(coverage()).nodes[0].entry.clone();
         let model = BrowserModel::from_progressive_inspection(
@@ -4889,7 +5015,7 @@ mod tests {
         )
         .unwrap();
         let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| render_live_browser(frame, frame.area(), &model))
             .unwrap();
@@ -4901,6 +5027,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.replace(' ', "").contains("文件详情"));
+        assert!(screen.replace(' ', "").contains("q返回列表"));
         assert!(
             !screen.contains("scan-live")
                 && !screen.contains("partial")

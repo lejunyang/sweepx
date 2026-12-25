@@ -11,6 +11,11 @@ use sweepx_i18n::Locale;
 use sweepx_model::IdentityEvidence;
 use sweepx_model::{NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
 
+pub(crate) mod progress;
+pub(crate) mod reviewed;
+#[cfg(windows)]
+mod windows_recycle;
+
 pub(crate) fn run_cli_trash(
     raw_path: &OsStr,
     format: OutputFormat,
@@ -86,8 +91,7 @@ pub(crate) fn trash_session_candidate(
     {
         return Err("candidate coverage incomplete".into());
     }
-    row.revalidate_native_binding(cancel, sweepx_platform::ScanResourceLimits::default())
-        .map_err(|failure| format!("{}: {}", failure.code, failure.detail))?;
+    revalidate_directory_binding(row, cancel)?;
     sweepx_core::junk::tool_cache::revalidate_for_trash(&row.candidate.rule_id, entry, cancel)?;
     let candidate = TrashCandidate::from_scanned_entry(entry).map_err(|error| error.to_string())?;
     if candidate.requires_confirmation() {
@@ -112,12 +116,37 @@ pub(crate) fn trash_session_candidate(
             return Err(TrashError::Changed.to_string());
         }
     }
-    row.revalidate_native_binding(cancel, sweepx_platform::ScanResourceLimits::default())
-        .map_err(|failure| format!("{}: {}", failure.code, failure.detail))?;
+    revalidate_directory_binding(row, cancel)?;
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
     candidate.submit().map_err(|error| error.to_string())
+}
+
+/// Validate native lineage without enumerating a wide NTFS parent for every selected sibling.
+pub(crate) fn revalidate_directory_binding(
+    row: &sweepx_core::junk::session::JunkSessionCandidate,
+    cancel: &sweepx_core::CancellationToken,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    if let Some(entry) = &row.candidate.source_entry {
+        match sweepx_platform::windows::permanent::validate_selected_directory(entry, cancel) {
+            Ok(()) => return Ok(()),
+            // Unsupported volumes retain the original scanner path. Never retry changed,
+            // denied or cancelled native bindings through a weaker interpretation.
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {}
+            Err(error) => {
+                let code = if error.kind() == io::ErrorKind::Interrupted {
+                    "cancelled"
+                } else {
+                    "refresh_binding_changed"
+                };
+                return Err(format!("{code}: native directory binding: {error}"));
+            }
+        }
+    }
+    row.revalidate_native_binding(cancel, sweepx_core::junk::scan_limits())
+        .map_err(|failure| format!("{}: {}", failure.code, failure.detail))
 }
 
 /// Explicit file selection is independent of junk rules. Worker-only native validation uses
@@ -467,6 +496,20 @@ impl TrashCandidate {
     }
 
     pub(crate) fn submit(self) -> Result<(), TrashError> {
+        self.submit_with(|path| {
+            move_to_system_trash(path).map_err(|error| TrashError::Backend {
+                detail: error.to_string(),
+                cross_filesystem_linux: linux_cross_filesystem_trash(path),
+            })
+        })
+    }
+
+    // Keep final native checks and outcome reconciliation around the single OS adapter seam.
+    // Tests substitute a recoverable fixture move, never a permanent-delete implementation.
+    fn submit_with(
+        self,
+        move_to_trash: impl FnOnce(&Path) -> Result<(), TrashError>,
+    ) -> Result<(), TrashError> {
         let current = std::fs::symlink_metadata(&self.path).map_err(TrashError::Inspect)?;
         if !same_file(&self.metadata, &current) {
             return Err(TrashError::Changed);
@@ -477,10 +520,7 @@ impl TrashCandidate {
         if !same_object(self.identity.as_ref(), &self.path) {
             return Err(TrashError::Changed);
         }
-        move_to_system_trash(&self.path).map_err(|error| TrashError::Backend {
-            detail: error.to_string(),
-            cross_filesystem_linux: linux_cross_filesystem_trash(&self.path),
-        })?;
+        move_to_trash(&self.path)?;
         match std::fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             _ => Err(TrashError::OutcomeUnknown),
@@ -494,6 +534,11 @@ impl TrashCandidate {
 /// hard-cancelled; callers must not claim cancellation proves that a move did not happen.
 /// Some macOS versions omit Finder's Put Back action; recovery by moving out of Trash remains.
 fn move_to_system_trash(path: &Path) -> Result<(), trash::Error> {
+    progress::phase("system");
+    #[cfg(windows)]
+    {
+        windows_recycle::recycle(path)
+    }
     #[cfg(target_os = "macos")]
     {
         use trash::macos::{DeleteMethod, TrashContextExtMacos};
@@ -501,7 +546,7 @@ fn move_to_system_trash(path: &Path) -> Result<(), trash::Error> {
         context.set_delete_method(DeleteMethod::NsFileManager);
         context.delete(path)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         trash::delete(path)
     }
@@ -693,6 +738,46 @@ fn same_path_identity(left: &Path, right: &Path) -> bool {
         (Ok(resolved_left), Ok(resolved_right)) => resolved_left == resolved_right,
         _ => left == right,
     }
+}
+
+/// Whether moving or removing `path` would take a user profile, primary user folder or Windows
+/// system root with it, because it is that directory or one of its ancestors.
+///
+/// A rule root can come from an environment variable such as `HF_HUB_CACHE`, so a matching rule
+/// alone does not prove that the directory is only a cache.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn holds_essential_root(path: &Path) -> bool {
+    const VARIABLES: &[&str] = &[
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PUBLIC",
+        "OneDrive",
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ];
+    let mut roots: Vec<PathBuf> = VARIABLES
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .collect();
+    if let Some(home) = user_home_for_safety() {
+        roots.extend(important_user_dirs(&home));
+    }
+    holds_any_root(path, &roots)
+}
+
+/// Compares resolved directories so case, short names and linked ancestors cannot hide a match.
+fn holds_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    roots.iter().any(|root| {
+        root.starts_with(path)
+            || std::fs::canonicalize(root).is_ok_and(|root| root.starts_with(&resolved))
+    })
 }
 
 fn is_protected_path(path: &Path) -> bool {
@@ -1113,6 +1198,30 @@ mod tests {
                 PathSafety::Protected
             );
         }
+    }
+
+    #[test]
+    fn essential_roots_cover_themselves_and_ancestors_but_not_contents() {
+        let owner = tempfile::tempdir().unwrap();
+        let profile = owner.path().join("Users").join("me");
+        let cache = profile.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let roots = [profile.clone()];
+        assert!(holds_any_root(&profile, &roots));
+        assert!(holds_any_root(&owner.path().join("Users"), &roots));
+        assert!(!holds_any_root(&cache, &roots));
+        assert!(!holds_any_root(&owner.path().join("Users/other"), &roots));
+        #[cfg(unix)]
+        {
+            let alias = owner.path().join("alias");
+            std::os::unix::fs::symlink(owner.path().join("Users"), &alias).unwrap();
+            assert!(holds_any_root(&alias.join("me"), &roots));
+        }
+        let Some(home) = user_home_for_safety().filter(|home| home.is_absolute()) else {
+            return;
+        };
+        assert!(holds_essential_root(&home));
+        assert!(!holds_essential_root(&home.join("Downloads/old-build")));
     }
 
     #[test]

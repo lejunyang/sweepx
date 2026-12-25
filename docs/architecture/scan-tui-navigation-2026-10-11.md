@@ -38,8 +38,10 @@ new scan. A finished incomplete total also kept the same “Scanned size” capt
 
 These are historical observations within one interactive session. They do not establish that an
 unchanged inode still has unchanged descendants; deep edits require explicit refresh. This is not
-a fresh filesystem-fact cache hit or an inference from empty change history. Junk breakdowns retain
-their full-fact accounting and do not consume ordinary size snapshots.
+a fresh filesystem-fact cache hit or an inference from empty change history. Read-only junk file
+inspection now shares this logical-size path and its session-local snapshots. Allocation and
+hard-link uniqueness can remain unknown, and this display reuse never authorizes cleanup.
+The independently callable full-fact scanner retains its separate accounting and work bounds.
 
 ## Native evidence
 

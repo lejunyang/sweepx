@@ -17,9 +17,11 @@ use sweepx_model::{ByteValue, HumanSizeUnit, ScanSort};
 use sweepx_tui::junk::{
     JunkEvent, JunkInspection, JunkIssueKind, JunkOutcome, JunkProvider, JunkRow, run_junk_browser,
 };
+mod cleanup;
 mod items;
 #[cfg(target_os = "linux")]
 mod quarantine;
+mod review;
 
 /// Scan scope selected by the CLI before any worker starts.
 pub(crate) enum ScanScope {
@@ -70,6 +72,7 @@ pub(crate) fn run(
         }
     };
     let mut provider = Provider::new(session);
+    provider.locale = locale;
     provider.scan_mode = scan_mode;
     provider.limits.bytes = candidate_byte_budget;
     #[cfg(target_os = "linux")]
@@ -167,49 +170,66 @@ impl JunkRow for Row {
         use sweepx_core::junk::candidate::JunkExecutionPolicy as Policy;
         let candidate = &self.row.candidate;
         let (zh, en) = if self.preview || !self.current {
+            ("等待本次检查。", "Waiting for the current check.")
+        } else if crate::trash_command::reviewed::retained_project_data(candidate) {
             (
-                "等待本次检查，完成后可查看和选择。",
-                "Waiting for the current check before selection.",
+                "包含 Git 已跟踪的文件、嵌套仓库，或 Git 检查未完成，当前保留。",
+                "Retained: holds Git-tracked files or a nested repository, or the Git check did not finish.",
             )
         } else if !self.row.complete() {
-            (
-                "部分内容未能读取，按 e 查看位置和原因。",
-                "Some contents could not be read; press e for locations and reasons.",
-            )
+            if self.allows_reviewed_trash() {
+                (
+                    "部分内容未读完，大小未完整统计；清理范围包含整个目录。",
+                    "Some contents were not read; size is incomplete. Cleanup includes the entire directory.",
+                )
+            } else {
+                (
+                    "部分内容未能读取，统计不完整。",
+                    "Some contents could not be read; accounting is incomplete.",
+                )
+            }
         } else if matches!(
             candidate.rule_id.as_str(),
             "tool.npm-npx" | "tool.pnpm-store"
         ) {
             (
-                "按 Enter 查看包、版本和清理选项。",
-                "Press Enter for packages, versions and cleanup options.",
+                "包含包、版本及引用信息，使用专用清理流程。",
+                "Contains package, version and reference information; uses a dedicated cleanup workflow.",
             )
         } else if candidate.rule_id == "tool.npm-other-data" {
             (
-                "npm 旧版或其他工具留下的数据。用途尚未确认，按 Enter 查看文件。",
-                "Legacy npm or other tool data. Purpose is unconfirmed; press Enter to inspect files.",
+                "npm 旧版或其他工具留下的数据，用途尚未确认。",
+                "Legacy npm or other tool data; purpose is unconfirmed.",
             )
         } else if candidate.rule_id.starts_with("tool.")
             && candidate.execution_policy != Policy::NativeRevalidationRequired
         {
             (
-                "暂时保留：部分内容的格式或用途尚未确认。按 Enter 查看文件。",
-                "Retained: the format or purpose of some contents is unconfirmed. Press Enter to inspect files.",
+                "部分内容的格式或用途尚未确认，当前保留。",
+                "Retained: the format or purpose of some contents is unconfirmed.",
             )
         } else {
             match candidate.execution_policy {
                 Policy::NativeRevalidationRequired => (
-                    "可选择清理；清理后应用可能重新下载或生成这些内容。",
-                    "Can be selected for cleanup; the application may download or rebuild these contents.",
+                    "应用可能重新生成这些缓存。",
+                    "Applications may rebuild these caches.",
                 ),
-                Policy::NotChecked => ("尚未检查，请刷新。", "Not checked yet; refresh this item."),
+                Policy::NotChecked => ("尚未检查。", "Not checked yet."),
                 Policy::RequireUserDataSelection => (
-                    "包含应用或用户数据，需单独查看和选择。",
-                    "Contains application or user data requiring separate review and selection.",
+                    if self.allows_reviewed_trash() {
+                        "包含应用或用户数据，确认的清理范围是整个目录。"
+                    } else {
+                        "包含应用或用户数据，尚不满足通用清理条件。"
+                    },
+                    if self.allows_reviewed_trash() {
+                        "Contains application/user data; confirmation includes the entire directory."
+                    } else {
+                        "Contains application or user data not admitted to generic cleanup."
+                    },
                 ),
                 Policy::ReportOnly | Policy::RequireProjectOwnershipAndActivity => (
-                    "暂时保留：尚未确认项目是否仍需要这些内容。按 Enter 查看文件。",
-                    "Retained: the project may still need these contents. Press Enter to inspect files.",
+                    "项目可能仍需要这些内容，清理范围包含整个目录。",
+                    "The project may still need these contents; cleanup includes the entire directory.",
                 ),
             }
         };
@@ -223,6 +243,36 @@ impl JunkRow for Row {
     }
     fn report_allows_trash(&self) -> bool {
         self.row.candidate.project_execution_blocker().is_none()
+    }
+    fn allows_reviewed_trash(&self) -> bool {
+        crate::trash_command::reviewed::can_review(&self.row.candidate)
+            && self
+                .row
+                .candidate
+                .source_entry
+                .as_ref()
+                .is_some_and(|entry| {
+                    entry.object_type == sweepx_model::ObjectType::Directory
+                        && entry.coverage.complete
+                        && !entry.coverage.details_lost
+                })
+    }
+    fn allows_batch_review(&self) -> bool {
+        self.allows_reviewed_trash()
+            && (self.rule() != "windows.user-temp"
+                || self
+                    .row
+                    .candidate
+                    .source_entry
+                    .as_ref()
+                    .and_then(|entry| entry.identity.as_ref())
+                    .is_some_and(|identity| identity.parent_id.is_some()))
+    }
+    fn allows_permanent_delete(&self) -> bool {
+        cfg!(windows)
+            && crate::trash_command::reviewed::can_delete_permanently(&self.row.candidate)
+            && self.allows_reviewed_trash()
+            && (self.rule() != "windows.user-temp" || self.allows_batch_review())
     }
     fn retained_bytes(&self) -> usize {
         self.row.estimated_retained_bytes().saturating_add(2048)
@@ -255,20 +305,35 @@ impl Default for RetentionLimits {
 }
 
 struct Provider {
+    locale: Locale,
+    #[cfg(windows)]
+    temp_snapshot: Option<Arc<sweepx_core::junk::temp_inventory::TempInventorySnapshot>>,
     locations: BTreeMap<String, PathBuf>,
     pending_item_refresh: Option<PathBuf>,
     scan_mode: &'static str,
     session: JunkSession,
     rows: BTreeMap<String, Arc<Row>>,
     historical: BTreeSet<String>,
+    // A same-revision scan event captured before a manual cleanup cannot revive its old totals.
+    // Keys are bounded by the admitted registry and removed with their rows.
+    mutated_revision: BTreeMap<String, u64>,
     revision: u64,
     busy: bool,
     complete: bool,
+    // Explicit review may use current bindings from a partial terminal revision, never a
+    // cancelled/failed scan or a registry overflow. Automatic junk selection remains stricter.
+    review_ready: bool,
+    review_preview: Option<review::PendingReview>,
+    review_operation: u64,
     limits: RetentionLimits,
     // Kept across revisions: cancelled Base rows still occupy this private registry.
     retained: usize,
     rejected: bool,
     trash: Option<Receiver<(String, Result<(), String>)>>,
+    cleanup_queue: VecDeque<cleanup::Job>,
+    cleanup_targets: BTreeMap<String, Arc<Row>>,
+    cleanup_progress: Option<crate::trash_command::progress::Shared>,
+    cleanup_progress_at: Option<std::time::Instant>,
     auto_pause: Option<JunkAutoRefreshPause>,
     trash_cancel: CancellationToken,
     pending: VecDeque<JunkEvent>,
@@ -287,6 +352,13 @@ struct Provider {
 // an unbounded succession of replacement workers. Trash and quarantine share this slot.
 static MUTATION_WORKER_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub(crate) struct MutationPermit;
+#[cfg(windows)]
+impl MutationPermit {
+    /// Advisory availability for deferred previews. Execution still acquires its own permit.
+    pub(crate) fn active() -> bool {
+        MUTATION_WORKER_ACTIVE.load(Ordering::Acquire)
+    }
+}
 impl Drop for MutationPermit {
     fn drop(&mut self) {
         MUTATION_WORKER_ACTIVE.store(false, Ordering::Release);
@@ -303,6 +375,45 @@ pub(crate) fn mutation_permit() -> Result<MutationPermit, String> {
 }
 
 impl Provider {
+    fn result_provider(
+        &self,
+        key: Option<&str>,
+        query: &str,
+        scope: Option<&[String]>,
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        #[cfg(windows)]
+        {
+            if key.is_some_and(|key| !self.opens_directory_results(key)) {
+                return Ok(None);
+            }
+            let Some(snapshot) = &self.temp_snapshot else {
+                return Ok(None);
+            };
+            let other = if key.is_none() {
+                self.rows
+                    .values()
+                    .filter(|row| {
+                        row.current
+                            && !self.historical.contains(&row.key)
+                            && scope.is_none_or(|keys| keys.contains(&row.key))
+                            && row.rule() != "windows.user-temp"
+                    })
+                    .map(|row| row.row.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            crate::temp_inventory_tui::provider(snapshot.clone(), other, query.into(), self.locale)
+                .map(Some)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (key, query, scope);
+            Ok(None)
+        }
+    }
+
     fn location_event(
         &mut self,
         revision: u64,
@@ -344,19 +455,30 @@ impl Provider {
 
     fn new(session: JunkSession) -> Self {
         Self {
+            locale: Locale::EnUs,
+            #[cfg(windows)]
+            temp_snapshot: None,
             locations: BTreeMap::new(),
             pending_item_refresh: None,
             scan_mode: "custom",
             session,
             rows: BTreeMap::new(),
             historical: BTreeSet::new(),
+            mutated_revision: BTreeMap::new(),
             revision: 0,
             busy: true,
             complete: false,
+            review_ready: false,
+            review_preview: None,
+            review_operation: 0,
             limits: RetentionLimits::default(),
             retained: 0,
             rejected: false,
             trash: None,
+            cleanup_queue: VecDeque::new(),
+            cleanup_targets: BTreeMap::new(),
+            cleanup_progress: None,
+            cleanup_progress_at: None,
             auto_pause: None,
             trash_cancel: CancellationToken::new(),
             pending: VecDeque::new(),
@@ -386,15 +508,67 @@ impl Provider {
             .collect()
     }
 
+    fn checked_trash_rows(&self, keys: &[String]) -> Result<Vec<Arc<Row>>, String> {
+        if self.busy
+            || !self.review_ready
+            || self.review_preview.is_some()
+            || !self.pending.is_empty()
+        {
+            return Err("complete the scan or refresh first".into());
+        }
+        let rows = self.selected(keys)?;
+        if rows
+            .iter()
+            .any(|row| row.row.candidate.project_execution_blocker().is_some())
+        {
+            return Err(
+                "project rule is report-only or exclusive ownership/activity is unverified".into(),
+            );
+        }
+        if rows
+            .iter()
+            .any(|row| row.row.directory_aggregate().is_none())
+        {
+            return Err("Linux temporary objects require x to preview quarantine and type the full plan confirmation".into());
+        }
+        if rows
+            .iter()
+            .any(|row| !row.current || self.historical.contains(&row.key) || !row.complete())
+        {
+            return Err("refresh selected candidates first".into());
+        }
+        let paths: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                row.row
+                    .observed_native_path()
+                    .ok_or_else(|| "native path unavailable".to_string())
+            })
+            .collect::<Result<_, _>>()?;
+        if paths.iter().enumerate().any(|(index, path)| {
+            paths
+                .iter()
+                .enumerate()
+                .any(|(other, parent)| other != index && path.starts_with(parent))
+        }) {
+            return Err("selection overlaps; select the ancestor or its descendants".into());
+        }
+        Ok(rows)
+    }
+
     fn mutation_busy(&self) -> bool {
         #[cfg(target_os = "linux")]
         if self.quarantine.is_some() {
             return true;
         }
-        self.trash.is_some() || self.pending_item_refresh.is_some()
+        self.trash.is_some()
+            || !self.cleanup_queue.is_empty()
+            || self.pending_item_refresh.is_some()
+            || self.review_preview.is_some()
     }
 
     fn remove_row(&mut self, key: &str) {
+        self.mutated_revision.remove(key);
         if let Some(row) = self.rows.remove(key) {
             self.retained = self.retained.saturating_sub(row.registry_cost());
         }
@@ -426,14 +600,24 @@ impl Provider {
                 return None;
             }
             self.rejected = true;
-            return Some(JunkEvent::Error {
+            return Some(JunkEvent::Issue {
                 revision: self.revision,
-                message: "junk view retention limit; results incomplete".into(),
+                kind: JunkIssueKind::Capacity,
+                detail: format!(
+                    "Candidate view reached its {} MiB / {} item limit; final checks did not finish",
+                    self.limits.bytes / (1024 * 1024),
+                    self.limits.rows
+                ),
             });
         }
         self.retained = retained;
-        if row.current {
+        let mutated = self
+            .mutated_revision
+            .get(&row.key)
+            .is_some_and(|revision| *revision >= row.revision);
+        if row.current && !mutated {
             self.historical.remove(&row.key);
+            self.mutated_revision.remove(&row.key);
         } else {
             self.historical.insert(row.key.clone());
         }
@@ -441,7 +625,7 @@ impl Provider {
         Some(JunkEvent::Candidate {
             revision: row.revision,
             current: row.current,
-            historical: row.preview,
+            historical: row.preview || mutated,
             row,
         })
     }
@@ -490,10 +674,76 @@ impl Provider {
         }
     }
 
+    fn invalidate_uncertain_cleanup(&mut self, key: &str) {
+        let Some(path) = self
+            .rows
+            .get(key)
+            .and_then(|row| row.row.observed_native_path())
+        else {
+            self.mark_historical(key);
+            return;
+        };
+        let related = self
+            .rows
+            .iter()
+            .filter(|(_, row)| {
+                row.row
+                    .observed_native_path()
+                    .is_some_and(|other| path.starts_with(&other) || other.starts_with(&path))
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        for key in related {
+            self.mark_historical(&key);
+            self.pending.push_back(JunkEvent::Invalidated {
+                revision: self.revision,
+                key,
+            });
+        }
+    }
+
     /// Translates one already-bounded worker event; no native observation runs here.
     fn translate_event(&mut self, revision: u64, kind: JunkSessionEventKind) -> Option<JunkEvent> {
         match kind {
+            #[cfg(windows)]
+            JunkSessionEventKind::TempInventory(snapshot) => {
+                let container = snapshot.container();
+                self.temp_snapshot = Some(snapshot);
+                return container.and_then(|(key, row)| {
+                    self.admit(Arc::new(Row {
+                        key: key.to_string(),
+                        native_key: key,
+                        revision,
+                        current: false,
+                        preview: false,
+                        row,
+                    }))
+                });
+            }
             JunkSessionEventKind::Started { scope } => {
+                #[cfg(windows)]
+                if self.temp_snapshot.as_ref().is_some_and(|snapshot| {
+                    let Some(temp) = snapshot.observed_root_path() else {
+                        return true;
+                    };
+                    match &scope {
+                        JunkSessionScope::All => true,
+                        JunkSessionScope::Directories(paths) => paths
+                            .iter()
+                            .any(|path| path.starts_with(&temp) || temp.starts_with(path)),
+                        JunkSessionScope::Selected(keys) => self
+                            .rows
+                            .values()
+                            .filter(|row| keys.contains(&row.native_key))
+                            .filter_map(|row| row.row.observed_native_path())
+                            .any(|path| path.starts_with(&temp) || temp.starts_with(path)),
+                    }
+                }) && let Some(snapshot) = self.temp_snapshot.take()
+                {
+                    snapshot.invalidate();
+                }
+                self.review_preview = None;
+                self.review_ready = false;
                 self.revision = revision;
                 self.busy = true;
                 self.complete = false;
@@ -633,6 +883,9 @@ impl Provider {
                                 sweepx_platform::BoundaryKind::ResourceLimit => {
                                     JunkIssueKind::Capacity
                                 }
+                                sweepx_platform::BoundaryKind::ReparsePoint => {
+                                    JunkIssueKind::LinkedEntry
+                                }
                                 _ => JunkIssueKind::Unavailable,
                             },
                             detail: message,
@@ -694,15 +947,20 @@ impl Provider {
                     if outcome != JunkSessionOutcome::Failed {
                         outcome = JunkSessionOutcome::Partial;
                     }
-                    self.pending.push_back(JunkEvent::Error {
+                    self.pending.push_back(JunkEvent::Issue {
                         revision,
-                        message: "Candidate retention limit reached; scan incomplete. Narrow the scan scope.".into(),
+                        kind: JunkIssueKind::Capacity,
+                        detail: "Candidate retention limit reached; scan incomplete. Narrow the scan scope.".into(),
                     });
                     replaced = false;
                 }
                 self.busy = false;
                 self.complete = outcome == JunkSessionOutcome::Complete && replaced;
-                if !self.complete {
+                // A partial scope cannot prove absence of old rows, but a freshly closed
+                // candidate still carries its own native and recursive coverage evidence.
+                self.review_ready =
+                    !self.rejected && (self.complete || outcome == JunkSessionOutcome::Partial);
+                if !self.review_ready {
                     self.historical.extend(
                         self.rows
                             .values()
@@ -730,8 +988,11 @@ impl Provider {
     fn poll_trash(&mut self) -> Option<JunkEvent> {
         match self.trash.as_ref()?.try_recv() {
             Ok((key, result)) => {
+                self.cleanup_targets.remove(&key);
                 if result.is_err() {
-                    self.mark_historical(&key);
+                    // Permanent cancellation/failure can follow completed unlinks. Keep all
+                    // related accounting historical instead of treating failure as no change.
+                    self.invalidate_uncertain_cleanup(&key);
                 }
                 if result.is_ok() {
                     self.confirmed_moves(std::slice::from_ref(&key));
@@ -744,7 +1005,10 @@ impl Provider {
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.trash = None;
-                self.auto_pause = None;
+                if self.cleanup_queue.is_empty() {
+                    self.auto_pause = None;
+                    self.cleanup_progress = None;
+                }
                 None
             }
         }
@@ -752,6 +1016,127 @@ impl Provider {
 }
 
 impl JunkProvider for Provider {
+    fn directory_results_available(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.temp_snapshot.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    fn opens_directory_results(&self, key: &str) -> bool {
+        #[cfg(windows)]
+        {
+            self.temp_snapshot.as_ref().is_some_and(|snapshot| {
+                self.rows.get(key).is_some_and(|row| {
+                    row.row.candidate.entry_id
+                        == snapshot
+                            .root()
+                            .identity
+                            .as_ref()
+                            .expect("sealed root")
+                            .entry_id
+                })
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = key;
+            false
+        }
+    }
+    fn open_directory_results(
+        &mut self,
+        key: Option<&str>,
+        query: &str,
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        self.result_provider(key, query, None)
+    }
+    fn open_directory_selection(
+        &mut self,
+        keys: &[String],
+    ) -> Result<Option<Box<dyn sweepx_tui::junk::temp_inventory::TempInventoryProvider>>, String>
+    {
+        if !keys.iter().any(|key| self.opens_directory_results(key)) {
+            return Ok(None);
+        }
+        self.result_provider(None, "", Some(keys))
+    }
+    fn directory_results_closed(&mut self, changed: &[String]) {
+        if changed.is_empty() {
+            return;
+        }
+        #[cfg(windows)]
+        let temp_changed = self.temp_snapshot.as_ref().is_some_and(|snapshot| {
+            changed.contains(
+                &snapshot
+                    .root()
+                    .identity
+                    .as_ref()
+                    .expect("snapshot identity")
+                    .entry_id
+                    .to_string(),
+            )
+        });
+        #[cfg(not(windows))]
+        let temp_changed = false;
+        #[cfg(windows)]
+        let temp_root = self
+            .temp_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.observed_root_path());
+        #[cfg(not(windows))]
+        let temp_root: Option<PathBuf> = None;
+        for row in self.rows.values().filter(|row| {
+            changed.contains(&row.row.candidate.entry_id.to_string())
+                || (temp_changed
+                    && temp_root.as_ref().is_some_and(|temp| {
+                        row.row
+                            .observed_native_path()
+                            .is_some_and(|path| path.starts_with(temp))
+                    }))
+        }) {
+            self.mutated_revision.insert(row.key.clone(), self.revision);
+            self.historical.insert(row.key.clone());
+            self.pending.push_back(JunkEvent::Invalidated {
+                revision: self.revision,
+                key: row.key.clone(),
+            });
+        }
+    }
+    fn preview_reviewed_trash(
+        &mut self,
+        key: &str,
+    ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
+        self.prepare_review(key)
+    }
+    fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
+        self.confirm_reviews(operation)
+    }
+    fn preview_reviewed_trash_many(
+        &mut self,
+        keys: &[String],
+    ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
+        self.prepare_reviews(keys)
+    }
+    fn preview_permanent_delete(
+        &mut self,
+        keys: &[String],
+    ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
+        self.prepare_reviews_mode(keys, true)
+    }
+    fn dismiss_reviewed_trash(&mut self, operation: u64) {
+        if self
+            .review_preview
+            .as_ref()
+            .is_some_and(|preview| preview.operation == operation)
+        {
+            self.review_preview = None;
+        }
+    }
     fn grouped(&self) -> bool {
         true
     }
@@ -859,10 +1244,10 @@ impl JunkProvider for Provider {
         Ok(())
     }
     fn inspect(&mut self, key: &str) -> Result<JunkInspection, String> {
-        if self.mutation_busy() {
-            return Err("a cleanup operation is running".into());
-        }
         let row = self.rows.get(key).ok_or("unknown candidate key")?;
+        if self.cleanup_overlaps(row) {
+            return Err("this directory overlaps an active or queued cleanup target".into());
+        }
         if row.preview || row.revision != self.revision || row.row.directory_aggregate().is_none() {
             return Err("refresh this item before opening its files".into());
         }
@@ -896,6 +1281,7 @@ impl JunkProvider for Provider {
         })
     }
     fn poll(&mut self) -> Option<JunkEvent> {
+        self.start_cleanup();
         if let Some(path) = &self.pending_item_refresh {
             match self.session.refresh_directories(std::slice::from_ref(path)) {
                 Ok(_) => {
@@ -933,6 +1319,9 @@ impl JunkProvider for Provider {
         if let Some(event) = self.poll_trash() {
             return Some(event);
         }
+        if let Some(event) = self.poll_cleanup_progress() {
+            return Some(event);
+        }
         // Statistics have no separate table yet; never let a run of nonvisual events starve input.
         for _ in 0..32 {
             let event = self.session.try_next_event()?;
@@ -945,6 +1334,12 @@ impl JunkProvider for Provider {
     }
 
     fn cancel(&mut self) {
+        self.review_preview = None;
+        if !self.cleanup_targets.is_empty() {
+            self.trash_cancel.cancel();
+            return;
+        }
+        self.review_ready = false;
         self.session.cancel();
         self.trash_cancel.cancel();
         #[cfg(target_os = "linux")]
@@ -962,12 +1357,15 @@ impl JunkProvider for Provider {
             self.selected(keys)?
         };
         if keys.is_empty()
-            || rows
-                .iter()
-                .any(|row| !row.current || row.preview || row.row.directory_aggregate().is_none())
+            || rows.iter().any(|row| {
+                row.preview
+                    || (!row.current && !row.complete())
+                    || row.row.directory_aggregate().is_none()
+            })
         {
-            // Historical previews and cancelled Base keys are only display observations.
-            // Refresh all original roots so replacement needs fresh complete observations.
+            // Historical cache previews and incomplete observations need a full refresh.
+            // A closed Base binding can instead request a fresh scoped recheck, without
+            // becoming current or gaining Trash authority before that recheck completes.
             self.session.refresh_all()
         } else {
             self.session
@@ -986,81 +1384,23 @@ impl JunkProvider for Provider {
         let _ = self.session.set_visible_directory(path);
     }
     fn trash(&mut self, keys: &[String]) -> Result<(), String> {
-        if self.busy || !self.complete || self.mutation_busy() || !self.pending.is_empty() {
-            return Err("complete the scan or refresh first".into());
-        }
-        let rows = self.selected(keys)?;
-        if rows
-            .iter()
-            .any(|row| row.row.candidate.project_execution_blocker().is_some())
-        {
-            return Err(
-                "project rule is report-only or exclusive ownership/activity is unverified".into(),
-            );
-        }
-        if rows
-            .iter()
-            .any(|row| row.row.directory_aggregate().is_none())
-        {
-            return Err("Linux temporary objects require x to preview quarantine and type the full plan confirmation".into());
-        }
-        if rows
-            .iter()
-            .any(|row| !row.current || self.historical.contains(&row.key) || !row.complete())
-        {
-            return Err("refresh selected candidates first".into());
-        }
-        let paths: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                row.row
-                    .observed_native_path()
-                    .ok_or_else(|| "native path unavailable".to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        if paths.iter().enumerate().any(|(index, path)| {
-            paths
-                .iter()
-                .enumerate()
-                .any(|(other, parent)| other != index && path.starts_with(parent))
-        }) {
-            return Err("selection overlaps; select the ancestor or its descendants".into());
-        }
+        let rows = self.checked_trash_rows(keys)?;
         let pause = self
             .session
             .suspend_auto_refresh()
             .map_err(|error| error.to_string())?;
-        let native_pause = pause.clone();
-        let permit = mutation_permit()?;
-        let (sender, receiver) = sync_channel(1);
-        self.trash_cancel = CancellationToken::new();
-        let cancel = self.trash_cancel.clone();
-        std::thread::Builder::new()
-            .name("sweepx-junk-trash".into())
-            .spawn(move || {
-                let _permit = permit;
-                let _pause = native_pause;
-                for row in &rows {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::trash_command::trash_session_candidate(&row.row, &cancel)
-                    }))
-                    .unwrap_or_else(|_| Err("Trash worker panicked; outcome unknown".into()));
-                    if sender.send((row.key.clone(), result)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-        self.trash = Some(receiver);
-        self.auto_pause = Some(pause);
-        Ok(())
+        self.queue_cleanup(rows, crate::trash_command::trash_session_candidate, pause)
     }
     fn close(&mut self) {
         if !self.closed {
             self.closed = true;
+            self.review_preview = None;
             self.session.close();
             self.trash_cancel.cancel();
             self.trash = None;
+            self.cleanup_queue.clear();
+            self.cleanup_targets.clear();
+            self.cleanup_progress = None;
             self.auto_pause = None;
             self.rows.clear();
             self.historical.clear();

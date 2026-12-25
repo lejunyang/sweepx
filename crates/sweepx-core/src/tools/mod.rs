@@ -34,17 +34,21 @@ pub(crate) fn pnpm_store_hints(
                 ".local/share/pnpm/store",
                 "pnpm/store",
             ]
-            .map(|relative| home.join(relative)),
+            .map(|relative| {
+                let mut path = home.to_path_buf();
+                path.extend(relative.split('/'));
+                path
+            }),
         );
     }
     if let Some(local) = local {
-        paths.push(local.join("pnpm/store"));
+        paths.push(local.join("pnpm").join("store"));
     }
     if let Some(data) = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute())
     {
-        paths.push(data.join("pnpm/store"));
+        paths.push(data.join("pnpm").join("store"));
     }
     paths
 }

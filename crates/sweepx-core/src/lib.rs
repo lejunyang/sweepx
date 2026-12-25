@@ -1065,7 +1065,7 @@ pub fn scan_for_output_with_store<S: SnapshotStore>(
         store,
         ScannerOptions {
             accelerated_preview: false,
-            ..ScannerOptions::default()
+            ..analysis.map_or_else(ScannerOptions::default, large_files::scanner_options)
         },
         None,
         None,

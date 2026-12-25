@@ -7,6 +7,21 @@ use sweepx_analysis::{
 };
 use sweepx_scanner::ClassifiedScanObserver;
 
+/// Selects traversal defaults without changing independent retention and native I/O bounds.
+/// Large-file work streams until completion/cancellation; duplicate-content work keeps its caps.
+pub(super) fn scanner_options(options: FileAnalysisOptions<'_>) -> ScannerOptions {
+    let mut options_out = ScannerOptions::default();
+    if matches!(options, FileAnalysisOptions::Large(_)) {
+        // Cumulative work is not retained memory. A size ranking continues until the walk
+        // finishes or is cancelled; native batches, handles, active states, detail and top-K
+        // still have independent admission bounds. Lower-level callers can set work caps.
+        options_out.resource_limits.max_directory_entries = usize::MAX;
+        options_out.resource_limits.max_directory_bytes = usize::MAX;
+        options_out.resource_limits.max_visited_entries = usize::MAX;
+    }
+    options_out
+}
+
 /// Runs the ordinary read-only scan and an independent bounded file ranking in the same walk.
 /// Every current file reaches the ranking before optional scan-row truncation. Logical size
 /// does not classify junk or grant deletion authority. Intended to run on a caller's worker;
@@ -24,7 +39,7 @@ pub fn scan_large_files_with_store<S: SnapshotStore>(
         context,
         request,
         store,
-        ScannerOptions::default(),
+        scanner_options(FileAnalysisOptions::Large(options)),
         None,
         None,
         None,
@@ -100,7 +115,7 @@ pub fn scan_file_analysis_completion_with_observer<S: SnapshotStore>(
         context,
         request,
         store,
-        ScannerOptions::default(),
+        scanner_options(options),
         None,
         None,
         None,
@@ -146,7 +161,7 @@ pub fn scan_file_analysis_with_observer<S: SnapshotStore>(
         context,
         request,
         store,
-        ScannerOptions::default(),
+        scanner_options(options),
         None,
         None,
         None,
@@ -322,6 +337,10 @@ impl ClassifiedScanObserver for FileAnalysisObserver<'_> {
         false
     }
 
+    fn streams_directory_coverage(&self) -> bool {
+        matches!(&self.collector, FileCollector::Large(_))
+    }
+
     fn on_progress(&mut self, _root: &Path, event: &ProgressEvent) {
         match event {
             ProgressEvent::RootAccepted { path } => self.current_root = Some(path.clone()),
@@ -432,6 +451,22 @@ mod tests {
             Locale::EnUs,
             sweepx_i18n::LocaleSource::Explicit,
         ))
+    }
+
+    // Include host-created ordinary files in the oracle without following links or assuming
+    // enumeration order. Fixtures have no concurrent writers or mounted descendants.
+    fn ordinary_file_lengths(root: &Path) -> Vec<(PathBuf, u128)> {
+        let mut result = Vec::new();
+        for child in fs::read_dir(root).unwrap() {
+            let path = child.unwrap().path();
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            if metadata.is_dir() {
+                result.extend(ordinary_file_lengths(&path));
+            } else if metadata.is_file() {
+                result.push((path, metadata.len().into()));
+            }
+        }
+        result
     }
 
     #[test]
@@ -803,10 +838,19 @@ mod tests {
         options: &LargeFileOptions,
         cancel: &CancellationToken,
     ) -> ScanSuccess {
+        scan_roots(&[root.into()], limits, options, cancel)
+    }
+
+    fn scan_roots(
+        roots: &[PathBuf],
+        limits: ScanResourceLimits,
+        options: &LargeFileOptions,
+        cancel: &CancellationToken,
+    ) -> ScanSuccess {
         scan_with_store_options(
             &context(),
             &ScanRequest {
-                roots: vec![root.into()],
+                roots: roots.to_vec(),
                 state_dir: None,
             },
             Option::<&MemorySnapshotStore>::None,
@@ -834,6 +878,191 @@ mod tests {
         let mut report = result.output.data["largeFiles"].clone();
         report["files"] = decamelize_json_keys(report["files"].take());
         serde_json::from_value(report).unwrap()
+    }
+
+    #[test]
+    fn large_files_keep_walking_after_directory_aggregate_retention_is_full() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture_root(&fixture);
+        for index in 0..24 {
+            let directory = root.join(format!("branch-{index:02}"));
+            fs::create_dir(&directory).unwrap();
+            let path = directory.join("payload");
+            fs::write(&path, vec![b'x'; index + 1]).unwrap();
+        }
+        // Stat the fixture independently; no ordering assumption about directory enumeration.
+        let mut expected = ordinary_file_lengths(&root);
+        let expected_bytes: u128 = expected.iter().map(|(_, bytes)| bytes).sum();
+        expected.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        let result = scan(
+            &root,
+            ScanResourceLimits {
+                max_retained_aggregates: 4,
+                max_retained_entries: 1,
+                max_frontier_entries: 3,
+                max_directory_batch_entries: 8,
+                ..Default::default()
+            },
+            &LargeFileOptions {
+                minimum_logical_bytes: 0.into(),
+                max_files: 3,
+                ..Default::default()
+            },
+            &CancellationToken::new(),
+        );
+        let ranking = report(&result);
+        assert!(ranking.complete, "{:?}", ranking.incomplete_reasons);
+        assert_eq!(ranking.observed_files.0, expected.len() as u128);
+        assert_eq!(ranking.files.len(), 3);
+        for (actual, (_, bytes)) in ranking.files.iter().zip(&expected) {
+            assert!(expected.iter().any(|(path, expected_bytes)| path
+                == Path::new(&actual.display_path)
+                && expected_bytes == bytes));
+            assert_eq!(
+                actual.logical_bytes,
+                EvidenceValue::Known {
+                    value: (*bytes).into()
+                }
+            );
+        }
+        assert_eq!(result.output.status, OutputStatus::Partial);
+        assert!(result.summary.aggregates.len() <= 4);
+        assert_eq!(result.summary.entries.len(), 1);
+        let root_id = result.summary.roots[0]
+            .identity
+            .as_ref()
+            .unwrap()
+            .entry_id
+            .as_str();
+        let aggregate = result
+            .summary
+            .aggregates
+            .iter()
+            .find(|aggregate| aggregate.directory_identity == root_id)
+            .unwrap();
+        assert!(aggregate.coverage.complete);
+        assert_eq!(
+            aggregate.apparent_logical_bytes,
+            EvidenceValue::Known {
+                value: expected_bytes.into()
+            }
+        );
+        // Directory summaries do not build a whole-tree native identity index. The ranked
+        // files keep their full metadata, while aggregate uniqueness/allocation stay unknown.
+        assert!(matches!(
+            aggregate.unique_logical_bytes,
+            EvidenceValue::Unknown { .. }
+        ));
+        assert!(matches!(
+            aggregate.filesystem_reported_allocated_bytes,
+            EvidenceValue::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn large_files_keep_each_root_summary_when_child_aggregate_detail_is_evicted() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture_root(&fixture);
+        let roots: Vec<_> = ["a", "b", "c"].map(|name| base.join(name)).into();
+        let mut expected = BTreeMap::new();
+        let mut expected_files = Vec::new();
+        for (index, root) in roots.iter().enumerate() {
+            fs::create_dir(root).unwrap();
+            for branch in 0..8 {
+                let directory = root.join(format!("branch-{branch}"));
+                fs::create_dir(&directory).unwrap();
+                let file = directory.join("payload");
+                fs::write(&file, vec![b'x'; index * 8 + branch + 1]).unwrap();
+            }
+            let files = ordinary_file_lengths(root);
+            expected.insert(
+                root.clone(),
+                files.iter().map(|(_, bytes)| bytes).sum::<u128>(),
+            );
+            expected_files.extend(files);
+        }
+        let result = scan_roots(
+            &roots,
+            ScanResourceLimits {
+                max_retained_aggregates: 4,
+                max_frontier_entries: 3,
+                max_directory_batch_entries: 4,
+                ..Default::default()
+            },
+            &LargeFileOptions {
+                minimum_logical_bytes: 0.into(),
+                max_files: 1,
+                ..Default::default()
+            },
+            &CancellationToken::new(),
+        );
+        let ranking = report(&result);
+        assert!(ranking.complete, "{:?}", ranking.incomplete_reasons);
+        assert_eq!(ranking.observed_files.0, expected_files.len() as u128);
+        let largest = expected_files
+            .iter()
+            .map(|(_, bytes)| *bytes)
+            .max()
+            .unwrap();
+        assert_eq!(
+            ranking.files[0].logical_bytes,
+            EvidenceValue::Known {
+                value: largest.into()
+            }
+        );
+        assert!(expected_files.iter().any(|(path, bytes)| path
+            == Path::new(&ranking.files[0].display_path)
+            && *bytes == largest));
+        assert!(result.summary.aggregates.len() <= 4);
+        for entry in &result.summary.roots {
+            let id = entry.identity.as_ref().unwrap().entry_id.as_str();
+            let aggregate = result
+                .summary
+                .aggregates
+                .iter()
+                .find(|aggregate| aggregate.directory_identity == id)
+                .unwrap();
+            assert!(aggregate.coverage.complete);
+            assert_eq!(
+                aggregate.apparent_logical_bytes,
+                EvidenceValue::Known {
+                    value: expected[Path::new(&entry.display_path)].into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn large_files_still_refuse_descent_when_active_directory_state_is_full() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture_root(&fixture);
+        let nested = root.join("nested").join("last");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("unobserved"), b"preserved").unwrap();
+        let result = scan(
+            &root,
+            ScanResourceLimits {
+                max_retained_aggregates: 2,
+                ..Default::default()
+            },
+            &LargeFileOptions {
+                minimum_logical_bytes: 0.into(),
+                ..Default::default()
+            },
+            &CancellationToken::new(),
+        );
+        let ranking = report(&result);
+        assert!(!ranking.complete);
+        assert!(ranking.files.is_empty());
+        assert!(
+            result
+                .summary
+                .boundaries
+                .iter()
+                .any(|boundary| boundary.path == nested
+                    && boundary.detail == "retained aggregate limit exceeded")
+        );
+        assert_eq!(result.output.status, OutputStatus::Partial);
     }
 
     #[test]

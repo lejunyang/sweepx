@@ -9,8 +9,8 @@ pub use acceleration::{
 };
 pub use detail_rescan::{
     DETAIL_SCAN_MIN_ORDINAL, DetailEntryIdAllocator, DetailRescanError, DetailRescanProgress,
-    DetailRescanRequest, DetailRescanResult, DetailRescanner, DirectorySizeObservation,
-    FileContentError, FileContentRequest,
+    DetailRescanRequest, DetailRescanResult, DetailRescanner, DirectChildObservation,
+    DirectorySizeObservation, FileContentError, FileContentRequest,
 };
 pub use locator_reader::{
     CargoConfigMemberObservation, CargoConfigMemberPresenceObservation, CargoConfigPairConsistency,
@@ -266,10 +266,23 @@ pub trait ScanSink {
     }
 
     /// Whether final aggregates may arrive when a subtree closes, before the root finishes.
-    /// The subtree and its parent must have finished enumeration. Consumers opting in must
-    /// not require marker observations from other directories; aggregate ordering may change.
+    /// Marker-dependent consumers wait for parent enumeration. Consumers streaming independent
+    /// coverage may close earlier; aggregate ordering may change.
     fn accepts_closed_subtrees(&self) -> bool {
+        self.streams_directory_coverage()
+    }
+
+    /// Accepts terminal subtrees independently of parent/sibling marker enumeration, including
+    /// incomplete subtrees. File-only analyses may release these states after their bytes and
+    /// gaps have reached every ancestor; classifiers requiring sibling markers must not opt in.
+    fn streams_directory_coverage(&self) -> bool {
         false
+    }
+
+    /// Per-directory opt-in to close terminal coverage without sibling markers. The default
+    /// preserves the global contract; scoped classifiers may opt in only with independent facts.
+    fn streams_directory_coverage_for(&self, _id: &ScanEntryId) -> bool {
+        self.streams_directory_coverage()
     }
 
     /// Reports statistics from a committed directory batch, before recursive coverage is known.
@@ -387,6 +400,18 @@ pub trait SubtreeReuse: Sync {
 /// Only matching rows and aggregates are retained.
 /// Provisional live statistics cannot establish marker absence or a final rule decision.
 pub trait JunkClassifier {
+    /// Whether this directory's final classification needs no parent/sibling marker evidence.
+    /// Enables immediate postorder release even for incomplete subtrees. Implementations must
+    /// never infer absent markers from this opt-in; native scope rules can use independent facts.
+    fn can_classify_without_parent_markers(&self, _entry: &ScannedEntry) -> bool {
+        false
+    }
+    /// Whether an unclassified Git directory/gitfile is needed for later project enrichment.
+    /// Return false only when no retained project candidate depends on that boundary. This
+    /// drops auxiliary evidence, not traversal or native identity checks for retained rows.
+    fn needs_repository_evidence(&self, _entry: &ScannedEntry) -> bool {
+        true
+    }
     /// Whether decisions depend only on this entry and its own/parent file-marker sets.
     ///
     /// Opting in permits classification after complete subtree and parent enumeration, using
@@ -424,6 +449,20 @@ pub trait JunkClassifier {
         self.classify(entry, files)
     }
 
+    /// Classifies a closed directory with its final recursive facts and the same marker sets.
+    /// Implementations may coalesce reporting scopes (for example a temporary workspace)
+    /// without retaining every nested candidate. Unknown or incomplete totals must not be
+    /// treated as empty. The default preserves existing rule evaluation and precedence.
+    fn classify_closed_directory(
+        &self,
+        entry: &ScannedEntry,
+        _aggregate: &DirectoryAggregate,
+        files: &BTreeMap<ScanEntryId, BTreeSet<String>>,
+        directories: &BTreeMap<ScanEntryId, BTreeMap<String, ScanEntryId>>,
+    ) -> Option<String> {
+        self.classify_with_directory_markers(entry, files, directories)
+    }
+
     /// Returns the stable id of the rule that makes this directory a junk candidate, or
     /// `None` when no rule matches.
     ///
@@ -447,9 +486,20 @@ pub trait JunkClassifier {
 /// and rule decision have been admitted. This interface does not provide Git enrichment, a UI
 /// queue or execution authority. Cancellation uses the scan's existing token.
 pub trait ClassifiedScanObserver {
+    /// Observes an admitted scan root before optional root retention. Separate from non-root
+    /// entries so existing file/candidate observers keep their historical callback scope.
+    fn on_root(&mut self, _entry: &ScannedEntry) {}
     /// Observes each current entry before optional row retention or directory classification.
     /// A borrowed fact is not execution authorization; expensive work belongs off the UI thread.
     fn on_entry(&mut self, _entry: &ScannedEntry) {}
+
+    /// The directory's direct native enumeration finished without truncation or cancellation.
+    /// Descendant traversal may still be running; this never claims complete recursive size.
+    fn on_directory_enumerated(&mut self, _id: &ScanEntryId) {}
+
+    /// Final statistics for an observed directory, before classification or row retention.
+    /// Unclassified small directories have the same accounting contract as candidate rows.
+    fn on_directory_closed(&mut self, _entry: &ScannedEntry, _aggregate: &DirectoryAggregate) {}
 
     /// Requests current file metadata rather than logical-length-only cache reuse.
     /// Required for analyses consuming `on_entry` for every regular file, including backends
@@ -462,6 +512,15 @@ pub trait ClassifiedScanObserver {
     /// Defaults to true for existing interactive consumers; file-only analyses can avoid them.
     fn wants_directory_progress(&self) -> bool {
         true
+    }
+
+    /// Opts an ordinary file-only observer into streaming directory coverage. Closed states
+    /// can be discarded before siblings finish, including incomplete subtrees. Retained rows
+    /// and aggregates remain bounded detail; directory unique/allocation totals stay unknown
+    /// rather than retaining an unbounded hard-link index. Native file observations are intact.
+    /// Classified scans ignore this option because their marker dependencies are different.
+    fn streams_directory_coverage(&self) -> bool {
+        false
     }
 
     /// Reports progress even when the retained progress log is full.
@@ -553,6 +612,10 @@ struct CollectingScanSink<'a> {
     /// Ordinary detail rows share a byte allowance because native ancestor recipes make a
     /// deep entry much larger than a shallow one. Counts alone do not bound that storage.
     retained_entry_bytes: usize,
+    // File-only observers consume native coverage before bounded aggregate detail is dropped.
+    // A prefix of root aggregates survives child-detail eviction whenever the cap permits it.
+    streaming_file_analysis: bool,
+    retained_root_aggregates: usize,
     /// When present, the sink runs in junk mode: non-directory rows feed only the marker index,
     /// and directory rows are classified when their aggregate is pushed.
     classifier: Option<&'a dyn JunkClassifier>,
@@ -615,6 +678,8 @@ impl<'a> CollectingScanSink<'a> {
             detail_overflow_count: 0,
             retained_directories: 0,
             retained_entry_bytes: 0,
+            streaming_file_analysis: false,
+            retained_root_aggregates: 0,
             classifier: None,
             observer: None,
             pending_directories: BTreeMap::new(),
@@ -787,11 +852,22 @@ impl<'a> CollectingScanSink<'a> {
     /// A missing required marker can make a negative predicate spuriously match. Once facts
     /// were lost, skip remaining classification for this root and report partial coverage of
     /// classification, while the ordinary traversal still computes its filesystem totals.
-    fn classify_pending(&mut self, id: &ScanEntryId) -> Option<bool> {
+    fn classify_pending(
+        &mut self,
+        id: &ScanEntryId,
+        aggregate: &DirectoryAggregate,
+    ) -> Option<bool> {
         let entry = self.pending_directories.remove(id)?;
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_directory_closed(&entry, aggregate);
+        }
         let is_root = self.pending_root_ids.remove(id);
         let cost = Self::row_cost(&entry);
-        let complete_markers = !self.scoped
+        let independent = self
+            .classifier
+            .is_some_and(|classifier| classifier.can_classify_without_parent_markers(&entry));
+        let complete_markers = independent
+            || !self.scoped
             || (self.enumerated_directories.contains(id)
                 && entry
                     .identity
@@ -803,8 +879,9 @@ impl<'a> CollectingScanSink<'a> {
         } else {
             self.classifier
                 .expect("classified sink carries a classifier")
-                .classify_with_directory_markers(
+                .classify_closed_directory(
                     &entry,
+                    aggregate,
                     &self.file_markers,
                     &self.directory_markers,
                 )
@@ -814,6 +891,9 @@ impl<'a> CollectingScanSink<'a> {
         else {
             if !self.retain_directory_index
                 && native_basename_marker(&entry.native_basename).as_deref() == Some(".git")
+                && self
+                    .classifier
+                    .is_some_and(|classifier| classifier.needs_repository_evidence(&entry))
             {
                 // Native directory and gitfile rows are sparse repository evidence. Their
                 // locator carries every observed ancestor, so no whole-tree parent map is needed.
@@ -907,6 +987,9 @@ impl<'a> CollectingScanSink<'a> {
 
 impl ScanSink for CollectingScanSink<'_> {
     fn push_root(&mut self, root: &Path, entry: ScannedEntry) -> Result<(), ScanError> {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_root(&entry);
+        }
         if self.classifier.is_some() {
             // Hold the root until its aggregate arrives; it is classified there like every
             // directory, then routed to `summary.roots`.
@@ -990,6 +1073,9 @@ impl ScanSink for CollectingScanSink<'_> {
                     // project marker. Preserve its native parent lineage without retaining every
                     // file row; loss consumes the same required-evidence budget as directories.
                     if native_basename_marker(&entry.native_basename).as_deref() == Some(".git")
+                        && self
+                            .classifier
+                            .is_some_and(|classifier| classifier.needs_repository_evidence(&entry))
                         && self.admit_metadata(Self::row_cost(&entry), true)
                     {
                         self.summary.entries.push(entry);
@@ -1082,9 +1168,10 @@ impl ScanSink for CollectingScanSink<'_> {
             // The aggregate id names the now-complete directory: classify its pending row first,
             // and retain the aggregate only when this directory is itself a junk candidate.
             let id = ScanEntryId::from_loaded(aggregate.directory_identity.clone());
+            let independent = self.streams_directory_coverage_for(&id);
             let mut classified_root = None;
             if !self.retain_directory_index {
-                classified_root = self.classify_pending(&id);
+                classified_root = self.classify_pending(&id, &aggregate);
             }
             // Candidate coverage is required for Git interpretation. The full index is optional
             // for local evaluators: unrelated completed directories need no post-scan coverage.
@@ -1104,9 +1191,9 @@ impl ScanSink for CollectingScanSink<'_> {
                     .insert(id.clone(), aggregate.coverage.clone());
             }
             if self.retain_directory_index {
-                classified_root = self.classify_pending(&id);
+                classified_root = self.classify_pending(&id, &aggregate);
             }
-            if !self.retain_directory_index && aggregate.coverage.complete {
+            if !self.retain_directory_index && (aggregate.coverage.complete || independent) {
                 // Complete postorder closure means every child has already consumed these own
                 // markers. Incomplete root-end aggregates may arrive parent-first; keep theirs.
                 if let Some(markers) = self.file_markers.remove(&id) {
@@ -1170,6 +1257,30 @@ impl ScanSink for CollectingScanSink<'_> {
             self.summary.aggregates.push(aggregate);
             return Ok(());
         }
+        if self.streaming_file_analysis {
+            let is_root = self
+                .summary
+                .roots
+                .last()
+                .and_then(|row| row.identity.as_ref())
+                .is_some_and(|id| id.entry_id.as_str() == aggregate.directory_identity);
+            if self.summary.aggregates.len() >= self.limits.max_retained_aggregates {
+                self.mark_detail_overflow(root, root, "retained aggregate detail cap exceeded");
+                if !is_root || self.retained_root_aggregates == self.summary.aggregates.len() {
+                    return Ok(());
+                }
+                self.summary.aggregates.pop();
+            }
+            self.summary.aggregates.push(aggregate);
+            if is_root {
+                let last = self.summary.aggregates.len() - 1;
+                self.summary
+                    .aggregates
+                    .swap(self.retained_root_aggregates, last);
+                self.retained_root_aggregates += 1;
+            }
+            return Ok(());
+        }
         if self.summary.aggregates.len() >= self.limits.max_retained_aggregates {
             self.mark_overflow(
                 root,
@@ -1211,11 +1322,28 @@ impl ScanSink for CollectingScanSink<'_> {
     }
 
     fn accepts_closed_subtrees(&self) -> bool {
-        self.classifier
-            .is_some_and(JunkClassifier::uses_only_local_markers)
+        self.streaming_file_analysis
+            || self
+                .classifier
+                .is_some_and(JunkClassifier::uses_only_local_markers)
+    }
+
+    fn streams_directory_coverage(&self) -> bool {
+        self.streaming_file_analysis
+    }
+
+    fn streams_directory_coverage_for(&self, id: &ScanEntryId) -> bool {
+        self.streaming_file_analysis
+            || self.pending_directories.get(id).is_some_and(|entry| {
+                self.classifier
+                    .is_some_and(|classifier| classifier.can_classify_without_parent_markers(entry))
+            })
     }
 
     fn note_directory_enumerated(&mut self, id: &ScanEntryId) {
+        if let Some(observer) = self.observer.as_deref_mut() {
+            observer.on_directory_enumerated(id);
+        }
         if self.scoped && self.admit_metadata(128usize.saturating_add(id.as_str().len()), true) {
             self.enumerated_directories.insert(id.clone());
         }
@@ -1544,8 +1672,13 @@ fn prepare_directory_task<P: PlatformScanner + ?Sized>(
             .estimated_retained_bytes()
             .and_then(|bytes| total.checked_add(bytes))
     });
-    if batch_entries > requested_batch_limits.max_batch_entries
-        || batch_bytes.is_none_or(|bytes| bytes > requested_batch_limits.max_batch_bytes)
+    // Deferred children are a subset of a previously validated and charged batch. The
+    // remaining cumulative allowance may now be smaller than that subset; checking it
+    // again would mistake a valid replay for a backend contract violation. Only fresh
+    // enumeration consumes the requested allowance; replay stays bounded by its old batch.
+    if !replaying_backlog
+        && (batch_entries > requested_batch_limits.max_batch_entries
+            || batch_bytes.is_none_or(|bytes| bytes > requested_batch_limits.max_batch_bytes))
     {
         return DirectoryTaskResult {
             ticket,
@@ -1787,6 +1920,8 @@ where
     /// Runs the ordinary metadata walk with borrowed observations before row retention.
     /// Independent analyses can consume every current file without buffering the full listing.
     /// Cancellation and filesystem/resource boundaries use the same traversal as `scan`.
+    /// File-only observers can opt into streaming coverage so retained aggregate detail no
+    /// longer consumes the active-directory allowance or truncates subsequent traversal.
     pub fn scan_with_observer(
         &self,
         roots: &[ScanRoot],
@@ -1794,6 +1929,7 @@ where
         observer: &mut dyn ClassifiedScanObserver,
     ) -> Result<ScanSummary, ScanError> {
         let mut sink = CollectingScanSink::new(self.options.resource_limits);
+        sink.streaming_file_analysis = observer.streams_directory_coverage();
         sink.observer = Some(observer);
         self.scan_with_sink(roots, cancel, None, &mut sink)?;
         Ok(sink.summary)
@@ -2028,9 +2164,14 @@ where
                 )?;
                 break;
             }
-            if sink.retained_aggregate_count()
-                >= self.options.resource_limits.max_retained_aggregates
-            {
+            // File-only streaming keeps bounded summaries separately from active traversal
+            // states. Retained detail must not consume the next root's working allowance.
+            let retained_aggregate_count = if sink.streams_directory_coverage() {
+                0
+            } else {
+                sink.retained_aggregate_count()
+            };
+            if retained_aggregate_count >= self.options.resource_limits.max_retained_aggregates {
                 sink.push_progress(
                     root.path(),
                     ProgressEvent::ResourceLimit {
@@ -2560,8 +2701,22 @@ where
                                 &boundary.path,
                                 boundary.reason.clone(),
                             );
-                            sink.push_progress(&root_path, ProgressEvent::ResourceLimit { path })?;
+                            sink.push_progress(
+                                &root_path,
+                                ProgressEvent::ResourceLimit { path: path.clone() },
+                            )?;
                             sink.push_boundary(&root_path, boundary)?;
+                            if sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                            {
+                                finish_subtree_batch(
+                                    &root_path,
+                                    &path,
+                                    &self.options.scan_id,
+                                    &mut directory_states,
+                                    sink,
+                                )?;
+                            }
                             continue;
                         }
                         DirectoryTaskOutcome::Cancelled { path } => {
@@ -2581,10 +2736,21 @@ where
                             sink.push_progress(
                                 &root_path,
                                 ProgressEvent::Error {
-                                    path,
+                                    path: path.clone(),
                                     reason: ReasonCode::IncompleteStreamCoverage,
                                 },
                             )?;
+                            if sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                            {
+                                finish_subtree_batch(
+                                    &root_path,
+                                    &path,
+                                    &self.options.scan_id,
+                                    &mut directory_states,
+                                    sink,
+                                )?;
+                            }
                             continue;
                         }
                         DirectoryTaskOutcome::EnumerationResourceLimit { path, detail } => {
@@ -2596,12 +2762,23 @@ where
                             sink.push_boundary(
                                 &root_path,
                                 BoundaryRecord {
-                                    path,
+                                    path: path.clone(),
                                     kind: BoundaryKind::ResourceLimit,
                                     reason: ReasonCode::ResourceLimit,
                                     detail,
                                 },
                             )?;
+                            if sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id)
+                            {
+                                finish_subtree_batch(
+                                    &root_path,
+                                    &path,
+                                    &self.options.scan_id,
+                                    &mut directory_states,
+                                    sink,
+                                )?;
+                            }
                             continue;
                         }
                         DirectoryTaskOutcome::Fatal(error) => return Err(error.into()),
@@ -2692,9 +2869,14 @@ where
                                 let descend = !alias
                                     && subtree_scope
                                         .is_none_or(|scope| scope.related(&metadata.path));
+                                let retained_aggregate_count = if sink.streams_directory_coverage()
+                                {
+                                    0
+                                } else {
+                                    sink.retained_aggregate_count()
+                                };
                                 if descend
-                                    && sink
-                                        .retained_aggregate_count()
+                                    && retained_aggregate_count
                                         .checked_add(directory_states.len())
                                         .is_none_or(|count| {
                                             count
@@ -2852,11 +3034,22 @@ where
                                         kind: ObjectType::File,
                                     },
                                 )?;
-                                propagate_file_entry(
-                                    &mut directory_states,
-                                    &metadata.path,
-                                    &metadata,
-                                );
+                                if sink.streams_directory_coverage() {
+                                    // The ranking keeps only bounded native file rows. Directory
+                                    // totals need logical lengths, not a whole-tree hard-link set;
+                                    // unique/allocation totals stay unknown in this projection.
+                                    propagate_cached_file(
+                                        &mut directory_states,
+                                        &metadata.path,
+                                        extract_known_u128(&metadata.logical_bytes).unwrap_or(0),
+                                    );
+                                } else {
+                                    propagate_file_entry(
+                                        &mut directory_states,
+                                        &metadata.path,
+                                        &metadata,
+                                    );
+                                }
                                 sink.push_entry(&root_path, scanned)?;
                             }
                             WalkEntry::Link(metadata) => {
@@ -3038,16 +3231,19 @@ where
                     }
                     if sink.accepts_closed_subtrees()
                         && !continuation_reserved
-                        && end_of_directory
-                        && !directory_limit_blocks_continuation
+                        && ((end_of_directory && !directory_limit_blocks_continuation)
+                            || sink
+                                .streams_directory_coverage_for(&directory_states[&path].entry_id))
                         && !cancel.is_cancelled()
                     {
-                        sink.note_directory_enumerated(
-                            &directory_states
-                                .get(&path)
-                                .expect("enumerated state retained")
-                                .entry_id,
-                        );
+                        if end_of_directory && !directory_limit_blocks_continuation {
+                            sink.note_directory_enumerated(
+                                &directory_states
+                                    .get(&path)
+                                    .expect("enumerated state retained")
+                                    .entry_id,
+                            );
+                        }
                         finish_subtree_batch(
                             &root_path,
                             &path,
@@ -3111,9 +3307,9 @@ where
 
 /// Closes admitted subtrees on the sequencer after their final committed batch. File bytes
 /// have already been folded into every open ancestor, so removing a closed state loses no
-/// accounting. A finished child waits if its parent still has unconsumed markers. Errors and
-/// cancelled streams never set enumeration_finished; their ancestors fall back to root-end
-/// lower bounds. The short-lived waiting-path list is bounded by the admitted state count.
+/// accounting. Marker-dependent consumers wait for parent markers and keep failed streams
+/// until root-end lower bounds. Independent file consumers can close terminal gaps immediately.
+/// The short-lived waiting-path list is bounded by the admitted state count.
 fn finish_subtree_batch(
     root: &Path,
     path: &Path,
@@ -3121,6 +3317,9 @@ fn finish_subtree_batch(
     states: &mut BTreeMap<PathBuf, DirectoryState>,
     sink: &mut dyn ScanSink,
 ) -> Result<(), ScanError> {
+    if sink.streams_directory_coverage() {
+        return finish_independent_subtree(root, path, scan_id, states, sink);
+    }
     states
         .get_mut(path)
         .expect("enumerated state retained")
@@ -3158,12 +3357,52 @@ fn finish_subtree_batch(
         } else {
             true
         };
-        if complete && parent_enumerated {
+        let independent = states
+            .get(&current)
+            .is_some_and(|state| sink.streams_directory_coverage_for(&state.entry_id));
+        if independent || (complete && parent_enumerated) {
             emit_closed_subtree(root, &current, scan_id, states, sink)?;
         }
         let Some(parent) = parent else {
             break;
         };
+        current = parent;
+    }
+    Ok(())
+}
+
+// File-only consumers do not depend on a parent's complete sibling-marker set. Release each
+// terminal subtree, even one with a gap, after all admitted children finish. Its observations
+// and failure reasons already reached every ancestor. Keeping failed or sibling-waiting states
+// would turn a wide directory into another unbounded retained inventory.
+fn finish_independent_subtree(
+    root: &Path,
+    path: &Path,
+    scan_id: &ScanId,
+    states: &mut BTreeMap<PathBuf, DirectoryState>,
+    sink: &mut dyn ScanSink,
+) -> Result<(), ScanError> {
+    states
+        .get_mut(path)
+        .expect("terminal state retained")
+        .enumeration_finished = true;
+    let mut current = path.to_path_buf();
+    while let Some(state) = states.get(&current) {
+        if !state.enumeration_finished || state.open_subtrees != 0 {
+            break;
+        }
+        let parent = current
+            .parent()
+            .filter(|parent| states.contains_key(*parent))
+            .map(Path::to_path_buf);
+        emit_closed_subtree(root, &current, scan_id, states, sink)?;
+        let Some(parent) = parent else {
+            break;
+        };
+        let state = states.get_mut(&parent).expect("parent state retained");
+        state.open_subtrees = state.open_subtrees.checked_sub(1).ok_or_else(|| {
+            PlatformError::Unsupported("closed subtree accounting underflow".into())
+        })?;
         current = parent;
     }
     Ok(())
@@ -3755,6 +3994,7 @@ fn native_basename_marker(name: &NativeName) -> Option<String> {
 #[cfg(test)]
 mod tests {
     mod early_candidates;
+    mod file_analysis;
     #[path = "volume_scope.rs"]
     mod volume_scope_tests;
     use std::collections::BTreeMap;
@@ -6977,6 +7217,107 @@ mod tests {
                 .incomplete_reasons
                 .contains(&ReasonCode::ResourceLimit)
         );
+    }
+
+    #[test]
+    fn deferred_batch_keeps_its_byte_reservation_near_the_directory_limit() {
+        let root = test_path("root");
+        let entries: Vec<_> = (0..6)
+            .map(|index| test_entry(&root, &format!("branch-{index}")))
+            .collect();
+        let entry_bytes = entries[0].estimated_retained_bytes().unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.estimated_retained_bytes() == Some(entry_bytes))
+        );
+        let children = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let mut metadata = test_metadata(
+                    entry.path.clone(),
+                    &format!("branch-{index}"),
+                    EntryKind::Directory,
+                    Some(1),
+                );
+                metadata.identity = Some(EntryIdentity::from_unix(1, index as u64 + 2));
+                (
+                    entry.path.clone(),
+                    WalkEntry::Directory(sweepx_platform::OpenedDirectory {
+                        metadata,
+                        handle: FakeDirectoryHandle {
+                            path: entry.path.clone(),
+                            capability_id: index as u64 + 2,
+                            cursor: 0,
+                        },
+                    }),
+                )
+            })
+            .collect();
+        let summary = Scanner::new(
+            FakePlatform::new(root.clone(), entries, children).with_batch_size(6),
+            ScannerOptions {
+                resource_limits: ScanResourceLimits {
+                    // The batch is valid and terminal; the handle pool defers four children.
+                    // Only two records' bytes remain, but replay must not charge them again.
+                    max_frontier_entries: 3,
+                    max_directory_bytes: entry_bytes * 8,
+                    ..Default::default()
+                },
+                ..fixture_scanner_options()
+            },
+        )
+        .scan(
+            &[ScanRoot::new(root.clone()).unwrap()],
+            &CancellationToken::new(),
+        )
+        .unwrap();
+
+        assert!(summary.progress_retention.finished);
+        assert!(summary.boundaries.is_empty(), "{:?}", summary.boundaries);
+        assert_eq!(summary.entries.len(), 6);
+        assert_eq!(
+            aggregate_for_path(&summary, &root).recursive_entry_count,
+            known_count(6)
+        );
+        assert!(
+            summary
+                .aggregates
+                .iter()
+                .all(|aggregate| aggregate.coverage.complete)
+        );
+    }
+
+    #[test]
+    fn fresh_backend_batches_still_must_fit_the_requested_limits() {
+        let root = test_path("root");
+        let entries: Vec<_> = (0..6)
+            .map(|index| test_entry(&root, &format!("file-{index}")))
+            .collect();
+        let entry_bytes = entries[0].estimated_retained_bytes().unwrap();
+        for (max_entries, max_bytes) in [(2, usize::MAX), (6, entry_bytes * 2)] {
+            // With no batch size the fake deliberately violates the caller's requested bound.
+            let error = Scanner::new(
+                FakePlatform::new(root.clone(), entries.clone(), BTreeMap::new()),
+                ScannerOptions {
+                    resource_limits: ScanResourceLimits {
+                        max_directory_batch_entries: max_entries,
+                        max_directory_batch_bytes: max_bytes,
+                        ..Default::default()
+                    },
+                    ..fixture_scanner_options()
+                },
+            )
+            .scan(
+                &[ScanRoot::new(root.clone()).unwrap()],
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, ScanError::Platform(PlatformError::InvalidDirectoryEntry { detail, .. }) if detail == "backend exceeded the requested directory batch limit")
+            );
+        }
     }
 
     #[test]

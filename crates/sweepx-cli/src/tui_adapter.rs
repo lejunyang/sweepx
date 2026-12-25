@@ -76,8 +76,11 @@ pub(crate) fn tui_directory_detail_rescan_provider(
         progress: Vec::new(),
         progress_retention: Default::default(),
     };
-    // Junk breakdown retains full allocation and hard-link facts with the original work cap.
-    tui_detail_rescan_provider_for_mode(&summary, false)
+    // File inspection needs a bounded direct listing and streamed logical totals, not a
+    // retained hard-link ledger. Use the same native-bound size path as ordinary browsing:
+    // wide ancestor lookup and descendant work must not inherit full-inventory cutoffs.
+    // Allocation/uniqueness may remain unknown; this read-only view grants no Trash authority.
+    tui_detail_rescan_provider_for_mode(&summary, true)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -701,6 +704,40 @@ mod tui_detail_rescan_provider_tests {
                 assert_eq!(result.unwrap_err(), DetailRescanError::ResourceLimit);
             }
         }
+        // Exercise the actual junk factory too: a size-mode-only regression would miss
+        // wiring junk inspection back to the full-fact inventory's cumulative work caps.
+        let mut junk = tui_directory_detail_rescan_provider(root);
+        let live = junk.live.as_mut().unwrap();
+        live.scanner = DetailRescanner::new(
+            HostPlatformScanner::new(),
+            detail_limits_for_mode(base, live.logical_only),
+        )
+        .with_size_browser();
+        let result = junk.rescan_detail(&TuiDetailRescanRequest {
+            binding: DetailRescanBinding {
+                source_scan_id: scan_id,
+                source_root_identity: root.identity.as_ref().unwrap().clone(),
+                source_directory_identity: root.identity.as_ref().unwrap().clone(),
+                base_revision: DecimalU128::new(1),
+                revision: DecimalU128::new(2),
+            },
+            directory_locator: root.executable_native_locator().unwrap().unwrap().clone(),
+            reason: DetailRescanReason::ProgressiveAggregate,
+            max_rows: 1,
+        });
+        let TuiDetailRescanResult::Refreshed(detail) = result else {
+            panic!("junk file inspection must stream beyond inventory work caps: {result:?}");
+        };
+        assert_eq!(detail.rows.len(), 1);
+        assert!(detail.aggregate.coverage.complete);
+        assert_eq!(
+            detail.aggregate.apparent_logical_bytes,
+            sweepx_platform::known_u128(expected)
+        );
+        assert_eq!(
+            detail.aggregate.recursive_entry_count,
+            sweepx_platform::known_count(7)
+        );
     }
 
     #[test]
@@ -874,7 +911,8 @@ mod tui_detail_rescan_provider_tests {
             detail.aggregate.unique_logical_bytes,
             sweepx_model::EvidenceValue::Unknown { .. }
         ));
-        // Junk's non-progressive detail keeps full unique-file accounting from current metadata.
+        // Junk file inspection shares streaming logical accounting. Preserve the separate
+        // full-fact mode's contract without making it a prerequisite for read-only browsing.
         let junk_provider = tui_directory_detail_rescan_provider(&root);
         let TuiDetailRescanResult::Refreshed(junk) = junk_provider.rescan_detail(&request) else {
             panic!("junk detail unexpectedly failed");
@@ -883,8 +921,16 @@ mod tui_detail_rescan_provider_tests {
             junk.aggregate.apparent_logical_bytes,
             sweepx_platform::known_u128(expected_bytes)
         );
-        assert_eq!(
+        assert!(matches!(
             junk.aggregate.unique_logical_bytes,
+            sweepx_model::EvidenceValue::Unknown { .. }
+        ));
+        let inventory = tui_detail_rescan_provider_for_mode(&scan.summary, false);
+        let TuiDetailRescanResult::Refreshed(inventory) = inventory.rescan_detail(&request) else {
+            panic!("full-fact detail unexpectedly failed");
+        };
+        assert_eq!(
+            inventory.aggregate.unique_logical_bytes,
             sweepx_platform::known_u128(expected_bytes)
         );
     }

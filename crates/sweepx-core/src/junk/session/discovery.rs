@@ -175,7 +175,10 @@ impl Worker {
             if let Some(reason) = setup.evidence.layout_failure() {
                 writer.failure(JunkSessionFailure::new(
                     "layout_discovery_incomplete",
-                    reason.code(),
+                    setup
+                        .evidence
+                        .layout_failure_detail()
+                        .unwrap_or(reason.code()),
                 ));
             }
             self.send_tool_warnings(&setup, writer)?;

@@ -5,6 +5,200 @@ use ratatui::backend::TestBackend;
 use std::collections::VecDeque;
 use sweepx_model::{DecimalU128, EvidenceValue, ReasonCode};
 
+#[test]
+fn ordinary_navigation_search_and_group_select_reuse_results_and_keep_parent_draining() {
+    use super::temp_inventory::*;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Child {
+        events: VecDeque<TempInventoryEvent>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        drained: Arc<AtomicBool>,
+        query: String,
+    }
+    fn page(query: String, selected: u64) -> TempInventoryEvent {
+        TempInventoryEvent::Page(TempInventoryPage {
+            query,
+            offset: 0,
+            matches: 17_021,
+            selected,
+            discovered: 17_021,
+            rows: Vec::new(),
+            enumeration_finished: true,
+            issues: 0,
+            status: "same scan".into(),
+        })
+    }
+    impl TempInventoryProvider for Child {
+        fn poll(&mut self) -> Option<TempInventoryEvent> {
+            assert!(
+                self.drained.load(Ordering::Acquire),
+                "expanded view must drain the parent scan first"
+            );
+            self.events.pop_front()
+        }
+        fn request(&mut self, request: TempInventoryRequest) -> Result<(), String> {
+            match request {
+                TempInventoryRequest::SelectAll => {
+                    self.calls.lock().unwrap().push("all");
+                    self.events.push_back(page(self.query.clone(), 17_021));
+                }
+                TempInventoryRequest::Preview { .. } => {
+                    self.events
+                        .push_back(TempInventoryEvent::Preview(TempInventoryPreview {
+                            query: self.query.clone(),
+                            operation: 1,
+                            count: 17_021,
+                            permanent: false,
+                            bytes: EvidenceValue::NotChecked {
+                                reason: ReasonCode::NotRevalidated,
+                            },
+                            unmeasured: 17_021,
+                            unavailable: 0,
+                            examples: Vec::new(),
+                        }));
+                }
+                TempInventoryRequest::Confirm(_) => panic!("no confirmation was entered"),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+    struct Parent {
+        events: VecDeque<JunkEvent>,
+        opened: Vec<(Option<String>, String)>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        drained: Arc<AtomicBool>,
+    }
+    impl Parent {
+        fn child(&mut self, query: &str) -> Box<dyn TempInventoryProvider> {
+            self.drained.store(false, Ordering::Release);
+            self.events.push_back(JunkEvent::Notice {
+                revision: 1,
+                message: "arrived while expanded".into(),
+            });
+            Box::new(Child {
+                events: VecDeque::from([page(query.into(), 0)]),
+                calls: self.calls.clone(),
+                drained: self.drained.clone(),
+                query: query.into(),
+            })
+        }
+    }
+    impl JunkProvider for Parent {
+        fn directory_results_available(&self) -> bool {
+            true
+        }
+        fn opens_directory_results(&self, key: &str) -> bool {
+            key == "a"
+        }
+        fn open_directory_results(
+            &mut self,
+            key: Option<&str>,
+            query: &str,
+        ) -> Result<Option<Box<dyn TempInventoryProvider>>, String> {
+            self.opened.push((key.map(str::to_string), query.into()));
+            Ok(Some(self.child(query)))
+        }
+        fn open_directory_selection(
+            &mut self,
+            keys: &[String],
+        ) -> Result<Option<Box<dyn TempInventoryProvider>>, String> {
+            assert!(keys.iter().any(|key| key == "a"));
+            self.opened.push((None, "all grouped results".into()));
+            Ok(Some(self.child("")))
+        }
+        fn poll(&mut self) -> Option<JunkEvent> {
+            let event = self.events.pop_front();
+            if event.is_some() {
+                self.drained.store(true, Ordering::Release);
+            }
+            event
+        }
+        fn cancel(&mut self) {}
+        fn refresh(&mut self, _: &[String]) -> Result<(), String> {
+            panic!("opening/search/select must not refresh")
+        }
+        fn prioritize(&mut self, _: &str) {}
+        fn trash(&mut self, _: &[String]) -> Result<(), String> {
+            panic!("no cleanup confirmation")
+        }
+        fn close(&mut self) {}
+    }
+    for mode in 0..3 {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut parent = Parent {
+            events: VecDeque::new(),
+            opened: Vec::new(),
+            calls: calls.clone(),
+            drained: Arc::new(AtomicBool::new(false)),
+        };
+        let mut model = JunkModel::new(Locale::EnUs, HumanSizeUnit::Bytes);
+        if mode > 0 {
+            model.grouped = Some(grouped::GroupedView::default());
+        }
+        for event in initial() {
+            model.apply(event);
+        }
+        model.reorder();
+        let keys = match mode {
+            0 => vec![
+                KeyCode::Char('t'),
+                KeyCode::Enter,
+                KeyCode::Left,
+                KeyCode::Char('q'),
+            ],
+            1 => vec![
+                KeyCode::Char('/'),
+                KeyCode::Char('x'),
+                KeyCode::Enter,
+                KeyCode::Char('a'),
+                KeyCode::Char('d'),
+                KeyCode::Esc,
+                KeyCode::Left,
+                KeyCode::Char('q'),
+            ],
+            _ => vec![
+                KeyCode::Char('a'),
+                KeyCode::Char('d'),
+                KeyCode::Esc,
+                KeyCode::Left,
+                KeyCode::Char('q'),
+            ],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(160, 35)).unwrap();
+        assert_eq!(
+            run_junk_loop(
+                &mut terminal,
+                &mut model,
+                &mut Events(keys.into()),
+                &mut parent,
+                &NeverTerminate
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            parent.opened.len(),
+            1,
+            "t must not open another scan or result view"
+        );
+        assert_eq!(
+            parent.opened[0],
+            match mode {
+                0 => (Some("a".into()), String::new()),
+                1 => (None, "x".into()),
+                _ => (None, "all grouped results".into()),
+            }
+        );
+        assert_eq!(calls.lock().unwrap().len(), usize::from(mode > 0));
+        assert!(parent.events.is_empty());
+    }
+}
+
 struct FixtureRow {
     key: &'static str,
     path: &'static str,
@@ -375,8 +569,8 @@ fn selection_and_cursor_survive_reordering_and_incomplete_replacement() {
         outcome: JunkOutcome::Partial,
         replaced: false,
     });
-    assert!(model.rows["a"].historical);
-    assert!(!model.eligible("a"));
+    assert!(!model.rows["a"].historical);
+    assert!(model.eligible("a"));
     assert!(model.eligible("b"));
     model.apply(JunkEvent::Removed {
         revision: 1,

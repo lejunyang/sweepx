@@ -15,6 +15,10 @@ mod live_identity;
 #[cfg(windows)]
 pub use live_identity::read_live_identity;
 
+/// Native directory validation and explicitly confirmed identity-bound permanent removal.
+#[cfg(windows)]
+pub mod permanent;
+
 // Verification of accelerated records is Windows-only but privilege-free, so it is compiled
 // wherever this crate is compiled rather than gated behind the acceleration feature: the
 // scanner needs it to be able to reject an unverified record even when the reader is disabled.

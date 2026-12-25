@@ -7,6 +7,168 @@ use std::time::{Duration, Instant};
 // consume the production four-session allowance or inherit a closing worker from another test.
 static SESSION_FIXTURE_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[path = "review_tests.rs"]
+mod review_tests;
+
+#[cfg(windows)]
+#[test]
+fn ordinary_temp_results_expand_search_select_and_reopen_without_rescanning() {
+    use sweepx_tui::junk::temp_inventory::{
+        TempInventoryEvent as Ev, TempInventoryProvider, TempInventoryRequest as Req,
+    };
+    const MARKER: &str = "SWEEPX_TEMP_RESULTS_FIXTURE_ROOT";
+    if std::env::var_os(MARKER).is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let base = fixture.path();
+        fs::create_dir(base.join("Temp")).unwrap();
+        for n in 0..560 {
+            fs::create_dir(base.join("Temp").join(format!("small-{n:04}"))).unwrap();
+        }
+        fs::write(base.join("Temp/small-0000/payload"), b"original").unwrap();
+        fs::create_dir(base.join("Temp/wsl-crashes")).unwrap();
+        fs::write(base.join("Temp/wsl-crashes/payload"), b"crash").unwrap();
+        fs::create_dir(base.join("D3DSCache")).unwrap();
+        fs::write(base.join("D3DSCache/payload"), b"other candidate").unwrap();
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact","junk_tui::tests::ordinary_temp_results_expand_search_select_and_reopen_without_rescanning","--nocapture"])
+            .env(MARKER,base).env("TEMP",base.join("Temp")).env("TMP",base.join("Temp")).env("LOCALAPPDATA",base).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("controlled child regression timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read(base.join("Temp/small-0000/payload")).unwrap(),
+            b"changed after ordinary scan"
+        );
+        assert!(base.join("D3DSCache/payload").exists());
+        return;
+    }
+    fn receive(provider: &mut dyn TempInventoryProvider, predicate: impl Fn(&Ev) -> bool) -> Ev {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(event) = provider.poll() {
+                if let Ev::Error(error) = &event {
+                    panic!("{error}");
+                }
+                if predicate(&event) {
+                    return event;
+                }
+            }
+            assert!(Instant::now() < deadline, "result request timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    let base = PathBuf::from(std::env::var_os(MARKER).unwrap());
+    let mut request = JunkSessionRequest::system();
+    request.platform_rule_ids = vec![
+        "windows.user-temp".into(),
+        "windows.directx-shader-cache".into(),
+        "windows.crash-diagnostics".into(),
+    ];
+    let mut parent = Provider::new(JunkSession::start(request).unwrap());
+    complete(&mut parent);
+    let snapshot = parent
+        .temp_snapshot
+        .as_ref()
+        .expect("ordinary scan must publish the complete Temp index")
+        .clone();
+    let key = parent
+        .rows
+        .values()
+        .find(|row| {
+            row.row.candidate.entry_id == snapshot.root().identity.as_ref().unwrap().entry_id
+        })
+        .unwrap()
+        .key
+        .clone();
+    let scan = snapshot.root().scan_id.clone();
+    let revision = parent.revision;
+    fs::write(
+        base.join("Temp/small-0000/payload"),
+        b"changed after ordinary scan",
+    )
+    .unwrap();
+    fs::create_dir(base.join("Temp/created-after-scan")).unwrap();
+    for (scope, query, total, bytes) in [
+        (Some(key.as_str()), "", 561, 13),
+        (Some(key.as_str()), "small-", 560, 8),
+        (None, "small- windows.directx-shader-cache", 561, 23),
+        (None, "windows.crash-diagnostics", 1, 5),
+        (Some(key.as_str()), "small-", 560, 8),
+    ] {
+        let mut results = parent
+            .open_directory_results(scope, query)
+            .unwrap()
+            .unwrap();
+        let page = receive(
+            results.as_mut(),
+            |e| matches!(e,Ev::Page(p)if p.enumeration_finished),
+        );
+        assert!(matches!(page,Ev::Page(p)if p.matches==total));
+        results.request(Req::SelectAll).unwrap();
+        receive(
+            results.as_mut(),
+            |e| matches!(e,Ev::Page(p)if p.selected==total),
+        );
+        results.request(Req::Preview { permanent: false }).unwrap();
+        let preview = receive(results.as_mut(), |e| matches!(e, Ev::Preview(_)));
+        let Ev::Preview(preview) = preview else {
+            unreachable!()
+        };
+        assert_eq!(preview.count, total);
+        assert_eq!(
+            preview.bytes,
+            sweepx_platform::known_u128(bytes),
+            "reuse scan-time sizes, including the other candidate"
+        );
+        assert!(results.changed_keys().is_empty());
+        results.close();
+    }
+    let reader = snapshot.open().unwrap();
+    assert_eq!(reader.page("created-after-scan", 0).unwrap().total, 0);
+    assert_eq!(reader.root().scan_id, scan);
+    assert_eq!(parent.revision, revision);
+    let keys = parent.rows.keys().cloned().collect::<Vec<_>>();
+    let mut selected = parent.open_directory_selection(&keys).unwrap().unwrap();
+    selected.request(Req::SelectAll).unwrap();
+    receive(
+        selected.as_mut(),
+        |e| matches!(e,Ev::Page(p)if p.selected==562),
+    );
+    selected.close();
+    crate::temp_inventory_tui::tests::check_next_batch_preview(snapshot.clone());
+    let late = parent.rows[&key].clone();
+    parent.directory_results_closed(&[snapshot
+        .root()
+        .identity
+        .as_ref()
+        .unwrap()
+        .entry_id
+        .to_string()]);
+    let event = parent.admit(late).unwrap();
+    assert!(
+        matches!(
+            event,
+            JunkEvent::Candidate {
+                historical: true,
+                ..
+            }
+        ),
+        "late same-scan events must not revive cleaned accounting"
+    );
+    assert!(parent.historical.contains(&key));
+    parent.close();
+}
+
 #[test]
 fn directory_inspection_drills_native_children_without_promoting_project_trash() {
     use sweepx_tui::{
@@ -65,6 +227,8 @@ fn directory_inspection_drills_native_children_without_promoting_project_trash()
         .find(|row| row.row.candidate.rule_id == "rust.target")
         .unwrap()
         .clone();
+    let parent_revision = provider.revision;
+    let parent_keys = provider.rows.keys().cloned().collect::<Vec<_>>();
     assert!(!row.report_allows_trash());
     let inspection = provider.inspect(&row.key).unwrap();
     assert_eq!(
@@ -136,6 +300,16 @@ fn directory_inspection_drills_native_children_without_promoting_project_trash()
         Some(root.join("target").join("debug").to_str().unwrap())
     );
     drop(reducer);
+    assert_eq!(provider.revision, parent_revision);
+    assert_eq!(
+        provider.rows.keys().cloned().collect::<Vec<_>>(),
+        parent_keys
+    );
+    assert!(Arc::ptr_eq(&provider.rows[&row.key], &row));
+    assert!(
+        provider.poll().is_none(),
+        "read-only navigation must not refresh the parent scan"
+    );
     assert!(
         provider
             .trash(std::slice::from_ref(&row.key))
@@ -368,6 +542,87 @@ fn terminal_event(outcome: JunkSessionOutcome, replaced: bool) -> JunkSessionEve
     }
 }
 
+#[test]
+fn partial_scope_admits_only_closed_current_native_cache_rows_for_trash() {
+    use sweepx_core::junk::candidate::JunkExecutionPolicy;
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, rows) = adapter_fixture();
+    provider.translate_event(
+        2,
+        JunkSessionEventKind::Started {
+            scope: JunkSessionScope::All,
+        },
+    );
+    for (index, row) in rows.iter().enumerate() {
+        let mut facts = (*row.row).clone();
+        // Exercise the adapter admission boundary with native fixture bindings;
+        // no mutation worker or OS Trash adapter is invoked by this test.
+        facts.candidate.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+        facts.candidate.project_context = None;
+        facts.candidate.project_format = None;
+        if index == 1 {
+            facts
+                .candidate
+                .source_entry
+                .as_mut()
+                .unwrap()
+                .coverage
+                .complete = false;
+        }
+        provider.translate_event(
+            2,
+            JunkSessionEventKind::Candidate {
+                key: row.native_key,
+                state: if index == 2 {
+                    JunkSessionCandidateState::Base
+                } else {
+                    JunkSessionCandidateState::Current
+                },
+                rules_digest: [0; 32],
+                row: Arc::new(facts),
+            },
+        );
+    }
+    provider.translate_event(2, terminal_event(JunkSessionOutcome::Partial, false));
+    assert!(!provider.complete);
+    assert_eq!(
+        provider
+            .checked_trash_rows(&[rows[0].key.clone()])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(provider.checked_trash_rows(&[rows[1].key.clone()]).is_err());
+    assert!(provider.checked_trash_rows(&[rows[2].key.clone()]).is_err());
+    for (revision, outcome) in [
+        (3, JunkSessionOutcome::Cancelled),
+        (4, JunkSessionOutcome::Failed),
+    ] {
+        provider.translate_event(
+            revision,
+            JunkSessionEventKind::Started {
+                scope: JunkSessionScope::All,
+            },
+        );
+        let mut facts = (*rows[0].row).clone();
+        facts.candidate.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+        facts.candidate.project_context = None;
+        facts.candidate.project_format = None;
+        provider.translate_event(
+            revision,
+            JunkSessionEventKind::Candidate {
+                key: rows[0].native_key,
+                state: JunkSessionCandidateState::Current,
+                rules_digest: [0; 32],
+                row: Arc::new(facts),
+            },
+        );
+        provider.translate_event(revision, terminal_event(outcome, false));
+        assert!(provider.checked_trash_rows(&[rows[0].key.clone()]).is_err());
+    }
+    stop_adapter_fixture(&mut provider, &rows);
+}
+
 fn stop_adapter_fixture(provider: &mut Provider, rows: &[Arc<Row>]) {
     for row in rows {
         assert_eq!(
@@ -428,7 +683,16 @@ fn private_registry_keeps_cancelled_rows_under_one_cross_revision_row_budget() {
                 revision,
                 candidate_event(row, JunkSessionCandidateState::Base),
             );
-            assert_eq!(matches!(event, Some(JunkEvent::Error { .. })), attempt == 0);
+            assert_eq!(
+                matches!(
+                    event,
+                    Some(JunkEvent::Issue {
+                        kind: JunkIssueKind::Capacity,
+                        ..
+                    })
+                ),
+                attempt == 0
+            );
             if attempt > 0 {
                 assert!(event.is_none());
             }
@@ -453,7 +717,7 @@ fn private_registry_keeps_cancelled_rows_under_one_cross_revision_row_budget() {
         assert_eq!(provider.historical, BTreeSet::from([rows[0].key.clone()]));
         assert!(provider.rejected && !provider.complete && !provider.busy);
         assert!(
-            matches!(provider.poll(), Some(JunkEvent::Error { message, .. }) if message.contains("retention limit")),
+            matches!(provider.poll(), Some(JunkEvent::Issue { kind:JunkIssueKind::Capacity, detail, .. }) if detail.contains("retention limit")),
             "terminal retains the cause after intervening boundary messages"
         );
         assert_eq!(
@@ -531,7 +795,10 @@ fn replacement_debits_old_bytes_and_rejected_growth_keeps_old_evidence() {
                 row: Arc::new(oversized),
             }
         ),
-        Some(JunkEvent::Error { .. })
+        Some(JunkEvent::Issue {
+            kind: JunkIssueKind::Capacity,
+            ..
+        })
     ));
     assert!(Arc::ptr_eq(&old, &provider.rows[&rows[0].key]));
     assert_eq!(provider.retained, original_bytes);
@@ -552,7 +819,7 @@ fn replacement_debits_old_bytes_and_rejected_growth_keeps_old_evidence() {
 }
 
 #[test]
-fn cancelled_base_selection_refreshes_all_without_promoting_its_native_key() {
+fn cancelled_closed_base_rechecks_its_native_scope_before_becoming_current() {
     let _session_guard = SESSION_FIXTURE_GATE.lock().unwrap();
     let fixture = tempfile::tempdir().unwrap();
     #[cfg(unix)]
@@ -605,7 +872,7 @@ fn cancelled_base_selection_refreshes_all_without_promoting_its_native_key() {
     let events = complete(&mut provider);
     assert!(matches!(
         events.first(),
-        Some(JunkEvent::Started { keys: None, .. })
+        Some(JunkEvent::Started { keys: Some(keys), .. }) if keys == &vec![key.clone()]
     ));
     assert!(matches!(
         events.last(),

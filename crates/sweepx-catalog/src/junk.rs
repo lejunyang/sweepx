@@ -83,6 +83,8 @@ pub enum ProjectContentFormat {
     PythonVenvConfig,
     /// Vite's dependency prebundle metadata; source and cache paths are not followed.
     ViteDependencyMetadata,
+    /// Cargo's cache-directory tag paired with bounded compiler-cache metadata.
+    CargoBuildCache,
 }
 
 /// Admitted native basename shapes. No arbitrary regular expression runs during a scan.
@@ -91,6 +93,8 @@ pub enum ProjectContentFormat {
 pub enum ProjectNamePattern {
     /// A bounded hyphen-separated target name inside a marked Cargo target directory.
     CargoTargetName,
+    /// Any native directory name, requiring its own Cargo cache markers and content profile.
+    CargoCacheDirectory,
 }
 
 /// Bounded native directory-lineage signatures; unknown profile names fail admission.
@@ -172,6 +176,7 @@ pub fn load_project_rule_bytes(bytes: &[u8]) -> Result<Vec<ProjectJunkRule>, Pro
                     ProjectContentFormat::SvelteKitLegacySync => &["tsconfig.json", "ambient.d.ts"],
                     ProjectContentFormat::PythonVenvConfig => &["pyvenv.cfg"],
                     ProjectContentFormat::ViteDependencyMetadata => &["_metadata.json"],
+                    ProjectContentFormat::CargoBuildCache => &["CACHEDIR.TAG", ".rustc_info.json"],
                 };
                 required.iter().any(|name| {
                     !rule
@@ -183,16 +188,23 @@ pub fn load_project_rule_bytes(bytes: &[u8]) -> Result<Vec<ProjectJunkRule>, Pro
             || !ids.insert(&rule.id)
             || !matches!(rule.risk.as_str(), "R1" | "R2" | "R3")
             || (rule.names.is_empty() && rule.name_pattern.is_none())
-            || rule.name_pattern.is_some_and(|_| {
-                !rule.parent_names.iter().any(|name| name == "target")
-                    || !rule
-                        .required_parent_markers
-                        .iter()
-                        .any(|name| name == ".rustc_info.json")
-                    || !rule
-                        .required_own_markers
-                        .iter()
-                        .any(|name| name == "CACHEDIR.TAG")
+            || rule.name_pattern.is_some_and(|pattern| match pattern {
+                ProjectNamePattern::CargoCacheDirectory => {
+                    rule.content_format != Some(ProjectContentFormat::CargoBuildCache)
+                        || rule.execution_policy != ProjectExecutionPolicy::ReportOnly
+                        || !rule.names.is_empty()
+                }
+                ProjectNamePattern::CargoTargetName => {
+                    !rule.parent_names.iter().any(|name| name == "target")
+                        || !rule
+                            .required_parent_markers
+                            .iter()
+                            .any(|name| name == ".rustc_info.json")
+                        || !rule
+                            .required_own_markers
+                            .iter()
+                            .any(|name| name == "CACHEDIR.TAG")
+                }
             })
             || rule.path_profile.is_some_and(|_| {
                 !rule
@@ -234,6 +246,29 @@ pub fn is_safe_rule_component(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_cargo_names_require_content_markers_and_report_only_policy() {
+        let original: serde_json::Value = serde_json::from_str(PROJECT_RULES_JSON).unwrap();
+        let index = original
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|rule| rule["id"] == "rust.custom-build-cache")
+            .unwrap();
+        for (field, value) in [
+            (
+                "executionPolicy",
+                serde_json::json!("require_ownership_and_activity"),
+            ),
+            ("contentFormat", serde_json::Value::Null),
+            ("requiredOwnMarkers", serde_json::json!(["CACHEDIR.TAG"])),
+        ] {
+            let mut edited = original.clone();
+            edited[index][field] = value;
+            assert!(load_project_rule_bytes(&serde_json::to_vec(&edited).unwrap()).is_err());
+        }
+    }
 
     #[test]
     fn native_parent_filters_and_target_patterns_have_strict_admission() {

@@ -33,6 +33,8 @@ mod managed_cache_tui;
 mod npx_command;
 mod pnpm_project;
 mod site_storage_command;
+#[cfg(windows)]
+mod temp_inventory_tui;
 mod trash_command;
 mod tui_adapter;
 use tui_adapter::tui_detail_rescan_provider;
@@ -187,6 +189,8 @@ enum Commands {
         #[arg(long)]
         tui: bool,
         /// Rank ordinary files by size; report-only unless explicitly selected in --tui.
+        /// Continue beyond retained directory-detail caps with bounded batches, handles and top-K.
+        /// Directory totals report logical bytes; aggregate uniqueness and allocation stay unknown.
         #[arg(long)]
         large_files: bool,
         /// Read local content for SHA-256 groups; --tui requires choosing a keeper before Trash.
@@ -245,6 +249,17 @@ enum Commands {
     /// Discover known rebuildable or disposable artifacts. Defaults to regular cleanup.
     /// --regular/--system discovers known cache roots; --deep scans the system disk.
     /// Explicit roots retain project-only analysis.
+    /// Windows regular/deep scans also report shader caches, temporary data, crash diagnostics
+    /// and the configured Hugging Face Hub cache. Temporary/diagnostic/model roots require
+    /// separate user-data review; size alone never establishes disposability.
+    /// In the junk TUI, Space/a select current native directories in normal lists and search results;
+    /// d opens one final batch confirmation, Enter confirms whole-directory Trash and Esc cancels. / filters existing results (space-separated terms match any).
+    /// Native directory batches accept up to 4096 targets; no individual review is required.
+    /// Cleanup runs on a serial background queue with progress; unrelated directories remain browsable.
+    /// In Windows Temp results, d during cleanup opens the next preview after the active batch finishes.
+    /// On Windows NTFS, p in the confirmation selects direct deletion; type DELETE and press Enter.
+    /// This irreversible mode is separate from recycling and is never a fallback.
+    /// File inspection streams logical sizes; allocation and hard-link uniqueness may be unknown.
     /// Reports partial results when discovery or scan evidence is incomplete.
     /// macOS / includes verified System and Data volumes, sharing the ordinary scan's alias deduplication.
     /// Cargo target candidates report current manifests and bounded workspace/default output for a parent-cwd/no-CLI model; ownership and activity remain unverified.
@@ -254,12 +269,12 @@ enum Commands {
         /// Space selects eligible items; d previews the selection, Enter confirms. Moves selected
         /// current, complete directory candidates to Trash after native identity revalidation.
         /// Keeps results open for review. f updates recorded changes (full scan if unavailable); r/R rechecks selected/all locations. e shows coverage and retries one location. Known folders scan while optional tool queries run in the background.
-        /// Junk traversal allows up to 4,194,304 directories while retaining bounded candidate
-        /// evidence. Mount/permission gaps remain partial; macOS / includes verified System and Data.
+        /// Junk traversal streams without cumulative directory/count cutoffs while retaining
+        /// bounded candidate evidence. Mount/permission gaps remain partial; macOS / includes verified System and Data.
         /// Enter expands groups or opens npx/pnpm packages and versions; i opens read-only files. Package cleanup uses d to preview and Enter to confirm.
         /// Space in file details records up to 32 review paths;
         /// q returns to candidates, and the latest review list is printed on exit without deleting.
-        /// Only freshly verified rows can be moved; c stops the current scan.
+        /// Only freshly verified rows can be moved; c requests cancellation of cleanup or the current scan.
         /// Dart and SvelteKit content-profile candidates remain report-only while ownership is unverified.
         /// On Linux, x previews selected temporary objects for quarantine with typed full-digest confirmation.
         #[arg(long, conflicts_with_all = ["timings", "trash", "clean_temp"])]
@@ -2006,6 +2021,7 @@ fn run_junk_scan(
                 "layoutDiscovery": {
                     "complete": layout_failure.is_none(),
                     "incompleteReason": layout_failure.map(|failure| failure.code()),
+                    "detail": evidence.layout_failure_detail(),
                 },
                 "npmDiscovery": platform_rules.iter().any(|rule| matches!(rule.root_kind.as_str(), "npm_reported_cache" | "npm_logs" | "npm_npx" | "npm_other")).then(|| json!({
                     "complete": tool_failure.is_none(),
@@ -3038,6 +3054,11 @@ mod tests {
         assert!(validate_tui_environment(OutputFormat::Ndjson, true, true).is_err());
         assert!(validate_tui_environment(OutputFormat::Human, false, true).is_err());
         assert!(validate_tui_environment(OutputFormat::Human, true, false).is_err());
+    }
+
+    #[test]
+    fn removed_temp_entry_flag_is_rejected() {
+        assert!(Cli::try_parse_from(["sweepx", "junk", "--tui", "--temp-items"]).is_err());
     }
 
     #[test]

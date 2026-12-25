@@ -327,7 +327,7 @@ pub(super) struct Writer {
     pub error_count: usize,
     pub coverage_incomplete: bool,
     revision: JunkSessionRevision,
-    cancel: CancellationToken,
+    pub(super) cancel: CancellationToken,
     pub locations: BTreeSet<PathBuf>,
     pub defer_terminal: bool,
     pub supplementary_pass: bool,

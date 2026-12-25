@@ -17,6 +17,7 @@ use sweepx_model::{ByteValue, EvidenceValue, HumanSizeUnit, ScanSort};
 const MAX_ROWS: usize = 16_384;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SELECTION: usize = 256;
+const MAX_REVIEW_SELECTION: usize = 4096;
 /// Distinct analyses share list mechanics while preserving their user-visible meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ResultPresentation {
@@ -37,8 +38,11 @@ mod grouped;
 mod issues;
 pub use issues::JunkIssueKind;
 mod inspection;
+pub mod temp_inventory;
 pub use grouped::JunkGrouping;
 pub use inspection::JunkInspection;
+mod review;
+pub use review::JunkTrashReview;
 
 /// Shared presentation data; no display field can authorize filesystem operations.
 pub trait JunkRow: Send + Sync {
@@ -64,6 +68,20 @@ pub trait JunkRow: Send + Sync {
     /// filter: the provider and native worker must independently enforce execution guards.
     fn report_allows_trash(&self) -> bool {
         true
+    }
+    /// Whether a separate single-directory review may be offered. Never used by group selection
+    /// or automatic junk Trash; the provider retains and revalidates the actual native object.
+    fn allows_reviewed_trash(&self) -> bool {
+        false
+    }
+    /// Allows explicit batch confirmation of user-selected native directories. This does
+    /// not classify them as disposable or grant automatic junk-cleaning authority.
+    fn allows_batch_review(&self) -> bool {
+        false
+    }
+    /// Whether this native directory offers separately confirmed irreversible removal.
+    fn allows_permanent_delete(&self) -> bool {
+        false
     }
     /// Enter opens a specialized item inventory before raw directory descendants.
     fn opens_items(&self) -> bool {
@@ -149,6 +167,16 @@ pub enum JunkEvent {
     },
     /// Result from the separate Trash worker; success removes this selected row.
     TrashResult { key: String, error: Option<String> },
+    /// Coalesced cleanup status. System work units are OS-defined, never bytes freed.
+    /// A zero work total means an unknown total with a known removed-entry count.
+    TrashProgress {
+        completed: usize,
+        total: usize,
+        path: String,
+        phase: &'static str,
+        elapsed_seconds: u64,
+        system_work: Option<(u64, u64)>,
+    },
     /// Display-only plan from the worker retaining the native preview privately.
     QuarantinePreview {
         /// Invocation-local worker ID, separate from scan revisions and execution authority.
@@ -173,6 +201,32 @@ pub enum JunkEvent {
 
 /// Nonblocking bridge to scanning and Trash workers. Implementations must not do native work here.
 pub trait JunkProvider {
+    /// Whether this scan has a disk-backed complete directory result available.
+    fn directory_results_available(&self) -> bool {
+        false
+    }
+    /// Opens already observed scan results. None selects global search; a key expands one source.
+    /// Implementations must not discover or enumerate directories here.
+    fn open_directory_results(
+        &mut self,
+        _key: Option<&str>,
+        _query: &str,
+    ) -> Result<Option<Box<dyn temp_inventory::TempInventoryProvider>>, String> {
+        Ok(None)
+    }
+    /// Expands a grouped selection through the same scan results, including all Temp pages.
+    fn open_directory_selection(
+        &mut self,
+        _keys: &[String],
+    ) -> Result<Option<Box<dyn temp_inventory::TempInventoryProvider>>, String> {
+        Ok(None)
+    }
+    /// Whether the focused row is the container represented by the complete directory result.
+    fn opens_directory_results(&self, _key: &str) -> bool {
+        false
+    }
+    /// Reconciles original scan-entry IDs touched by separately confirmed native actions.
+    fn directory_results_closed(&mut self, _changed: &[String]) {}
     /// Enables hierarchical junk presentation; other analyses retain their existing lists.
     fn grouped(&self) -> bool {
         false
@@ -215,6 +269,28 @@ pub trait JunkProvider {
     fn prioritize(&mut self, key: &str);
     /// Begin a bounded, explicitly selected Trash batch on a worker.
     fn trash(&mut self, keys: &[String]) -> Result<(), String>;
+    /// Capture one explicit review target without filesystem work on the UI thread.
+    fn preview_reviewed_trash(&mut self, _key: &str) -> Result<JunkTrashReview, String> {
+        Err("reviewed Trash is unavailable for this item".into())
+    }
+    /// Capture a bounded explicitly selected batch; each native target is independently checked.
+    fn preview_reviewed_trash_many(&mut self, keys: &[String]) -> Result<JunkTrashReview, String> {
+        if keys.len() == 1 {
+            self.preview_reviewed_trash(&keys[0])
+        } else {
+            Err("batch directory review unavailable".into())
+        }
+    }
+    /// Capture explicit permanent mode; never inferred from a recycling failure.
+    fn preview_permanent_delete(&mut self, _keys: &[String]) -> Result<JunkTrashReview, String> {
+        Err("direct deletion is unavailable for this selection".into())
+    }
+    /// Confirm the provider's retained native target, not a display path or a new key lookup.
+    fn confirm_reviewed_trash(&mut self, _operation: u64) -> Result<(), String> {
+        Err("reviewed Trash preview is unavailable".into())
+    }
+    /// Release an unconfirmed review and its scan pause; never starts a move.
+    fn dismiss_reviewed_trash(&mut self, _operation: u64) {}
     /// Prepare an identity-bound directory inspection without filesystem work on this thread.
     /// The returned provider owns any scan-admission lease needed while the modal is open.
     fn inspect(&mut self, _key: &str) -> Result<JunkInspection, String> {
@@ -281,6 +357,7 @@ pub struct JunkModel {
     revision: u64,
     busy: bool,
     trash_pending: BTreeSet<String>,
+    cleanup_status: String,
     outcome: Option<JunkOutcome>,
     phase: &'static str,
     progress: Option<u64>,
@@ -296,8 +373,10 @@ pub struct JunkModel {
     /// Latest modal's display-only choices; at most 32 bounded paths, never provider Trash keys.
     review_paths: Vec<String>,
     inspection_text: Option<(String, u16)>,
+    directory_results_available: bool,
     trash_preview: Option<Vec<String>>,
     trash_preview_offset: u16,
+    review: Option<review::ReviewView>,
     locations: BTreeMap<String, coverage::Location>,
     coverage_cursor: Option<usize>,
 }
@@ -323,6 +402,7 @@ impl JunkModel {
             revision: 0,
             busy: true,
             trash_pending: BTreeSet::new(),
+            cleanup_status: String::new(),
             outcome: None,
             phase: "rules",
             progress: None,
@@ -337,8 +417,10 @@ impl JunkModel {
             quarantine: None,
             review_paths: Vec::new(),
             inspection_text: None,
+            directory_results_available: false,
             trash_preview: None,
             trash_preview_offset: 0,
+            review: None,
             locations: BTreeMap::new(),
             coverage_cursor: None,
         }
@@ -376,7 +458,55 @@ impl JunkModel {
         self.diagnostic = message;
     }
 
+    fn cleanup_submitted(&mut self, keys: impl IntoIterator<Item = String>) {
+        // A queued target is no longer an editable selection. Keep unrelated selections and
+        // already running jobs independent; a rejected submission never reaches this method.
+        for key in keys {
+            self.marked.remove(&key);
+            self.trash_pending.insert(key);
+        }
+        self.dirty = true;
+    }
+
     fn apply(&mut self, event: JunkEvent) {
+        if let JunkEvent::TrashProgress {
+            completed,
+            total,
+            path,
+            phase,
+            elapsed_seconds,
+            system_work,
+        } = &event
+        {
+            let waiting = total
+                .saturating_sub(*completed + usize::from(*phase != "queued" && completed < total));
+            let phase = match *phase {
+                "validating" => self.text("核验目录身份", "Checking directory identity"),
+                "system" => self.text("系统回收中", "System recycling"),
+                "deleting" => self.text("直接删除中", "Permanently deleting"),
+                _ => self.text("等待执行", "Queued"),
+            };
+            let system = system_work
+                .map(|(done, total)| {
+                    if total == 0 {
+                        return format!(
+                            " · {done} {}",
+                            self.text("项已删除（总数未知）", "objects removed; total unknown")
+                        );
+                    }
+                    format!(
+                        " · {done}/{total} {}",
+                        self.text("系统工作量", "system work units")
+                    )
+                })
+                .unwrap_or_default();
+            self.cleanup_status = format!(
+                "{completed}/{total} · {} {waiting} · {phase} · {elapsed_seconds}s{system} · {}",
+                self.text("排队目录", "Queued directories"),
+                path.chars().take(4096).collect::<String>()
+            );
+            return;
+        }
         if self.apply_quarantine_event(&event) {
             return;
         }
@@ -386,6 +516,9 @@ impl JunkModel {
                 view.preview = None;
             }
             self.trash_pending.remove(&key);
+            if self.trash_pending.is_empty() {
+                self.cleanup_status.clear();
+            }
             if let Some(error) = error {
                 if let Some(row) = self.rows.get_mut(&key) {
                     row.historical = true;
@@ -410,7 +543,7 @@ impl JunkModel {
             | JunkEvent::Notice { revision, .. }
             | JunkEvent::Issue { revision, .. }
             | JunkEvent::Completed { revision, .. } => *revision,
-            JunkEvent::TrashResult { .. } => unreachable!(),
+            JunkEvent::TrashResult { .. } | JunkEvent::TrashProgress { .. } => unreachable!(),
             JunkEvent::QuarantinePreview { .. } | JunkEvent::QuarantineFinished { .. } => {
                 unreachable!()
             }
@@ -577,17 +710,6 @@ impl JunkModel {
                 outcome, replaced, ..
             } => {
                 self.busy = false;
-                if (outcome != JunkOutcome::Complete || !replaced || self.rejected)
-                    && self.pending_selection.take().is_some()
-                {
-                    self.diagnostic(
-                        self.text(
-                            "所选项目未能完成检查，按 e 查看原因",
-                            "Selected items could not be checked; press e for details",
-                        )
-                        .into(),
-                    );
-                }
                 self.outcome = Some(if self.rejected {
                     JunkOutcome::Partial
                 } else {
@@ -598,6 +720,19 @@ impl JunkModel {
                         if row.revision == revision
                             || self.affected.as_ref().is_none_or(|keys| keys.contains(key))
                         {
+                            // Global omissions prevent replacing unseen history, not using a
+                            // fresh, closed candidate. Base/cached rows and a candidate with
+                            // incomplete own coverage remain historical; cancellation/failure
+                            // never promotes observations into cleanup authority.
+                            if !self.rejected
+                                && outcome == JunkOutcome::Partial
+                                && row.revision == revision
+                                && row.current
+                                && !row.historical
+                                && row.row.complete()
+                            {
+                                continue;
+                            }
                             row.observed_partial = row.revision == revision
                                 && (!row.historical || row.observed_partial)
                                 && matches!(outcome, JunkOutcome::Partial | JunkOutcome::Cancelled);
@@ -605,8 +740,22 @@ impl JunkModel {
                         }
                     }
                 }
+                if self
+                    .pending_selection
+                    .as_ref()
+                    .is_some_and(|keys| keys.iter().any(|key| !self.eligible(key)))
+                {
+                    self.pending_selection = None;
+                    self.diagnostic(
+                        self.text(
+                            "所选项目自身检查未完成，按 e 查看原因",
+                            "Selected items have incomplete checks; press e for details",
+                        )
+                        .into(),
+                    );
+                }
             }
-            JunkEvent::TrashResult { .. } => unreachable!(),
+            JunkEvent::TrashResult { .. } | JunkEvent::TrashProgress { .. } => unreachable!(),
             JunkEvent::QuarantinePreview { .. } | JunkEvent::QuarantineFinished { .. } => {
                 unreachable!()
             }
@@ -684,6 +833,7 @@ impl JunkModel {
             return false;
         }
         !self.busy
+            && !self.trash_pending.contains(key)
             && self.rows.get(key).is_some_and(|row| {
                 !row.historical
                     && row.current
@@ -692,11 +842,39 @@ impl JunkModel {
             })
     }
 
+    fn selectable(&self, key: &str) -> bool {
+        self.eligible(key)
+            || (self.presentation == ResultPresentation::Junk
+                && self.can_review(key)
+                && self.rows[key].row.allows_batch_review())
+    }
+
+    fn selection_limit(&self, keys: &[String]) -> usize {
+        if keys.iter().any(|key| {
+            self.rows
+                .get(key)
+                .is_some_and(|row| row.row.allows_batch_review())
+        }) {
+            MAX_REVIEW_SELECTION
+        } else {
+            MAX_SELECTION
+        }
+    }
+
     fn selection_message(&self, keys: &[String]) -> &str {
         if self.busy {
             self.text(
                 "扫描中，完成后可选择清理项；Enter 可查看文件",
                 "Scanning; select items when finished. Enter opens files",
+            )
+        } else if keys.iter().any(|key| {
+            self.rows.get(key).is_some_and(|row| {
+                row.row.allows_reviewed_trash() && !row.row.report_allows_trash()
+            })
+        }) {
+            self.text(
+                "请刷新当前目录后选择；i 查看文件，r 重新检查",
+                "Refresh this directory before selection; i opens files, r checks it again",
             )
         } else if keys.iter().any(|key| {
             self.rows
@@ -783,6 +961,10 @@ impl JunkModel {
 
 /// Renders only bounded presentation data; logical size is never labeled reclaimable.
 pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
+    if model.review.is_some() {
+        review::render(frame, model);
+        return;
+    }
     if model.coverage_cursor.is_some() {
         coverage::render(frame, model);
         return;
@@ -801,10 +983,19 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
             Paragraph::new(names.join("\n"))
                 .scroll((model.trash_preview_offset, 0))
                 .wrap(Wrap { trim: false })
-                .block(Block::default().borders(Borders::ALL).title(model.text(
-                    "放入回收站 · Enter 确认 · Esc 取消",
-                    "Move to Trash · Enter Confirm · Esc Cancel",
-                ))),
+                .block(Block::default().borders(Borders::ALL).title(
+                    if model.can_offer_permanent(keys) {
+                        model.text(
+                            "放入回收站 · Enter 确认 · p 直接删除 · Esc 取消",
+                            "Move to Trash · Enter Confirm · p Direct deletion · Esc Cancel",
+                        )
+                    } else {
+                        model.text(
+                            "放入回收站 · Enter 确认 · Esc 取消",
+                            "Move to Trash · Enter Confirm · Esc Cancel",
+                        )
+                    },
+                )),
             frame.area(),
         );
         return;
@@ -972,6 +1163,23 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         "↑↓ Move · Enter Breakdown · Space Select · a Select all (≤256) · u Clear · r/R Refresh · c Cancel · d/Delete Trash · x Quarantine temporary objects · q Quit",
     )
     };
+    let hint = hint
+        .replace(
+            " · u 清空",
+            if model.marked.is_empty() {
+                ""
+            } else {
+                " · u 清空选中"
+            },
+        )
+        .replace(
+            " · u Clear",
+            if model.marked.is_empty() {
+                ""
+            } else {
+                " · u Clear selection"
+            },
+        );
     frame.render_widget(
         Paragraph::new(hint)
             .wrap(Wrap { trim: true })
@@ -1058,6 +1266,62 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
     }
 }
 
+fn run_scan_results<
+    B: Backend,
+    E: BrowserEventSource,
+    P: JunkProvider + ?Sized,
+    T: TerminationFlag,
+>(
+    terminal: &mut Terminal<B>,
+    events: &mut E,
+    termination: &T,
+    model: &mut JunkModel,
+    parent: &mut P,
+    child: &mut dyn temp_inventory::TempInventoryProvider,
+) -> Result<u8, BrowserError> {
+    struct Pump<'a, P: JunkProvider + ?Sized> {
+        parent: &'a mut P,
+        model: &'a mut JunkModel,
+        child: &'a mut dyn temp_inventory::TempInventoryProvider,
+    }
+    impl<P: JunkProvider + ?Sized> temp_inventory::TempInventoryProvider for Pump<'_, P> {
+        fn poll(&mut self) -> Option<temp_inventory::TempInventoryEvent> {
+            // Keep the original bounded scan queue draining while the expanded result is open.
+            // Otherwise a reliable sibling event could stall the very scan supplying its sizes.
+            for _ in 0..128 {
+                let Some(event) = self.parent.poll() else {
+                    break;
+                };
+                self.model.apply(event);
+            }
+            self.child.poll()
+        }
+        fn request(&mut self, request: temp_inventory::TempInventoryRequest) -> Result<(), String> {
+            self.child.request(request)
+        }
+        fn close(&mut self) {
+            self.child.close();
+        }
+    }
+    let locale = model.locale;
+    let unit = model.unit;
+    let sort = model.sort;
+    model.marked.clear();
+    temp_inventory::run_temp_inventory_loop(
+        terminal,
+        events,
+        termination,
+        &mut Pump {
+            parent,
+            model,
+            child,
+        },
+        locale,
+        unit,
+        sort,
+    )
+}
+
 /// Runs with injectable terminal/events for independent rendering and interaction tests.
 pub fn run_junk_loop<
     B: Backend,
@@ -1082,6 +1346,9 @@ pub fn run_junk_loop<
                 break;
             };
             received_event = true;
+            if review::invalidates(&event, model) {
+                model.dismiss_review(provider);
+            }
             if matches!(event, JunkEvent::Started { .. })
                 && let Some(view) = model.quarantine.take()
             {
@@ -1092,6 +1359,7 @@ pub fn run_junk_loop<
         if model.rejected && model.busy {
             provider.cancel();
         }
+        model.directory_results_available = provider.directory_results_available();
         model.reorder();
         terminal.draw(|frame| render_junk(frame, model))?;
         // A bounded producer can temporarily run out of queued events before this batch fills.
@@ -1116,12 +1384,53 @@ pub fn run_junk_loop<
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(130);
         }
+        let scan_query = model.submitted_search(key);
+        if let Some(query) = &scan_query {
+            match provider.open_directory_results(None, query) {
+                Ok(Some(mut child)) => {
+                    if let Some(view) = &mut model.grouped {
+                        view.finish_external_search();
+                    }
+                    let result = run_scan_results(
+                        terminal,
+                        events,
+                        termination,
+                        model,
+                        provider,
+                        child.as_mut(),
+                    );
+                    child.close();
+                    let changed = child.changed_keys();
+                    provider.directory_results_closed(&changed);
+                    let code = result?;
+                    if code >= 128 {
+                        return Ok(code);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    model.diagnostic(error);
+                    continue;
+                }
+            }
+        }
+        if model.search_key(key) {
+            continue;
+        }
+        if model.review.is_some() && model.review_key(key, provider) {
+            continue;
+        }
         if model.coverage_key(key, provider) {
             continue;
         }
         if let Some(keys) = &model.trash_preview {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => model.trash_preview = None,
+                KeyCode::Char('p') if model.can_offer_permanent(keys) => {
+                    let keys = model.trash_preview.take().unwrap();
+                    model.review_permanent(keys, provider);
+                }
                 KeyCode::Up => {
                     model.trash_preview_offset = model.trash_preview_offset.saturating_sub(1)
                 }
@@ -1145,7 +1454,7 @@ pub fn run_junk_loop<
                     model.trash_preview = None;
                     if !model.busy && keys.iter().all(|key| model.eligible(key)) {
                         match provider.trash(&keys) {
-                            Ok(()) => model.trash_pending = keys.into_iter().collect(),
+                            Ok(()) => model.cleanup_submitted(keys),
                             Err(error) => model.diagnostic(error),
                         }
                     }
@@ -1168,11 +1477,85 @@ pub fn run_junk_loop<
         if model.quarantine_key(key, provider) {
             continue;
         }
+        let focused = match &model.grouped {
+            Some(view) => view.focused_candidate(),
+            None => model.order.get(model.cursor).cloned(),
+        };
+        let focused_temp = matches!(key.code, KeyCode::Enter | KeyCode::Right)
+            && focused
+                .as_deref()
+                .is_some_and(|key| provider.opens_directory_results(key));
+        let selection_keys = if model.review.is_none()
+            && model
+                .grouped
+                .as_ref()
+                .is_none_or(|view| !view.is_confirming())
+        {
+            model.grouped.as_ref().and_then(|view| match key.code {
+                KeyCode::Char('a') => Some(view.listed_keys()),
+                KeyCode::Char(' ') => Some(view.focused_keys()),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if let Some(keys) = selection_keys {
+            match provider.open_directory_selection(&keys) {
+                Ok(Some(mut child)) => {
+                    if let Err(error) =
+                        child.request(temp_inventory::TempInventoryRequest::SelectAll)
+                    {
+                        model.diagnostic(error);
+                        continue;
+                    }
+                    let result = run_scan_results(
+                        terminal,
+                        events,
+                        termination,
+                        model,
+                        provider,
+                        child.as_mut(),
+                    );
+                    child.close();
+                    let changed = child.changed_keys();
+                    provider.directory_results_closed(&changed);
+                    let code = result?;
+                    if code >= 128 {
+                        return Ok(code);
+                    }
+                    continue;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    model.diagnostic(error);
+                    continue;
+                }
+            }
+        }
+        if focused_temp {
+            let focused = match &model.grouped {
+                Some(view) => view.focused_candidate(),
+                None => model.order.get(model.cursor).cloned(),
+            };
+            match provider.open_directory_results(focused.as_deref(), "") {
+                Ok(Some(mut child)) => {
+                    let result=run_scan_results(terminal, events, termination, model, provider, child.as_mut());
+                    child.close(); let changed=child.changed_keys(); provider.directory_results_closed(&changed);
+                    let code=result?; if code>=128 { return Ok(code); }
+                }
+                Ok(None)=>model.diagnostic("完整目录结果尚未就绪；扫描完成后重试，不会另起扫描 / Directory results not ready; no new scan was started".into()),
+                Err(error)=>model.diagnostic(error),
+            }
+            continue;
+        }
         if key.code == KeyCode::Char('e') && model.presentation == ResultPresentation::Junk {
             model.coverage_cursor = Some(0);
             continue;
         }
         let inspect_files = key.code == KeyCode::Char('i');
+        if model.review_key(key, provider) {
+            continue;
+        }
         if model.grouped_key(&mut key, provider) {
             continue;
         }
@@ -1360,7 +1743,7 @@ pub fn run_junk_loop<
                         continue;
                     }
                     match provider.trash(&keys) {
-                        Ok(()) => model.trash_pending = keys.into_iter().collect(),
+                        Ok(()) => model.cleanup_submitted(keys),
                         Err(error) => model.diagnostic(error),
                     }
                 } else {

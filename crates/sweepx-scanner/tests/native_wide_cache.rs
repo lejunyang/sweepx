@@ -9,6 +9,135 @@ use sweepx_model::{ByteValue, DecimalU128};
 use sweepx_platform::{CancellationToken, ScanRoot};
 use sweepx_scanner::{HostPlatformScanner, Scanner, ScannerOptions};
 
+#[test]
+fn deferred_native_batch_keeps_its_entry_reservation_near_the_directory_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let root = fixture.path().canonicalize().unwrap();
+    #[cfg(not(unix))]
+    let root = fixture.path().to_path_buf();
+    for index in 0..8 {
+        let branch = root.join(format!("branch-{index}"));
+        std::fs::create_dir(&branch).unwrap();
+        std::fs::write(branch.join("payload"), vec![b'x'; index + 1]).unwrap();
+    }
+    let mut directories = std::collections::BTreeMap::new();
+    let mut files = std::collections::BTreeMap::new();
+    let expected = ordinary_facts(&root, &mut directories, &mut files);
+    let summary = Scanner::new(
+        HostPlatformScanner::new(),
+        ScannerOptions {
+            accelerated_preview: false,
+            resource_limits: sweepx_platform::ScanResourceLimits {
+                // Eight children fit the first batch, but only two handles fit alongside
+                // the parent. The six deferred entries already own their reservation.
+                max_frontier_entries: 3,
+                max_directory_entries: 10,
+                max_directory_batch_entries: 8,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .scan(
+        &[ScanRoot::new(root.clone()).unwrap()],
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    assert!(summary.boundaries.is_empty(), "{:?}", summary.boundaries);
+    assert!(summary.progress_retention.finished);
+    let root_id = &summary.roots[0].identity.as_ref().unwrap().entry_id;
+    let aggregate = summary
+        .aggregates
+        .iter()
+        .find(|aggregate| aggregate.directory_identity == root_id.as_str())
+        .unwrap();
+    assert!(aggregate.coverage.complete);
+    assert_eq!(
+        aggregate.apparent_logical_bytes,
+        ByteValue::Known {
+            value: expected.logical_bytes.into()
+        }
+    );
+    assert_eq!(
+        aggregate.recursive_entry_count,
+        sweepx_platform::known_count(expected.recursive_entries)
+    );
+}
+
+#[test]
+fn deferred_native_batch_returns_partial_results_at_a_real_directory_limit() {
+    let fixture = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let root = fixture.path().canonicalize().unwrap();
+    #[cfg(not(unix))]
+    let root = fixture.path().to_path_buf();
+    for index in 0..24 {
+        let branch = root.join(format!("branch-{index:02}"));
+        std::fs::create_dir(&branch).unwrap();
+        std::fs::write(branch.join("payload"), b"observed").unwrap();
+    }
+    let summary = Scanner::new(
+        HostPlatformScanner::new(),
+        ScannerOptions {
+            accelerated_preview: false,
+            resource_limits: sweepx_platform::ScanResourceLimits {
+                max_frontier_entries: 3,
+                max_directory_entries: 10,
+                max_directory_batch_entries: 8,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .scan(
+        &[ScanRoot::new(root.clone()).unwrap()],
+        &CancellationToken::new(),
+    )
+    .unwrap();
+
+    assert!(summary.progress_retention.finished);
+    assert!(
+        summary
+            .entries
+            .iter()
+            .any(|entry| entry.object_type == sweepx_model::ObjectType::File)
+    );
+    assert!(summary.boundaries.iter().any(|boundary| {
+        boundary.path == root && boundary.kind == sweepx_platform::BoundaryKind::ResourceLimit
+    }));
+    let root_id = &summary.roots[0].identity.as_ref().unwrap().entry_id;
+    let aggregate = summary
+        .aggregates
+        .iter()
+        .find(|aggregate| aggregate.directory_identity == root_id.as_str())
+        .unwrap();
+    assert!(!aggregate.coverage.complete);
+    assert!(
+        aggregate
+            .coverage
+            .incomplete_reasons
+            .contains(&sweepx_model::ReasonCode::ResourceLimit)
+    );
+    let observed_bytes: u128 = summary
+        .entries
+        .iter()
+        .filter(|entry| entry.object_type == sweepx_model::ObjectType::File)
+        .map(|entry| {
+            u128::from(
+                std::fs::symlink_metadata(&entry.display_path)
+                    .unwrap()
+                    .len(),
+            )
+        })
+        .sum();
+    assert!(observed_bytes > 0);
+    assert!(
+        matches!(aggregate.apparent_logical_bytes, ByteValue::LowerBound { value, .. } if value.0 == observed_bytes)
+    );
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DirectoryOracle {
     logical_bytes: u128,

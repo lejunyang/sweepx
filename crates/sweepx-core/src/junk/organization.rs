@@ -92,6 +92,10 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
     match rule {
         "macos.browser-state-diagnostics" | "tool.osdk-data" => location(Review, source),
         "linux.stale-temp-object" => location(Temporary, source.parent().unwrap_or(source)),
+        "windows.user-temp" | "windows.crash-diagnostics" => location(Temporary, source),
+        "windows.nvidia-shader-cache" => named(Applications, "NVIDIA"),
+        "windows.directx-shader-cache" => named(Applications, "DirectX"),
+        "windows.huggingface-cache" => named(DeveloperTools, "Hugging Face"),
         "macos.user-caches" | "linux.xdg-user-cache" | "windows.packaged-app-cache" => {
             location(Applications, source)
         }
@@ -132,6 +136,7 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
             name.map_or_else(|| location(Browsers, source), |name| named(Browsers, name))
         }
         "rust.target"
+        | "rust.custom-build-cache"
         | "rust.incremental"
         | "rust.dependencies"
         | "rust.build-script-output"
