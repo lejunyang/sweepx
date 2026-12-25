@@ -1465,6 +1465,13 @@ const DEPTH_FIRST_ROUND_DIRECTORIES: usize = MAX_SCANNER_WORKERS;
 /// above this value so retained and refreshed rows cannot collide within one scan id.
 pub const ORDINARY_SCAN_MAX_ORDINAL: u128 = u128::MAX / 2;
 
+/// Directories handed out ahead of the next commit, per worker.
+///
+/// Most directories hold a few entries and take less time than waking a thread. With only one
+/// directory per worker in flight, workers slept while the sequencer committed. Results are
+/// still committed in ticket order, so this changes throughput and never results.
+const IN_FLIGHT_DIRECTORIES_PER_WORKER: usize = 8;
+
 struct DirectoryTask<D> {
     ticket: u128,
     current: FrontierDirectory<D>,
@@ -2453,15 +2460,16 @@ where
         let entry_ids = ScanEntryIds::new(&self.options.scan_id)
             .map_err(|error| ScanError::RootValidation(error.to_string()))?;
         let worker_count = self.options.max_workers.min(MAX_SCANNER_WORKERS);
+        let in_flight_limit = worker_count * IN_FLIGHT_DIRECTORIES_PER_WORKER;
         // A worker owns one retained handle for the whole enumerate-and-inspect batch. It cannot
         // allocate ids, update aggregates, or call the sink. The scoped caller below is the sole
         // sequencer and commits results by monotonically increasing ticket.
         std::thread::scope(|scope| -> Result<(), ScanError> {
             let (task_tx, task_rx) =
-                sync_channel::<DirectoryTask<P::DirectoryHandle>>(worker_count);
+                sync_channel::<DirectoryTask<P::DirectoryHandle>>(in_flight_limit);
             let task_rx = Arc::new(Mutex::new(task_rx));
             let (result_tx, result_rx) =
-                sync_channel::<DirectoryTaskResult<P::DirectoryHandle>>(worker_count);
+                sync_channel::<DirectoryTaskResult<P::DirectoryHandle>>(in_flight_limit);
 
             for _ in 0..worker_count {
                 let task_rx = Arc::clone(&task_rx);
@@ -2514,7 +2522,7 @@ where
             let traversal = (|| -> Result<(), ScanError> {
                 let mut next_dispatch_ticket = 0u128;
                 let mut next_commit_ticket = 0u128;
-                // At most `worker_count` tickets are in flight, so this reorder buffer and both
+                // At most `in_flight_limit` tickets are in flight, so this reorder buffer and both
                 // sync channels have a common, explicit bound.
                 let mut ready = BTreeMap::<u128, DirectoryTaskResult<P::DirectoryHandle>>::new();
                 let mut in_flight = BTreeMap::<u128, (PathBuf, StateId)>::new();
@@ -2597,7 +2605,7 @@ where
                         && next_dispatch_ticket
                             .checked_sub(next_commit_ticket)
                             .and_then(|count| usize::try_from(count).ok())
-                            .is_some_and(|count| count < worker_count)
+                            .is_some_and(|count| count < in_flight_limit)
                     {
                         if cancel.is_cancelled() {
                             break;
@@ -3869,12 +3877,12 @@ mod tests {
     #[test]
     fn cancellation_stops_new_directory_dispatch_with_bounded_overshoot() {
         let probe = Arc::new(SchedulerProbe::new(0));
-        let child_count = 8;
+        let child_count = 64;
         let platform = SchedulingPlatform::new(child_count, Arc::clone(&probe));
         let root = platform.root.clone();
         // Depth-first dispatch takes the newest directory first, so the round that carries the
         // cancel trigger begins with the last enumerated child.
-        let first_dispatched = root.join("dir-007");
+        let first_dispatched = root.join("dir-063");
         probe.set_cancel_path(first_dispatched.clone());
         let cancel = CancellationToken::new();
         let max_workers = 2;
@@ -3891,11 +3899,18 @@ mod tests {
 
         // Only the directories already dispatched into the bounded in-flight window may start.
         // Which of them records itself first is a race between the workers, so asserting an
-        // order here would assert a race outcome; the meaningful claims are the window's size
-        // and *which* directories it drew from.
+        // order here would assert a race outcome; the meaningful claims are the window's size,
+        // *which* directories it drew from, and that queued work is not enumerated any more.
+        let in_flight_limit = max_workers * IN_FLIGHT_DIRECTORIES_PER_WORKER;
+        assert!(in_flight_limit < child_count);
+        let late = probe.started_after_cancel();
+        assert!(
+            late.len() < max_workers,
+            "only a worker already past its check may still start: {late:?}"
+        );
         let started = probe.started_paths();
         assert!(
-            started.len() <= max_workers,
+            started.len() <= in_flight_limit,
             "cancel dispatched beyond the bounded in-flight window: {started:?}"
         );
         assert!(
@@ -3905,7 +3920,7 @@ mod tests {
         // Depth-first order is observable here: the window must be drawn from the *last*
         // enumerated children. Under the old breadth-first scheduling this set would have been
         // `dir-000`/`dir-001` instead, so this also guards the traversal order.
-        let newest_children: BTreeSet<PathBuf> = (child_count - max_workers..child_count)
+        let newest_children: BTreeSet<PathBuf> = (child_count - in_flight_limit..child_count)
             .map(|index| root.join(format!("dir-{index:03}")))
             .collect();
         assert!(
@@ -7491,6 +7506,7 @@ mod tests {
         released: bool,
         active_handles: BTreeMap<u64, usize>,
         started_paths: Vec<PathBuf>,
+        started_after_cancel: Vec<PathBuf>,
         completion_order: Vec<PathBuf>,
         slow_path: Option<PathBuf>,
         fast_path: Option<PathBuf>,
@@ -7528,6 +7544,10 @@ mod tests {
             self.state.lock().unwrap().started_paths.clone()
         }
 
+        fn started_after_cancel(&self) -> Vec<PathBuf> {
+            self.state.lock().unwrap().started_after_cancel.clone()
+        }
+
         fn completion_order(&self) -> Vec<PathBuf> {
             self.state.lock().unwrap().completion_order.clone()
         }
@@ -7543,6 +7563,9 @@ mod tests {
                 self.same_handle_overlap.store(true, Ordering::SeqCst);
             }
             state.started_paths.push(path.to_path_buf());
+            if cancel.is_cancelled() {
+                state.started_after_cancel.push(path.to_path_buf());
+            }
             if state.cancel_path.as_deref() == Some(path) {
                 cancel.cancel();
                 return true;
