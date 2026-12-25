@@ -8,15 +8,24 @@ use sweepx_core::{CoreContext, ScanRequest, scan_for_tui_with_store};
 use sweepx_i18n::Locale;
 use sweepx_model::{HumanSizeUnit, ScanSort, ScannedEntry};
 use sweepx_tui::{
-    BrowserModel, BrowserTrash, BrowserTrashReview, PageExit, PageHost, WorkspacePage,
-    run_browser_page, run_workspace,
+    BrowserModel, BrowserTrash, BrowserTrashReview, PageExit, PageHost, ScopeAnswer, ScopeChoice,
+    ScopeFolder, WorkspacePage, run_browser_page, run_scope_picker, run_workspace,
 };
 
 use crate::trash_command::{TrashCandidate, TrashError};
 use crate::{file_tui, junk_tui, tui_adapter::tui_detail_rescan_provider};
 
-/// Small duplicates cost far more reading than the space they give back.
-const DUPLICATE_MINIMUM_BYTES: u128 = 1024 * 1024;
+/// Smallest file sizes on offer for duplicates, and the one to start with. Below it, comparing
+/// reads far more than the copies give back.
+const DUPLICATE_SIZES: [u128; 6] = [
+    1024,
+    100 * 1024,
+    1024 * 1024,
+    10 * 1024 * 1024,
+    100 * 1024 * 1024,
+    1024 * 1024 * 1024,
+];
+const DUPLICATE_DEFAULT_SIZE: usize = 2;
 
 /// Opens the workspace on an interactive terminal and returns when the user leaves it.
 pub(crate) fn run(
@@ -49,11 +58,7 @@ pub(crate) fn run(
             }
         }),
         WorkspacePage::new(text("重复文件", "Duplicates"), move |host| {
-            let options = file_tui::Options::Duplicates(sweepx_core::DuplicateOptions {
-                minimum_logical_bytes: DUPLICATE_MINIMUM_BYTES.into(),
-                ..Default::default()
-            });
-            file_tui::run_page(context.clone(), roots.clone(), options, unit, sort, host)
+            duplicates(&context, &roots, unit, sort, host)
         }),
     ];
     match run_workspace(locale, pages) {
@@ -63,6 +68,105 @@ pub(crate) fn run(
             ExitCode::from(8)
         }
     }
+}
+
+/// Comparing contents starts only after the user chose where, and leaving the result comes back
+/// to that choice.
+fn duplicates(
+    context: &CoreContext,
+    disks: &[PathBuf],
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    host: &mut PageHost,
+) -> Result<PageExit, String> {
+    let locale = context.locale();
+    let mut choice = ScopeChoice {
+        folders: scope_folders(locale, disks),
+        sizes: DUPLICATE_SIZES.to_vec(),
+        size: DUPLICATE_DEFAULT_SIZE,
+    };
+    loop {
+        let answer = run_scope_picker(host, locale, unit, &mut choice, &|text| {
+            typed_folder(locale, text)
+        })
+        .map_err(|error| error.to_string())?;
+        match answer {
+            ScopeAnswer::Start => {}
+            ScopeAnswer::Leave => return Ok(PageExit::default()),
+            ScopeAnswer::Exit(code) => {
+                return Ok(PageExit {
+                    code,
+                    ..PageExit::default()
+                });
+            }
+        }
+        let options = file_tui::Options::Duplicates(sweepx_core::DuplicateOptions {
+            minimum_logical_bytes: choice.minimum_bytes().into(),
+            max_duration_ms: file_tui::INTERACTIVE_DEADLINE_MS,
+            ..Default::default()
+        });
+        let exit = file_tui::run_page(context.clone(), choice.roots(), options, unit, sort, host)?;
+        if exit.code >= 128 {
+            return Ok(exit);
+        }
+    }
+}
+
+/// The home directory and its usual large folders, then whole disks.
+fn scope_folders(locale: Locale, disks: &[PathBuf]) -> Vec<ScopeFolder> {
+    let home = crate::user_home_dir().filter(|home| home.is_absolute());
+    let mut folders = Vec::new();
+    if let Some(home) = &home {
+        folders.push((("个人文件夹", "Home"), home.clone()));
+        for (names, folder) in [
+            (("下载", "Downloads"), "Downloads"),
+            (("文档", "Documents"), "Documents"),
+            (("桌面", "Desktop"), "Desktop"),
+            (("图片", "Pictures"), "Pictures"),
+            (("视频", "Movies"), "Movies"),
+            (("视频", "Videos"), "Videos"),
+            (("音乐", "Music"), "Music"),
+        ] {
+            folders.push((names, home.join(folder)));
+        }
+    }
+    let mut folders: Vec<_> = folders
+        .into_iter()
+        // A linked folder cannot be a scan root, so it is not offered either.
+        .filter(|(_, path)| path.symlink_metadata().is_ok_and(|entry| entry.is_dir()))
+        .chain(
+            disks
+                .iter()
+                .map(|disk| (("整个系统盘", "Whole system disk"), disk.clone())),
+        )
+        .map(|((zh, en), path)| ScopeFolder {
+            label: match locale {
+                Locale::ZhCn => zh.into(),
+                Locale::EnUs => en.into(),
+            },
+            path,
+            chosen: false,
+        })
+        .collect();
+    if let Some(first) = folders.first_mut() {
+        first.chosen = true;
+    }
+    folders
+}
+
+fn typed_folder(locale: Locale, text: &str) -> Result<PathBuf, String> {
+    let refused = || match locale {
+        Locale::ZhCn => "找不到这个目录，请检查路径".to_string(),
+        Locale::EnUs => "This folder was not found. Check the path.".to_string(),
+    };
+    if text.is_empty() {
+        return Err(refused());
+    }
+    crate::normalize_roots(&[text.into()])
+        .ok()
+        .and_then(|roots| roots.into_iter().next())
+        .filter(|path| path.is_dir())
+        .ok_or_else(refused)
 }
 
 fn browse(

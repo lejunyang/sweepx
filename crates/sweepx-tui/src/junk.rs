@@ -829,11 +829,27 @@ impl JunkModel {
         self.dirty = false;
         self.rebuild_groups();
         self.finish_group_selection();
-        self.page_summary = match (&self.grouped, self.rows.is_empty()) {
-            (_, true) => String::new(),
-            (Some(view), false) => view.total_label(self),
-            (None, false) => self.rows.len().to_string(),
+        self.page_summary = match &self.grouped {
+            _ if self.rows.is_empty() => String::new(),
+            Some(view) => view.total_label(self),
+            None => self.unit.format(self.listed_bytes()),
         };
+    }
+
+    /// Size of the listed files; for duplicates only what the extra copies take.
+    fn listed_bytes(&self) -> u128 {
+        let mut kept = BTreeSet::new();
+        self.rows
+            .values()
+            .filter(|row| {
+                self.presentation != ResultPresentation::Duplicates || !kept.insert(row.row.rule())
+            })
+            .fold(0, |sum, row| match row.row.logical_bytes() {
+                EvidenceValue::Known { value } | EvidenceValue::LowerBound { value, .. } => {
+                    sum.saturating_add(value.0)
+                }
+                _ => sum,
+            })
     }
 
     /// Reports what a surrounding page bar shows and whether keys are text right now.
@@ -967,10 +983,7 @@ impl JunkModel {
             ),
             "traversal" => self.text("扫描", "Scanning"),
             "formats" => self.text("核验项目文件格式", "Checking project file formats"),
-            "content" => self.text(
-                "读取与核验内容（进度为已读字节）",
-                "Reading and validating content (progress: delivered bytes)",
-            ),
+            "content" => self.text("比对文件内容", "Comparing file contents"),
             "temporary_objects" => self.text(
                 "核验临时对象与进程引用",
                 "Checking temporary objects and process references",
@@ -1063,19 +1076,28 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
             "Cache items (project references and link clues)",
         ),
     };
+    let progress = match (model.progress, model.phase) {
+        // The content phase counts bytes, every other phase counts entries.
+        (Some(bytes), "content") => format!(
+            "{} {}",
+            model.text("已读", "read"),
+            model.unit.format(bytes.into())
+        ),
+        (Some(count), _) => format!("{} {count}", model.text("观察", "observed")),
+        (None, _) => format!(
+            "{} {}",
+            model.text("观察", "observed"),
+            model.text("未报告", "not reported")
+        ),
+    };
     frame.render_widget(
         Paragraph::new(format!(
-            "{title} · {} · {} {} · {} {} · {} {}\n{}",
+            "{title} · {} · {} {} · {} {} · {progress}\n{}",
             model.status(),
             model.text("候选", "candidates"),
             model.rows.len(),
             model.text("已选", "selected"),
             model.marked.len(),
-            model.text("观察", "observed"),
-            model
-                .progress
-                .map(|count| count.to_string())
-                .unwrap_or_else(|| model.text("未报告", "not reported").into()),
             crate::live::sanitize_terminal_text(&model.path)
         ))
         .block(Block::default().borders(Borders::ALL)),
