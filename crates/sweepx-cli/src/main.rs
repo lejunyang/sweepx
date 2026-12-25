@@ -37,9 +37,10 @@ mod site_storage_command;
 mod temp_inventory_tui;
 mod trash_command;
 mod tui_adapter;
+mod workspace_command;
 use tui_adapter::tui_detail_rescan_provider;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use sweepx_core::{CacheStatusRequest, cache_status, cache_status_state_error};
 use sweepx_core::{
@@ -173,8 +174,9 @@ struct Cli {
     /// accepted for portable scripts but has no effect.
     #[arg(long, global = true)]
     full_disk_access: bool,
+    /// Without a subcommand SweepX opens one screen for browsing, junk, large files and duplicates.
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -454,6 +456,11 @@ fn main() -> ProcessExitCode {
         return browser_extension::host_main();
     }
     let cli = Cli::parse();
+    if cli.command.is_none() && !workspace_available(&cli) {
+        // The bare command is only a screen. A script or a pipe gets the usage text, as before.
+        eprintln!("{}", Cli::command().render_help());
+        return ProcessExitCode::from(2);
+    }
 
     // An elevated child redirects its own stdout before producing anything, so every existing
     // `println!` lands in the relay file without each call site having to know about it. Doing
@@ -515,7 +522,17 @@ fn main() -> ProcessExitCode {
     let size_unit: HumanSizeUnit = cli.unit.into();
     let sort: ScanSort = cli.sort.into();
 
-    let result = match cli.command {
+    let Some(command) = cli.command else {
+        let cache_state_root = junk_cache_root(cli.state_dir.as_deref());
+        return workspace_command::run(
+            context,
+            default_full_scan_roots(),
+            size_unit,
+            sort,
+            cache_state_root,
+        );
+    };
+    let result = match command {
         Commands::Scan {
             tui,
             large_files,
@@ -846,10 +863,7 @@ fn main() -> ProcessExitCode {
                         return ProcessExitCode::from(2);
                     }
                 };
-                let cache_state_root = state_dir_from_explicit_or_default(cli.state_dir.as_deref())
-                    .ok()
-                    .flatten()
-                    .filter(|root| root.join("junk-cache").as_os_str().len() <= 64 * 1024);
+                let cache_state_root = junk_cache_root(cli.state_dir.as_deref());
                 return junk_tui::run(
                     roots,
                     if deep {
@@ -2264,6 +2278,23 @@ fn junk_size_summary<'a>(
     (total, incomplete)
 }
 
+fn workspace_available(cli: &Cli) -> bool {
+    validate_tui_environment(
+        cli.format.into(),
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+    )
+    .is_ok()
+}
+
+/// Where interactive junk results are remembered; unusable state only disables the memory.
+fn junk_cache_root(explicit: Option<&Path>) -> Option<PathBuf> {
+    state_dir_from_explicit_or_default(explicit)
+        .ok()
+        .flatten()
+        .filter(|root| root.join("junk-cache").as_os_str().len() <= 64 * 1024)
+}
+
 fn validate_tui_environment(
     format: OutputFormat,
     stdin_is_terminal: bool,
@@ -3006,32 +3037,32 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["sweepx", "capabilities"]),
             Ok(Cli {
-                command: Commands::Capabilities,
+                command: Some(Commands::Capabilities),
                 ..
             })
         ));
         assert!(matches!(
             Cli::try_parse_from(["sweepx", "cleaner", "list"]),
             Ok(Cli {
-                command: Commands::Cleaner {
+                command: Some(Commands::Cleaner {
                     command: CleanerCommands::List
-                },
+                }),
                 ..
             })
         ));
         assert!(matches!(
             Cli::try_parse_from(["sweepx", "cache", "status"]),
             Ok(Cli {
-                command: Commands::Cache {
+                command: Some(Commands::Cache {
                     command: CacheCommands::Status
-                },
+                }),
                 ..
             })
         ));
         #[cfg(target_os = "linux")]
         {
             let parsed = Cli::try_parse_from(["sweepx", "delete", "/tmp/file"]).unwrap();
-            assert!(matches!(parsed.command, Commands::Delete { .. }));
+            assert!(matches!(parsed.command, Some(Commands::Delete { .. })));
             assert!(
                 Cli::try_parse_from(["sweepx", "delete", "--permanently", "/tmp/file",]).is_err()
             );
@@ -3063,7 +3094,7 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["sweepx", "scan", "--tui", "/tmp"]),
             Ok(Cli {
-                command: Commands::Scan { tui: true, .. },
+                command: Some(Commands::Scan { tui: true, .. }),
                 ..
             })
         ));
@@ -3089,20 +3120,20 @@ mod tests {
         let regular = Cli::try_parse_from(["sweepx", "junk", "--regular", "--tui"]).unwrap();
         assert!(matches!(
             regular.command,
-            Commands::Junk {
+            Some(Commands::Junk {
                 system: true,
                 deep: false,
                 ..
-            }
+            })
         ));
         let deep = Cli::try_parse_from(["sweepx", "junk", "--deep", "--tui"]).unwrap();
         assert!(matches!(
             deep.command,
-            Commands::Junk {
+            Some(Commands::Junk {
                 system: false,
                 deep: true,
                 ..
-            }
+            })
         ));
         for args in [
             vec!["sweepx", "junk", "--deep", "--regular"],
@@ -3118,7 +3149,7 @@ mod tests {
     fn system_junk_tui_parses_without_explicit_roots() {
         let cli = Cli::try_parse_from(["sweepx", "junk", "--system", "--tui"]).unwrap();
         assert!(
-            matches!(cli.command, Commands::Junk { system: true, tui: true, roots, .. } if roots.is_empty())
+            matches!(cli.command, Some(Commands::Junk { system: true, tui: true, roots, .. }) if roots.is_empty())
         );
     }
 
@@ -3137,7 +3168,7 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            matches!(cli.command, Commands::Junk { system: true, tui: true, rules, .. } if rules == ["tool.pip-cache", "tool.npm-cache"])
+            matches!(cli.command, Some(Commands::Junk { system: true, tui: true, rules, .. }) if rules == ["tool.pip-cache", "tool.npm-cache"])
         );
     }
 
@@ -3154,12 +3185,12 @@ mod tests {
         .unwrap();
         assert!(matches!(
             cli.command,
-            Commands::Junk {
+            Some(Commands::Junk {
                 tui: true,
                 system: true,
                 quarantine_dir: Some(_),
                 ..
-            }
+            })
         ));
         assert!(
             Cli::try_parse_from([
@@ -3183,7 +3214,7 @@ mod tests {
     #[test]
     fn scan_without_roots_selects_platform_filesystem_roots() {
         let cli = Cli::try_parse_from(["sweepx", "scan"]).unwrap();
-        let Commands::Scan { roots, .. } = cli.command else {
+        let Some(Commands::Scan { roots, .. }) = cli.command else {
             panic!("expected scan command");
         };
         assert!(roots.is_empty());

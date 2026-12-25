@@ -58,6 +58,18 @@ impl GroupedView {
     pub(super) fn is_confirming(&self) -> bool {
         self.preview.is_some()
     }
+    pub(super) fn is_editing(&self) -> bool {
+        self.editing
+    }
+    /// Size of everything found, with nested results counted once.
+    pub(super) fn total_label(&self, model: &JunkModel) -> String {
+        let keys: Vec<_> = model.rows.keys().cloned().collect();
+        match total(model, &keys, &self.parents) {
+            EvidenceValue::Known { value } => model.unit.format(value.0),
+            EvidenceValue::LowerBound { value, .. } => format!("{}+", model.unit.format(value.0)),
+            _ => String::new(),
+        }
+    }
     pub(super) fn listed_keys(&self) -> Vec<String> {
         self.nodes
             .iter()

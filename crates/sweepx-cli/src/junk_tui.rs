@@ -16,7 +16,9 @@ use sweepx_i18n::Locale;
 use sweepx_model::{ByteValue, HumanSizeUnit, ScanSort};
 use sweepx_tui::junk::{
     JunkEvent, JunkInspection, JunkIssueKind, JunkOutcome, JunkProvider, JunkRow, run_junk_browser,
+    run_junk_page,
 };
+use sweepx_tui::{PageExit, PageHost};
 mod cleanup;
 mod items;
 #[cfg(target_os = "linux")]
@@ -47,6 +49,51 @@ pub(crate) fn run(
         eprintln!("--quarantine-dir is available only for Linux temporary objects");
         return ExitCode::from(2);
     }
+    let provider = match start(roots, scope, locale, cache_state_root) {
+        Ok(provider) => provider,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(8);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let provider = {
+        let mut provider = provider;
+        provider.quarantine_base = quarantine_base;
+        provider
+    };
+    match run_junk_browser(locale, unit, sort, provider) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(8)
+        }
+    }
+}
+
+/// Runs regular cleanup as one page of the workspace.
+pub(crate) fn run_page(
+    locale: Locale,
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    cache_state_root: Option<PathBuf>,
+    host: &mut PageHost,
+) -> Result<PageExit, String> {
+    let provider = start(
+        Vec::new(),
+        ScanScope::Regular(Vec::new()),
+        locale,
+        cache_state_root,
+    )?;
+    run_junk_page(locale, unit, sort, provider, host)
+}
+
+fn start(
+    roots: Vec<PathBuf>,
+    scope: ScanScope,
+    locale: Locale,
+    cache_state_root: Option<PathBuf>,
+) -> Result<Provider, String> {
     let (scan_mode, mut request) = match scope {
         ScanScope::Regular(rule_ids) => {
             let mut request = JunkSessionRequest::system();
@@ -64,30 +111,12 @@ pub(crate) fn run(
     request.watch = false;
     request.track_changes = true;
     let candidate_byte_budget = request.limits.max_candidate_bytes;
-    let session = match JunkSession::start(request) {
-        Ok(session) => session,
-        Err(error) => {
-            eprintln!("{error}");
-            return ExitCode::from(8);
-        }
-    };
+    let session = JunkSession::start(request).map_err(|error| error.to_string())?;
     let mut provider = Provider::new(session);
     provider.locale = locale;
     provider.scan_mode = scan_mode;
     provider.limits.bytes = candidate_byte_budget;
-    #[cfg(target_os = "linux")]
-    let provider = {
-        let mut provider = provider;
-        provider.quarantine_base = quarantine_base;
-        provider
-    };
-    match run_junk_browser(locale, unit, sort, provider) {
-        Ok(code) => ExitCode::from(code),
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::from(8)
-        }
-    }
+    Ok(provider)
 }
 
 struct Row {

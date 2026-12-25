@@ -28,6 +28,13 @@ pub(super) struct ReviewView {
     delete_confirmation: String,
 }
 
+impl ReviewView {
+    /// Permanent deletion is confirmed by typing a word, so letters and digits are text here.
+    pub(super) fn takes_text(&self) -> bool {
+        self.preview.permanent
+    }
+}
+
 pub(super) fn invalidates(event: &JunkEvent, model: &JunkModel) -> bool {
     let Some(view) = &model.review else {
         return false;

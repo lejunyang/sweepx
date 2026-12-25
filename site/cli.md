@@ -4,7 +4,7 @@ title: CLI 与安全清理预览
 
 # CLI 与安全清理预览
 
-当前 `sweepx` 是唯一的可执行入口。它提供 `scan`、`junk`、`explain`、`status`、`cancel`、`cache`、`cleaner`、`trash`、Linux `delete` 和 `capabilities`；`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。
+当前 `sweepx` 是唯一的可执行入口。它提供 `scan`、`junk`、`explain`、`status`、`cancel`、`cache`、`cleaner`、`trash`、Linux `delete` 和 `capabilities`；`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。不带子命令直接运行 `sweepx`，会打开包含浏览和各类清理的[统一界面](#统一界面)。
 
 > [!CAUTION]
 > `trash` 仍是默认的可恢复动作，失败不会 fallback。Linux `delete` 是独立的有界文件/目录 R4 Permanent preview：要求解析后的绝对路径、前台终端完整摘要挑战、封闭 manifest、逐项 durable intent/outcome 与提交前身份重验。link、超限/跨平台 Permanent，以及通用 `plan`、`approve`、`execute` 仍未实现。
@@ -52,6 +52,27 @@ macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析
 
 这些记录仍是失败关闭的 qualification registry substrate；`degraded` preview 不等于 `qualified`。`fixture_conformance_only`、`fake`、`stale`、`incomplete`、`placeholder` 或 `mismatched` evidence 永远不能使 mutation 合格。未来只有 current `real_os_qualification` evidence 完整匹配精确 tuple 时，对应单元才可能被标为 `qualified`。当前没有通用 `plan`/approval UI；Permanent adapter 仅覆盖 Linux 有界普通文件/真实目录树。
 
+
+## 统一界面
+
+```bash
+sweepx
+```
+
+在终端里不带子命令运行，会打开一个四页的界面：
+
+| 按键 | 页面 | 范围 |
+|---|---|---|
+| `1` | 浏览 | 系统盘（macOS/Linux 为 `/`），与 `scan --tui` 相同 |
+| `2` | 垃圾 | 常规清理，与 `junk --system --tui` 相同；随界面一起在后台开始扫描 |
+| `3` | 大文件 | 至少 100 MiB 的文件，与 `scan --large-files --tui` 相同；第一次打开时才扫描 |
+| `4` | 重复文件 | 至少 1 MiB 的文件，与 `scan --duplicates --tui` 相同；第一次打开时才扫描 |
+
+`Tab` / `Shift+Tab` 依次换页。换页不会丢掉结果、光标、筛选和选择，后台扫描也会继续；顶部显示每页的结果和是否还在扫描。正在输入搜索词或确认文字时，数字按文字处理。
+
+各页的清理条件与对应命令相同。浏览页按 `d` 会先显示路径和大小：普通项目按 `Enter` 移到回收站，常用或重要目录要按 `y`；移动后留在原位置并重新统计当前目录。还没有移动光标时，光标停在当前最大的一项。
+
+有清理正在进行时，从其他页退出会先切到那一页，再退出一次才会中止剩下的清理。没有终端，或指定 `--format json` / `ndjson` 时，不带子命令只显示用法并返回退出码 2。
 
 ## 独立大文件榜单
 

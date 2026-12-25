@@ -383,6 +383,8 @@ pub struct JunkModel {
     review: Option<review::ReviewView>,
     locations: BTreeMap<String, coverage::Location>,
     coverage_cursor: Option<usize>,
+    /// Short result for a surrounding page bar, rebuilt only with the visible order.
+    page_summary: String,
 }
 
 impl JunkModel {
@@ -428,6 +430,7 @@ impl JunkModel {
             review: None,
             locations: BTreeMap::new(),
             coverage_cursor: None,
+            page_summary: String::new(),
         }
     }
 
@@ -826,6 +829,24 @@ impl JunkModel {
         self.dirty = false;
         self.rebuild_groups();
         self.finish_group_selection();
+        self.page_summary = match (&self.grouped, self.rows.is_empty()) {
+            (_, true) => String::new(),
+            (Some(view), false) => view.total_label(self),
+            (None, false) => self.rows.len().to_string(),
+        };
+    }
+
+    /// Reports what a surrounding page bar shows and whether keys are text right now.
+    fn page_state(&self) -> crate::PageState {
+        crate::PageState {
+            typing: self.grouped.as_ref().is_some_and(|view| view.is_editing())
+                || self.review.as_ref().is_some_and(|view| view.takes_text())
+                || self.quarantine.is_some(),
+            scanning: self.busy,
+            cleaning: !self.trash_pending.is_empty()
+                || self.quarantine.as_ref().is_some_and(|view| view.executing),
+            summary: self.page_summary.clone(),
+        }
     }
 
     fn chosen(&self) -> Vec<String> {
@@ -1305,6 +1326,9 @@ fn run_scan_results<
         child: &'a mut dyn temp_inventory::TempInventoryProvider,
     }
     impl<P: JunkProvider + ?Sized> temp_inventory::TempInventoryProvider for Pump<'_, P> {
+        fn surrounding(&self) -> crate::PageState {
+            self.model.page_state()
+        }
         fn poll(&mut self) -> Option<temp_inventory::TempInventoryEvent> {
             // Keep the original bounded scan queue draining while the expanded result is open.
             // Otherwise a reliable sibling event could stall the very scan supplying its sizes.
@@ -1382,6 +1406,7 @@ pub fn run_junk_loop<
         model.directory_results_available = provider.directory_results_available();
         model.reorder();
         terminal.draw(|frame| render_junk(frame, model))?;
+        events.report(model.page_state());
         // A bounded producer can temporarily run out of queued events before this batch fills.
         // Give it another drain opportunity after any activity, while still checking keyboard
         // input each tick. The next empty batch restores the idle wait, avoiding a busy loop.
@@ -1804,6 +1829,55 @@ pub fn run_junk_loop<
     }
 }
 
+fn provider_model<P: JunkProvider>(
+    locale: Locale,
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    provider: &P,
+) -> JunkModel {
+    let mut model = JunkModel::new(locale, unit)
+        .with_sort(sort)
+        .with_presentation(provider.presentation());
+    model.scan_mode = provider.scan_mode();
+    model.max_bytes = provider.candidate_byte_budget().min(256 * 1024 * 1024);
+    if provider.grouped() {
+        model.grouped = Some(grouped::GroupedView::default());
+    }
+    model
+}
+
+fn review_notes(model: &JunkModel) -> Vec<String> {
+    if model.review_paths.is_empty() {
+        return Vec::new();
+    }
+    std::iter::once(model.text("已标记的文件", "Marked files").to_owned())
+        .chain(model.review_paths.iter().cloned())
+        .collect()
+}
+
+/// Runs the same interactive view as one page of a workspace.
+pub fn run_junk_page<P: JunkProvider>(
+    locale: Locale,
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    mut provider: P,
+    host: &mut crate::PageHost,
+) -> Result<crate::PageExit, String> {
+    let mut model = provider_model(locale, unit, sort, &provider);
+    let result = run_junk_loop(
+        &mut host.terminal,
+        &mut model,
+        &mut host.events,
+        &mut provider,
+        &host.termination,
+    );
+    provider.close();
+    Ok(crate::PageExit {
+        code: result.map_err(|error| error.to_string())?,
+        notes: review_notes(&model),
+    })
+}
+
 /// Runs the interactive view and closes workers after restoring the terminal, including on errors.
 pub fn run_junk_browser<P: JunkProvider>(
     locale: Locale,
@@ -1819,14 +1893,7 @@ pub fn run_junk_browser<P: JunkProvider>(
         let mut guard = TerminalGuard::enter()?;
         let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
         terminal.clear()?;
-        let mut model = JunkModel::new(locale, unit)
-            .with_sort(sort)
-            .with_presentation(provider.presentation());
-        model.scan_mode = provider.scan_mode();
-        model.max_bytes = provider.candidate_byte_budget().min(256 * 1024 * 1024);
-        if provider.grouped() {
-            model.grouped = Some(grouped::GroupedView::default());
-        }
+        let mut model = provider_model(locale, unit, sort, &provider);
         let result = run_junk_loop(
             &mut terminal,
             &mut model,
@@ -1836,11 +1903,8 @@ pub fn run_junk_browser<P: JunkProvider>(
         );
         drop(terminal);
         guard.restore();
-        if !model.review_paths.is_empty() {
-            println!("{}", model.text("已标记的文件", "Marked files"));
-            for path in &model.review_paths {
-                println!("{}", crate::live::sanitize_terminal_text(path));
-            }
+        for note in review_notes(&model) {
+            println!("{}", crate::live::sanitize_terminal_text(&note));
         }
         result
     })();

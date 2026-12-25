@@ -734,6 +734,15 @@ pub struct BrowserModel {
     sort: ScanSort,
     progressive_navigation: bool,
     activity: Option<ScanActivity>,
+    /// One-line outcome shown in place of the key hints until the next key.
+    pub(super) notice: Option<String>,
+    /// Keep an unmoved cursor on the largest item while sizes arrive.
+    ///
+    /// Only for callers that show the captured item and ask before acting on it: otherwise a
+    /// reorder between looking and pressing a key could act on another item.
+    pub(super) follow_top: bool,
+    /// The user has moved the cursor in the open directory, so it stays with its item.
+    cursor_moved: bool,
     /// Whether the selected row's full path is currently pinned open.
     ///
     /// Marquee phase is deliberately *not* stored here: the model derives `PartialEq`/`Eq`, and a
@@ -1141,6 +1150,9 @@ impl BrowserModel {
             sort: ScanSort::Path,
             progressive_navigation: false,
             activity: None,
+            notice: None,
+            follow_top: false,
+            cursor_moved: false,
             show_path_detail: false,
             inspection,
         };
@@ -1279,6 +1291,25 @@ impl BrowserModel {
                 !node.listing_loaded
                     && !matches!(node.detail_rescan_state, DetailRescanState::Pending { .. })
             })
+    }
+
+    /// Opens a single starting directory at once.
+    ///
+    /// One explicit or default root is where the user wants to start, so its listing begins
+    /// before the first paint instead of behind a list that holds only that root.
+    pub(super) fn enter_only_root<R: BrowserReducer>(&mut self, reducer: &R) {
+        if self.progressive_navigation && self.roots.len() == 1 {
+            reducer.reduce(self, BrowserAction::EnterDirectory);
+        }
+    }
+
+    /// Whether any directory of this view still waits for a listing or for its size.
+    pub(super) fn is_scanning(&self) -> bool {
+        self.background_directory().is_some()
+    }
+
+    pub(super) const fn size_unit(&self) -> HumanSizeUnit {
+        self.size_unit
     }
 
     fn current_size_scanning(&self) -> bool {
@@ -2062,6 +2093,9 @@ impl BrowserModel {
         rebuilt.sort = self.sort;
         rebuilt.progressive_navigation = self.progressive_navigation;
         rebuilt.activity = self.activity.clone();
+        rebuilt.notice = self.notice.clone();
+        rebuilt.follow_top = self.follow_top;
+        rebuilt.cursor_moved = self.cursor_moved;
         rebuilt.sort_rows();
 
         for node in &mut rebuilt.nodes {
@@ -2108,12 +2142,18 @@ impl BrowserModel {
             // remains a direct child, so reordering or replacement cannot select another file.
             rebuilt.selected = self
                 .selected_row()
+                .filter(|_| !self.stays_on_top())
                 .and_then(|selected| {
                     rebuilt.current_level_rows().iter().position(|index| {
                         progressive_row_matches(selected.entry(), &rebuilt.nodes[*index].entry)
                     })
                 })
-                .unwrap_or(0);
+                .unwrap_or(if self.follow_top && self.cursor_moved {
+                    // The item is gone, typically just cleaned: go on from the same place.
+                    self.selected
+                } else {
+                    0
+                });
         } else {
             let target_id = request_entry_id(&observed_directory);
             rebuilt.selected = rebuilt
@@ -2143,12 +2183,18 @@ impl BrowserModel {
         self.reload_loaded_level();
     }
 
+    const fn stays_on_top(&self) -> bool {
+        self.follow_top && !self.cursor_moved
+    }
+
     fn move_up(&mut self) {
+        self.cursor_moved = true;
         let next = self.selected.saturating_sub(1);
         self.set_selected(next);
     }
 
     fn move_down(&mut self) {
+        self.cursor_moved = true;
         let limit = self.current_level_total_rows().saturating_sub(1);
         if self.current_level_total_rows() > 0 && self.selected < limit {
             self.set_selected(self.selected + 1);
@@ -2173,6 +2219,7 @@ impl BrowserModel {
             directory,
             parent_selection: self.selected,
         });
+        self.cursor_moved = false;
         self.set_selected(0);
     }
 
@@ -2188,6 +2235,7 @@ impl BrowserModel {
             .iter()
             .position(|index| *index == level.directory_index)
             .unwrap_or(level.parent_selection);
+        self.cursor_moved = true;
         self.reload_loaded_level();
         self.clamp_selection();
     }
@@ -2252,7 +2300,9 @@ impl BrowserModel {
         }
         self.roots
             .sort_by(|left, right| browser_node_order(nodes, *left, *right, sort, allocated));
-        if let Some(selected) = selected {
+        if self.stays_on_top() {
+            self.selected = 0;
+        } else if let Some(selected) = selected {
             let rows = self.levels.last().map_or(&self.roots, |level| {
                 &self.children_by_index[level.directory_index]
             });
@@ -3198,7 +3248,10 @@ impl<P: DetailRescanProvider> DetailRescanBrowserReducer<P> {
         Self::try_new_with_deadline(provider, DETAIL_RESCAN_QUERY_DEADLINE)
     }
 
-    fn try_new_with_deadline(provider: P, deadline: Duration) -> Result<Self, BrowserError> {
+    pub(super) fn try_new_with_deadline(
+        provider: P,
+        deadline: Duration,
+    ) -> Result<Self, BrowserError> {
         Self::try_new_with_limiter(provider, deadline, detail_rescan_worker_limiter())
     }
 
@@ -3317,13 +3370,14 @@ impl<P: DetailRescanProvider> BrowserReducer for DetailRescanBrowserReducer<P> {
         {
             return BrowserControl::Continue;
         }
-        if matches!(action, BrowserAction::Quit | BrowserAction::TrashSelected) {
+        // Asking about one item does not end the view, so its scan goes on. A caller that leaves
+        // the browser for the move stops the work itself, as it does after quitting.
+        if action == BrowserAction::TrashSelected {
+            return BrowserControl::TrashSelected;
+        }
+        if action == BrowserAction::Quit {
             self.cancel_background();
-            return if action == BrowserAction::Quit {
-                BrowserControl::Quit
-            } else {
-                BrowserControl::TrashSelected
-            };
+            return BrowserControl::Quit;
         }
         if model.progressive_navigation {
             if action == BrowserAction::Refresh {
@@ -3397,6 +3451,25 @@ impl<P: DetailRescanProvider> BrowserReducer for DetailRescanBrowserReducer<P> {
 
 pub trait BrowserEventSource {
     fn poll_event(&mut self, timeout: Duration) -> io::Result<Option<Event>>;
+
+    /// Tells the surrounding frame, if there is one, what the view is doing right now.
+    ///
+    /// Views call this immediately before waiting for the next key, so a frame can tell a typed
+    /// digit from a page switch. A view that owns the whole terminal has nobody to tell.
+    fn report(&mut self, _state: PageState) {}
+}
+
+/// What a view currently does, as far as a surrounding frame needs to know.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageState {
+    /// Character keys are text being entered, not commands.
+    pub typing: bool,
+    /// A scan is running.
+    pub scanning: bool,
+    /// Confirmed cleanup is still running; closing the view would stop the rest of it.
+    pub cleaning: bool,
+    /// Short result for the page bar, for example the total size found.
+    pub summary: String,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -3594,12 +3667,7 @@ where
     let mapper = DefaultBrowserKeyMapper;
     let reducer =
         DetailRescanBrowserReducer::try_new_with_deadline(provider, DETAIL_RESCAN_QUERY_DEADLINE)?;
-    if model.progressive_navigation && model.roots.len() == 1 {
-        // A single explicit/default root is the user's intended starting directory. Enter it and
-        // launch the direct-child listing before the first paint instead of showing an extra
-        // virtual-root screen that requires a redundant key press.
-        reducer.reduce(&mut model, BrowserAction::EnterDirectory);
-    }
+    model.enter_only_root(&reducer);
     let result = run_browser_loop_until(
         &mut terminal,
         &mut model,
@@ -3670,6 +3738,13 @@ where
         // frames so the scroll speed does not change when the poll interval or redraw rate does.
         let phase = (started_at.elapsed().as_millis() / MARQUEE_TICK.as_millis()) as usize;
         terminal.draw(|frame| render_live_browser_at_phase(frame, frame.area(), model, phase))?;
+        // An inspection is a layer over another view, whose own report stays in force.
+        if model.inspection.is_none() {
+            events.report(PageState {
+                scanning: model.is_scanning(),
+                ..PageState::default()
+            });
+        }
 
         let event = match events.poll_event(BROWSER_EVENT_POLL_INTERVAL) {
             Ok(event) => event,
@@ -3691,6 +3766,7 @@ where
         if let Some(Event::Key(key)) = event
             && let Some(action) = key_mapper.map_key(&key)
         {
+            model.notice = None;
             match reducer.reduce(model, action) {
                 BrowserControl::Continue => {}
                 BrowserControl::Quit => return Ok(BrowserExit::Quit),
@@ -4302,6 +4378,9 @@ fn inspection_state_label(model: &BrowserModel) -> &'static str {
 }
 
 fn browser_footer_text(model: &BrowserModel) -> String {
+    if let Some(notice) = &model.notice {
+        return sanitize_terminal_text(notice);
+    }
     let help = if model.inspection.is_some() {
         inspection_help(model.locale())
     } else {
@@ -4603,7 +4682,7 @@ fn contents_title(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::VecDeque;
     use std::sync::Condvar;
     use std::sync::Mutex as StdMutex;
@@ -4872,7 +4951,7 @@ mod tests {
         }
     }
 
-    fn attach_root_locator(root: &mut ScannedEntry) {
+    pub(crate) fn attach_root_locator(root: &mut ScannedEntry) {
         let root_component = native_component(root);
         root.native_locator = Some(NativeLocatorEvidence {
             scan_root: root_component.clone(),
@@ -5250,7 +5329,7 @@ mod tests {
         }
     }
 
-    fn entry(
+    pub(crate) fn entry(
         path: &str,
         object_type: ObjectType,
         entry_ordinal: u128,
@@ -5867,6 +5946,61 @@ mod tests {
             Some(DetailRescanState::Pending { .. })
         ));
         finish_background(&reducer, &mut model);
+    }
+
+    #[test]
+    fn an_unmoved_cursor_follows_the_largest_item_only_where_moves_are_confirmed() {
+        let sized = |path: &str, ordinal: u128, bytes: u128| {
+            let mut file = entry(path, ObjectType::File, ordinal, 1, Some(1));
+            file.logical_bytes = EvidenceValue::Known {
+                value: DecimalU128::new(bytes),
+            };
+            file
+        };
+        // (follows the top, cursor moved first) -> selected item after the sizes changed
+        for (follow_top, moved, expected) in [
+            (true, false, "large"),
+            (true, true, "small"),
+            (false, false, "small"),
+        ] {
+            let mut root = entry("/root", ObjectType::Directory, 1, 1, None);
+            attach_root_locator(&mut root);
+            let mut model = BrowserModel::from_progressive_roots(
+                Locale::EnUs,
+                OutputStatus::Ok,
+                Some("scan-live".into()),
+                vec![root],
+                Vec::new(),
+                HumanSizeUnit::Bytes,
+                ScanSort::Size,
+            )
+            .unwrap();
+            model.follow_top = follow_top;
+            let listing = model.begin_detail_rescan().unwrap();
+            let result = progressive_listing_result(
+                &listing.request,
+                vec![sized("/root/small", 2, 20), sized("/root/large", 3, 10)],
+            );
+            model.enter_selected();
+            model.finish_detail_rescan(listing, result);
+            assert_eq!(model.selected_row().unwrap().label(), "small");
+            if moved {
+                model.move_down();
+                model.move_up();
+            }
+            let large = model
+                .nodes
+                .iter()
+                .position(|node| node.entry.display_path == "/root/large")
+                .unwrap();
+            model.nodes[large].entry.logical_bytes = EvidenceValue::Known {
+                value: DecimalU128::new(30),
+            };
+            model.sort_rows();
+            model.reload_loaded_level();
+            assert_eq!(model.visible_rows()[0].label(), "large");
+            assert_eq!(model.selected_row().unwrap().label(), expected);
+        }
     }
 
     #[test]

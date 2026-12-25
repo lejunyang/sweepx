@@ -27,6 +27,25 @@ fn duplicate_fixture() -> (TempDir, PathBuf) {
 }
 
 #[test]
+fn bare_command_without_a_terminal_only_prints_usage() {
+    let (_fixture, base) = duplicate_fixture();
+    let state = base.join("state");
+    for format in ["human", "json", "ndjson"] {
+        let output = cli_command()
+            .timeout(std::time::Duration::from_secs(10))
+            .args(["--format", format, "--state-dir"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        // Machine readers must not mistake usage text for a result.
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: sweepx"));
+        assert!(!state.exists());
+    }
+}
+
+#[test]
 fn cargo_context_reports_current_declarations_in_both_locales_without_ownership() {
     let (_fixture, base) = duplicate_fixture();
     let root = base.join("project");

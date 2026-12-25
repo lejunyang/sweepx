@@ -19,15 +19,27 @@ use sweepx_platform::RegularFileObservation;
 use sweepx_protocol::OutputStatus;
 use sweepx_tui::junk::{
     JunkEvent, JunkOutcome, JunkProvider, JunkRow, ResultPresentation, run_junk_browser,
+    run_junk_page,
 };
+use sweepx_tui::{PageExit, PageHost};
 
 const MAX_ROWS: usize = 16_384;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
-static ANALYSIS_ACTIVE: AtomicBool = AtomicBool::new(false);
-struct AnalysisPermit;
+/// One worker per kind of analysis: a detached worker blocked in native I/O keeps its slot, so
+/// repeated refreshes cannot pile up threads, while large files and duplicates may run together.
+static LARGE_FILES_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DUPLICATES_ACTIVE: AtomicBool = AtomicBool::new(false);
+struct AnalysisPermit(&'static AtomicBool);
+impl AnalysisPermit {
+    fn acquire(slot: &'static AtomicBool) -> Result<Self, String> {
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| "a file analysis worker is still running".to_string())?;
+        Ok(Self(slot))
+    }
+}
 impl Drop for AnalysisPermit {
     fn drop(&mut self) {
-        ANALYSIS_ACTIVE.store(false, Ordering::Release);
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -44,6 +56,12 @@ impl Options {
         match self {
             Self::Large(options) => FileAnalysisOptions::Large(options),
             Self::Duplicates(options) => FileAnalysisOptions::Duplicates(options),
+        }
+    }
+    fn active_slot(&self) -> &'static AtomicBool {
+        match self {
+            Self::Large(_) => &LARGE_FILES_ACTIVE,
+            Self::Duplicates(_) => &DUPLICATES_ACTIVE,
         }
     }
     fn presentation(&self) -> ResultPresentation {
@@ -362,10 +380,7 @@ impl Provider {
             return Err("worker busy or closed".into());
         }
         let revision = self.revision.checked_add(1).ok_or("revision exhausted")?;
-        ANALYSIS_ACTIVE
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "a file analysis worker is still running".to_string())?;
-        let permit = AnalysisPermit;
+        let permit = AnalysisPermit::acquire(self.options.active_slot())?;
         let context = self.context.clone();
         let request = ScanRequest {
             roots: self.request.roots.clone(),
@@ -883,6 +898,24 @@ pub(crate) fn run(
             ExitCode::from(8)
         }
     }
+}
+
+/// Runs the same analysis view as one page of the workspace, without recorded scan state.
+pub(crate) fn run_page(
+    context: CoreContext,
+    roots: Vec<PathBuf>,
+    options: Options,
+    unit: HumanSizeUnit,
+    sort: ScanSort,
+    host: &mut PageHost,
+) -> Result<PageExit, String> {
+    let locale = context.locale();
+    let request = ScanRequest {
+        roots,
+        state_dir: None,
+    };
+    let provider = Provider::new(context, request, None, options)?;
+    run_junk_page(locale, unit, sort, provider, host)
 }
 
 #[cfg(test)]

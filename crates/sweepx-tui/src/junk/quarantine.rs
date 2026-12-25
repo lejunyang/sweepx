@@ -13,7 +13,7 @@ pub(super) struct QuarantineView {
     answer: String,
     scroll: usize,
     horizontal: u16,
-    executing: bool,
+    pub(super) executing: bool,
     finished: bool,
 }
 impl QuarantineView {
