@@ -19,7 +19,7 @@ struct Script(Arc<Mutex<ScriptState>>);
 #[derive(Default)]
 struct ScriptState {
     next: i64,
-    changed: Vec<(i64, u128)>,
+    changed: Vec<(i64, PlatformFileIdentity)>,
     broken: bool,
 }
 
@@ -45,13 +45,14 @@ impl ChangeLog for Script {
     fn changed_since(
         &self,
         _root: &Path,
+        _device: u128,
         position: ChangePosition,
         _cancel: &CancellationToken,
-    ) -> Option<HashSet<u128>> {
+    ) -> Option<HashSet<PlatformFileIdentity>> {
         let state = self.0.lock().unwrap();
         (!state.broken).then(|| {
             let recent = state.changed.iter().filter(|(at, _)| *at >= position.next);
-            recent.map(|(_, object)| *object).collect()
+            recent.map(|(_, object)| object.clone()).collect()
         })
     }
 }
@@ -151,9 +152,9 @@ fn summary(root: &Path) -> ScanSummary {
     .summary
 }
 
-fn object(directory: &Path) -> u128 {
+fn object(directory: &Path) -> PlatformFileIdentity {
     let identity = summary(directory).roots[0].identity.clone().unwrap();
-    known(&identity.platform_file_identity).unwrap().inode.0
+    known(&identity.platform_file_identity).unwrap()
 }
 
 fn bytes(value: &EvidenceValue<DecimalU128>) -> u128 {
@@ -247,6 +248,7 @@ fn old_damaged_and_foreign_sizes_are_not_used() {
         measured: now() - FULL_WALK_INTERVAL.as_secs(),
         rows: sizes.rows.clone(),
         root: sizes.root.clone(),
+        volumes: sizes.volumes.clone(),
         ..sizes
     };
     let mut foreign = stored.clone();
@@ -267,6 +269,7 @@ fn old_damaged_and_foreign_sizes_are_not_used() {
 fn unreadable_parts_and_their_parents_are_always_measured() {
     let row = |object, directories, complete| Row {
         object,
+        volume: u8::from(object == 6),
         logical_bytes: 1,
         entries: 1,
         direct_children: 1,
@@ -281,6 +284,7 @@ fn unreadable_parts_and_their_parents_are_always_measured() {
         root,
         position: ChangePosition { log: 1, next: 1 },
         measured: 1,
+        volumes: vec![5, 8],
         rows: vec![
             row(1, 1, true),
             row(2, 1, false),
@@ -292,24 +296,34 @@ fn unreadable_parts_and_their_parents_are_always_measured() {
     assert_eq!(Sizes::decode(&sizes.encode()).as_ref(), Some(&sizes));
     let fixture = Fixture::new();
     let mut identity = summary(&fixture.root).roots[0].identity.clone().unwrap();
-    let mut reusable = |device, changed: &[u128]| {
+    let mut reusable = |devices: [u128; 2], changed: &[(u128, u128)]| {
         let sizes = Sizes {
             rows: sizes.rows.clone(),
             root: sizes.root.clone(),
+            volumes: sizes.volumes.clone(),
             ..sizes
         };
-        let unchanged = Unchanged::new(Arc::new(sizes), &changed.iter().copied().collect());
+        let object = |(device, inode)| PlatformFileIdentity {
+            device: DecimalU128::new(device),
+            inode: DecimalU128::new(inode),
+        };
+        let changed = changed.iter().copied().map(object).collect();
+        let unchanged = Unchanged::new(Arc::new(sizes), &changed);
         [1, 2, 3, 4, 6].map(|inode| {
-            identity.platform_file_identity = IdentityEvidence::known(PlatformFileIdentity {
-                device: DecimalU128::new(device),
-                inode: DecimalU128::new(inode),
-            });
+            let device = devices[usize::from(inode == 6)];
+            identity.platform_file_identity = IdentityEvidence::known(object((device, inode)));
             unchanged.size_of(&identity).is_some()
         })
     };
-    assert_eq!(reusable(5, &[]), [true, false, false, false, true]);
-    assert_eq!(reusable(5, &[6]), [true, false, false, false, false]);
-    assert_eq!(reusable(9, &[]), [false; 5]);
+    let all = [true, false, false, false, true];
+    assert_eq!(reusable([5, 8], &[]), all);
+    assert_eq!(
+        reusable([5, 8], &[(8, 6)]),
+        [true, false, false, false, false]
+    );
+    // The same number on another volume is another directory.
+    assert_eq!(reusable([5, 8], &[(5, 6), (8, 1), (9, 6)]), all);
+    assert_eq!(reusable([8, 5], &[]), [false; 5]);
 }
 
 #[test]
@@ -413,7 +427,7 @@ fn many_rounds_of_changes_agree_with_a_full_walk() {
 }
 
 /// The same with the log of the volume itself.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn the_system_log_finds_real_changes_between_runs() {
     let fixture = Fixture::new();

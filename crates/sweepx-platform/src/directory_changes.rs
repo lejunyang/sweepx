@@ -5,11 +5,13 @@
 //! proves that a file is unchanged: Windows logs a repeated change to a file only once until the
 //! file is closed, and a change through one hard link names one of its directories.
 //!
-//! Windows answers for NTFS and ReFS volumes without elevation. Elsewhere there is no answer yet
-//! and callers measure everything.
+//! Windows answers for NTFS and ReFS volumes without elevation, macOS from the FSEvents history.
+//! Linux keeps no such log, and callers measure everything.
 
 use std::collections::HashSet;
 use std::path::Path;
+
+use sweepx_model::PlatformFileIdentity;
 
 use crate::CancellationToken;
 
@@ -18,7 +20,7 @@ use crate::CancellationToken;
 pub struct ChangePosition {
     /// Identifies the log. A log that was deleted and created again gets another number.
     pub log: u64,
-    /// Offset at which the next change is written.
+    /// Where the next change is written.
     pub next: i64,
 }
 
@@ -29,17 +31,20 @@ pub fn change_position(root: &Path) -> Option<ChangePosition> {
     native::change_position(root)
 }
 
-/// Object identifiers of directories on the volume of `root` whose direct contents may differ
-/// since `position`.
+/// Directories below `root` whose direct contents may differ since `position`.
+///
+/// `device` is the volume that `root` is on, as scans identify it. Directories elsewhere on the
+/// volume can be named too.
 ///
 /// `None` means that the log cannot tell: it was replaced, no longer reaches back that far, grew
 /// too much, could not be read, or `cancel` was requested. Everything has to be measured then.
 pub fn directories_changed_since(
     root: &Path,
+    device: u128,
     position: ChangePosition,
     cancel: &CancellationToken,
-) -> Option<HashSet<u128>> {
-    native::directories_changed_since(root, position, cancel)
+) -> Option<HashSet<PlatformFileIdentity>> {
+    native::directories_changed_since(root, device, position, cancel)
 }
 
 /// Reads the records of one journal page into `changed`. `None` rejects a malformed page.
@@ -94,7 +99,12 @@ mod native {
         USN_REASON_SECURITY_CHANGE,
     };
 
-    use super::{CancellationToken, ChangePosition, HashSet, Path, note_changed_directories};
+    use sweepx_model::DecimalU128;
+
+    use super::{
+        CancellationToken, ChangePosition, HashSet, Path, PlatformFileIdentity,
+        note_changed_directories,
+    };
 
     /// Changes that can alter a file's length or what a directory lists. Overwriting data in
     /// place, attributes and times are left out, which spares most of a busy system's records.
@@ -123,9 +133,10 @@ mod native {
 
     pub(super) fn directories_changed_since(
         root: &Path,
+        device: u128,
         position: ChangePosition,
         cancel: &CancellationToken,
-    ) -> Option<HashSet<u128>> {
+    ) -> Option<HashSet<PlatformFileIdentity>> {
         let volume = open(root)?;
         let journal = query(&volume)?;
         let end = journal.NextUsn;
@@ -162,7 +173,12 @@ mod native {
             }
             from = next;
         }
-        Some(changed)
+        let device = DecimalU128::new(device);
+        let on_volume = |object| PlatformFileIdentity {
+            device,
+            inode: DecimalU128::new(object),
+        };
+        Some(changed.into_iter().map(on_volume).collect())
     }
 
     /// Opens the directory for its attributes, which is all that both requests need.
@@ -247,9 +263,72 @@ mod native {
     }
 }
 
-#[cfg(not(all(windows, feature = "backend-windows")))]
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
 mod native {
-    use super::{CancellationToken, ChangePosition, HashSet, Path};
+    use std::os::unix::fs::MetadataExt;
+    use std::time::Duration;
+
+    use sweepx_model::DecimalU128;
+
+    use super::{CancellationToken, ChangePosition, HashSet, Path, PlatformFileIdentity};
+    use crate::macos::fsevents::{changed_directories, current_event_id, history_id};
+
+    /// Everything that changes below `/` is on this volume; the system volume is sealed.
+    const DATA_VOLUME: &str = "/System/Volumes/Data";
+    /// Written by every system update, which replaces the sealed volume without any event.
+    const SYSTEM_VERSION: &str = "/System/Library/CoreServices/SystemVersion.plist";
+    /// A history that takes longer costs about as much as measuring.
+    const MAX_READ: Duration = Duration::from_secs(20);
+
+    pub(super) fn change_position(root: &Path) -> Option<ChangePosition> {
+        let next = i64::try_from(current_event_id()).ok()?;
+        let mut log = if root == Path::new("/") {
+            let version = std::fs::metadata(SYSTEM_VERSION).ok()?;
+            history_id(Path::new(DATA_VOLUME))?
+                ^ (version.mtime() as u128)
+                ^ (version.ino() as u128)
+        } else {
+            history_id(root)?
+        };
+        log ^= log >> 64;
+        Some(ChangePosition {
+            log: log as u64,
+            next,
+        })
+    }
+
+    pub(super) fn directories_changed_since(
+        root: &Path,
+        _device: u128,
+        position: ChangePosition,
+        cancel: &CancellationToken,
+    ) -> Option<HashSet<PlatformFileIdentity>> {
+        let now = change_position(root)?;
+        if now.log != position.log || now.next < position.next {
+            return None;
+        }
+        let paths = changed_directories(root, u64::try_from(position.next).ok()?, MAX_READ)?;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        // A directory that is gone was removed from its parent, which has an event of its own.
+        let identities = paths.iter().filter_map(|path| {
+            let entry = std::fs::symlink_metadata(path).ok()?;
+            Some(PlatformFileIdentity {
+                device: DecimalU128::new(entry.dev().into()),
+                inode: DecimalU128::new(entry.ino().into()),
+            })
+        });
+        Some(identities.collect())
+    }
+}
+
+#[cfg(not(any(
+    all(windows, feature = "backend-windows"),
+    all(target_os = "macos", feature = "backend-macos")
+)))]
+mod native {
+    use super::{CancellationToken, ChangePosition, HashSet, Path, PlatformFileIdentity};
 
     pub(super) fn change_position(_root: &Path) -> Option<ChangePosition> {
         None
@@ -257,9 +336,10 @@ mod native {
 
     pub(super) fn directories_changed_since(
         _root: &Path,
+        _device: u128,
         _position: ChangePosition,
         _cancel: &CancellationToken,
-    ) -> Option<HashSet<u128>> {
+    ) -> Option<HashSet<PlatformFileIdentity>> {
         None
     }
 }
@@ -312,35 +392,45 @@ mod tests {
         }
     }
 
-    #[cfg(all(windows, feature = "backend-windows"))]
+    #[cfg(any(
+        all(windows, feature = "backend-windows"),
+        all(target_os = "macos", feature = "backend-macos")
+    ))]
     #[test]
     fn real_changes_name_their_directory_and_nothing_older() {
         use std::fs;
         let temporary = tempfile::tempdir().unwrap();
-        let root: std::path::PathBuf = temporary.path().components().take(2).collect();
-        let Some(_) = change_position(&root) else {
-            panic!("the runner's system volume keeps a change log");
-        };
+        let base = fs::canonicalize(temporary.path()).unwrap();
+        #[cfg(windows)]
+        let (root, rounds): (std::path::PathBuf, _) =
+            // Enough rounds to end on many different offsets within a page of the log.
+            (temporary.path().components().take(2).collect(), 200);
+        #[cfg(target_os = "macos")]
+        let (root, rounds) = (base.clone(), 5);
         let cancel = CancellationToken::new();
         let make = |name: &str| {
-            let path = temporary.path().join(name);
+            let path = base.join(name);
             fs::create_dir(&path).unwrap();
-            let id = object_id(&path);
+            let id = identity(&path);
             (path, id)
         };
         let (grown, grown_id) = make("grown");
         let (emptied, emptied_id) = make("emptied");
         let (_, quiet_id) = make("quiet");
+        let device = quiet_id.device.0;
         fs::write(grown.join("file"), b"one").unwrap();
         fs::write(emptied.join("file"), b"one").unwrap();
+        if cfg!(target_os = "macos") {
+            // The service stamps events when it takes them in, not when the call returned.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
 
-        // Enough rounds to end on many different offsets within a page of the log.
-        for round in 0..200 {
-            let position = change_position(&root).unwrap();
+        for round in 0..rounds {
+            let position = change_position(&root).expect("the runner's volume keeps a change log");
             fs::write(grown.join("file"), vec![b'x'; 10 + round]).unwrap();
             fs::write(emptied.join("file"), b"one").unwrap();
             fs::remove_file(emptied.join("file")).unwrap();
-            let changed = directories_changed_since(&root, position, &cancel)
+            let changed = directories_changed_since(&root, device, position, &cancel)
                 .unwrap_or_else(|| panic!("round {round} from {position:?}"));
             assert!(changed.contains(&grown_id), "round {round}");
             assert!(changed.contains(&emptied_id), "round {round}");
@@ -348,20 +438,35 @@ mod tests {
         }
 
         let position = change_position(&root).unwrap();
-        let replaced = ChangePosition {
-            log: position.log ^ 1,
-            ..position
-        };
-        assert_eq!(directories_changed_since(&root, replaced, &cancel), None);
-        let future = ChangePosition {
-            next: i64::MAX,
-            ..position
-        };
-        assert_eq!(directories_changed_since(&root, future, &cancel), None);
+        let ask = |position| directories_changed_since(&root, device, position, &cancel);
+        assert_eq!(
+            ask(ChangePosition {
+                log: position.log ^ 1,
+                ..position
+            }),
+            None
+        );
+        assert_eq!(
+            ask(ChangePosition {
+                next: i64::MAX,
+                ..position
+            }),
+            None
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    fn identity(path: &Path) -> PlatformFileIdentity {
+        use std::os::unix::fs::MetadataExt;
+        let entry = std::fs::symlink_metadata(path).unwrap();
+        PlatformFileIdentity {
+            device: sweepx_model::DecimalU128::new(entry.dev().into()),
+            inode: sweepx_model::DecimalU128::new(entry.ino().into()),
+        }
     }
 
     #[cfg(all(windows, feature = "backend-windows"))]
-    fn object_id(path: &Path) -> u128 {
+    fn identity(path: &Path) -> PlatformFileIdentity {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -383,6 +488,9 @@ mod tests {
             )
         };
         assert_ne!(success, 0);
-        u128::from_le_bytes(info.FileId.Identifier)
+        PlatformFileIdentity {
+            device: sweepx_model::DecimalU128::new(info.VolumeSerialNumber.into()),
+            inode: sweepx_model::DecimalU128::new(u128::from_le_bytes(info.FileId.Identifier)),
+        }
     }
 }

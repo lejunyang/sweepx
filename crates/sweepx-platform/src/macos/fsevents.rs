@@ -258,6 +258,8 @@ const MAX_QUERY_ROOTS: usize = 256;
 const MAX_QUERY_PATH_BYTES: usize = 1024 * 1024;
 const MAX_HISTORY_EVENTS: usize = 65_536;
 const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DIRECTORY_EVENTS: usize = 262_144;
+const MAX_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
 
 /// UTF-8 text encoding id for `CFStringCreateWithBytes`.
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -285,6 +287,51 @@ pub fn events_since(
     roots: &[&Path],
     since: EventId,
     timeout: Duration,
+) -> std::io::Result<ChangeLog> {
+    drain(roots, since, timeout, Detail::Files)
+}
+
+/// Directories under `root` in which something changed after `since`, for display sizes only.
+///
+/// Reporting directories instead of single files lets the service combine records, so a history
+/// of days stays small. Undelivered events are requested before the drain ends, yet a very recent
+/// change can still be missing. `None` means that everything has to be measured.
+pub(crate) fn changed_directories(
+    root: &Path,
+    since: EventId,
+    timeout: Duration,
+) -> Option<Vec<String>> {
+    let log = drain(&[root], since, timeout, Detail::Directories).ok()?;
+    (!log.must_rescan).then(|| log.events.into_iter().map(|event| event.path).collect())
+}
+
+/// Identifies the stored history of the volume holding `path`. It changes when that history is
+/// discarded; a volume without one has none.
+pub(crate) fn history_id(path: &Path) -> Option<u128> {
+    use std::os::unix::fs::MetadataExt;
+    let device = i32::try_from(std::fs::symlink_metadata(path).ok()?.dev()).ok()?;
+    // SAFETY: takes a device number and returns an owned object or null.
+    let uuid = unsafe { FSEventsCopyUUIDForDevice(device) };
+    if uuid.is_null() {
+        return None;
+    }
+    // SAFETY: the object is live until it is released exactly once below.
+    let bytes = unsafe { CFUUIDGetUUIDBytes(uuid) };
+    unsafe { CFRelease(uuid) };
+    Some(u128::from_le_bytes(bytes.0))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Detail {
+    Files,
+    Directories,
+}
+
+fn drain(
+    roots: &[&Path],
+    since: EventId,
+    timeout: Duration,
+    detail: Detail,
 ) -> std::io::Result<ChangeLog> {
     if roots.is_empty() {
         return Ok(ChangeLog {
@@ -340,7 +387,10 @@ pub fn events_since(
 
     // State shared with the C callback; the run loop runs on this thread, and the stream is fully
     // invalidated before `collector` is dropped, so the raw pointer never outlives the data.
-    let mut collector = Collector::new(MAX_HISTORY_EVENTS, MAX_HISTORY_BYTES);
+    let mut collector = match detail {
+        Detail::Files => Collector::new(MAX_HISTORY_EVENTS, MAX_HISTORY_BYTES),
+        Detail::Directories => Collector::new(MAX_DIRECTORY_EVENTS, MAX_DIRECTORY_BYTES),
+    };
 
     let mut context = FSEventStreamContext {
         version: 0,
@@ -360,7 +410,10 @@ pub fn events_since(
             since,
             // Latency 0 plus NoDefer and FileEvents: drain exact-file historical events at once.
             0.0,
-            CREATE_FLAG_NO_DEFER | CREATE_FLAG_FILE_EVENTS,
+            match detail {
+                Detail::Files => CREATE_FLAG_NO_DEFER | CREATE_FLAG_FILE_EVENTS,
+                Detail::Directories => CREATE_FLAG_NO_DEFER,
+            },
         )
     };
     if stream.is_null() {
@@ -398,6 +451,11 @@ pub fn events_since(
         let slice = remaining.min(Duration::from_millis(250)).as_secs_f64();
         // SAFETY: run loop live; returns a scalar result code.
         let _result = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, 1) };
+    }
+
+    if detail == Detail::Directories && collector.history_done {
+        // SAFETY: the stream is started, and its callback runs on this thread before the return.
+        unsafe { FSEventStreamFlushSync(stream) };
     }
 
     // Full teardown in declared order; stopping after a timeout simply ends the live stream.
@@ -632,6 +690,11 @@ struct CFArrayCallBacks {
     equal: Option<extern "C" fn(CFTypeRef, CFTypeRef) -> Boolean>,
 }
 
+type CFUUIDRef = *const c_void;
+
+#[repr(C)]
+struct CFUUIDBytes([u8; 16]);
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFAllocatorDefault: CFAllocatorRef;
@@ -639,6 +702,7 @@ unsafe extern "C" {
     static kCFTypeArrayCallBacks: CFArrayCallBacks;
 
     fn CFRelease(cf: CFTypeRef);
+    fn CFUUIDGetUUIDBytes(uuid: CFUUIDRef) -> CFUUIDBytes;
     fn CFArrayCreate(
         allocator: CFAllocatorRef,
         values: *const CFTypeRef,
@@ -659,6 +723,8 @@ unsafe extern "C" {
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
     fn FSEventsGetCurrentEventId() -> EventId;
+    fn FSEventsCopyUUIDForDevice(device: i32) -> CFUUIDRef;
+    fn FSEventStreamFlushSync(stream: FSEventStreamRef);
     fn FSEventStreamCreate(
         allocator: CFAllocatorRef,
         callback: extern "C" fn(
