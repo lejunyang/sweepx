@@ -34,6 +34,9 @@ pub const MAX_WORKSPACE_PAGES: usize = 9;
 const IDLE_WAIT: Duration = Duration::from_millis(50);
 /// Pages out of sight only need to keep their background work moving.
 const HIDDEN_PAGE_WAIT: Duration = Duration::from_millis(250);
+/// Pause before another page looks again after a cleanup. The system's change log may take a moment
+/// to name what was moved, and several items are usually cleaned in a row.
+const CLEANUP_SETTLE: Duration = Duration::from_secs(1);
 /// Longest wait for the repaint that answers a key before input is read again.
 const REPAINT_WAIT: Duration = Duration::from_millis(15);
 /// After this long without an answer to a key, only Ctrl-C is still listened for.
@@ -123,9 +126,15 @@ struct PageShared {
 
 impl PageShared {
     fn surface(&self) -> MutexGuard<'_, Surface> {
-        // Painting only copies cells, so a panicking page leaves nothing half-updated.
-        self.surface.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.surface)
     }
+}
+
+/// What all pages together have cleaned.
+#[derive(Debug, Default)]
+struct Cleanups {
+    items: u64,
+    latest: Option<Instant>,
 }
 
 enum PageMessage {
@@ -170,6 +179,11 @@ pub struct PageEvents {
     shared: Arc<PageShared>,
     pages: usize,
     typing: bool,
+    cleanups: Arc<Mutex<Cleanups>>,
+    /// Count in this page's last report.
+    cleaned: u64,
+    /// Items of all pages that this page knows about, its own included.
+    known_cleanups: u64,
 }
 
 impl PageEvents {
@@ -231,11 +245,41 @@ impl BrowserEventSource for PageEvents {
 
     fn report(&mut self, state: PageState) {
         self.typing = state.typing;
+        // A lower count comes from a new view that started again.
+        let new = state.cleaned.checked_sub(self.cleaned);
+        self.cleaned = state.cleaned;
+        let new = new.unwrap_or(state.cleaned);
+        if new > 0 {
+            let mut cleanups = lock(&self.cleanups);
+            cleanups.items += new;
+            cleanups.latest = Some(Instant::now());
+            self.known_cleanups += new;
+        }
         let mut surface = self.shared.surface();
         if surface.state != state {
             surface.state = state;
         }
     }
+
+    fn cleaned_elsewhere(&mut self) -> bool {
+        if !self.shared.visible.load(Ordering::Acquire) {
+            return false;
+        }
+        let cleanups = lock(&self.cleanups);
+        let settled = cleanups
+            .latest
+            .is_some_and(|latest| latest.elapsed() >= CLEANUP_SETTLE);
+        if !settled || cleanups.items == self.known_cleanups {
+            return false;
+        }
+        self.known_cleanups = cleanups.items;
+        true
+    }
+}
+
+/// Every update is complete on its own, so a panicking page leaves nothing half-done.
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Terminal backend that keeps one page's screen in memory.
@@ -361,6 +405,7 @@ struct Workspace {
     quit_warning: bool,
     exit: Option<PageExit>,
     notes: Vec<String>,
+    cleanups: Arc<Mutex<Cleanups>>,
 }
 
 impl Workspace {
@@ -393,6 +438,7 @@ impl Workspace {
             quit_warning: false,
             exit: None,
             notes: Vec::new(),
+            cleanups: Arc::default(),
         })
     }
 
@@ -425,6 +471,7 @@ impl Workspace {
         let termination = PageTermination::default();
         let shared = Arc::clone(&slot.shared);
         let runner = Arc::clone(&slot.page.run);
+        let cleanups = Arc::clone(&self.cleanups);
         let stop = termination.clone();
         let spawned = std::thread::Builder::new()
             .name(format!("sweepx-page-{}", index + 1))
@@ -442,6 +489,10 @@ impl Workspace {
                             shared,
                             pages,
                             typing: false,
+                            // A page that starts now sees what is there now.
+                            known_cleanups: lock(&cleanups).items,
+                            cleanups: Arc::clone(&cleanups),
+                            cleaned: 0,
                         },
                         termination: stop,
                     };

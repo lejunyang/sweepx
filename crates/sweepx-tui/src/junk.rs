@@ -235,6 +235,8 @@ pub trait JunkProvider {
     }
     /// Reconciles original scan-entry IDs touched by separately confirmed native actions.
     fn directory_results_closed(&mut self, _changed: &[String]) {}
+    /// Drops rows whose file is gone, after another view cleaned something.
+    fn forget_missing(&mut self) {}
     /// Enables hierarchical junk presentation; other analyses retain their existing lists.
     fn grouped(&self) -> bool {
         false
@@ -379,6 +381,8 @@ pub struct JunkModel {
     revision: u64,
     busy: bool,
     trash_pending: BTreeSet<String>,
+    /// Items cleaned from this view so far.
+    cleaned: u64,
     cleanup_status: String,
     cleanup_result: cleanup_result::CleanupResult,
     outcome: Option<JunkOutcome>,
@@ -428,6 +432,7 @@ impl JunkModel {
             revision: 0,
             busy: true,
             trash_pending: BTreeSet::new(),
+            cleaned: 0,
             cleanup_status: String::new(),
             cleanup_result: Default::default(),
             outcome: None,
@@ -585,6 +590,7 @@ impl JunkModel {
                     self.diagnostic(error);
                 }
             } else {
+                self.cleaned += 1;
                 self.remove(&key);
             }
             return;
@@ -898,6 +904,7 @@ impl JunkModel {
             scanning: self.busy,
             cleaning: !self.trash_pending.is_empty()
                 || self.quarantine.as_ref().is_some_and(|view| view.executing),
+            cleaned: self.cleaned,
             summary: self.page_summary.clone(),
         }
     }
@@ -1454,6 +1461,13 @@ pub fn run_junk_loop<
         model.reorder();
         terminal.draw(|frame| render_junk(frame, model))?;
         events.report(model.page_state());
+        if model.files.is_some()
+            && !model.busy
+            && model.trash_pending.is_empty()
+            && events.cleaned_elsewhere()
+        {
+            provider.forget_missing();
+        }
         // A bounded producer can temporarily run out of queued events before this batch fills.
         // Give it another drain opportunity after any activity, while still checking keyboard
         // input each tick. The next empty batch restores the idle wait, avoiding a busy loop.
@@ -1493,6 +1507,7 @@ pub fn run_junk_loop<
                     );
                     child.close();
                     let changed = child.changed_keys();
+                    model.cleaned += changed.len() as u64;
                     provider.directory_results_closed(&changed);
                     let code = result?;
                     if code >= 128 {
@@ -1616,6 +1631,7 @@ pub fn run_junk_loop<
                     );
                     child.close();
                     let changed = child.changed_keys();
+                    model.cleaned += changed.len() as u64;
                     provider.directory_results_closed(&changed);
                     let code = result?;
                     if code >= 128 {
@@ -1638,7 +1654,7 @@ pub fn run_junk_loop<
             match provider.open_directory_results(focused.as_deref(), "") {
                 Ok(Some(mut child)) => {
                     let result=run_scan_results(terminal, events, termination, model, provider, child.as_mut());
-                    child.close(); let changed=child.changed_keys(); provider.directory_results_closed(&changed);
+                    child.close(); let changed=child.changed_keys(); model.cleaned+=changed.len() as u64; provider.directory_results_closed(&changed);
                     let code=result?; if code>=128 { return Ok(code); }
                 }
                 Ok(None)=>model.diagnostic("完整目录结果尚未就绪；扫描完成后重试，不会另起扫描 / Directory results not ready; no new scan was started".into()),

@@ -82,6 +82,7 @@ impl JunkModel {
                 // remains the provider's job; a presentation event alone never grants authority.
                 for key in &keys {
                     if moved.contains(key) {
+                        self.cleaned += 1;
                         self.remove(key);
                     } else if failed && let Some(row) = self.rows.get_mut(key) {
                         row.historical = true;
