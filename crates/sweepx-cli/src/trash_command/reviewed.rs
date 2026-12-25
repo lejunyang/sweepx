@@ -109,6 +109,9 @@ pub(crate) fn delete_reviewed_candidate(
         if candidate.requires_confirmation() {
             return Err(TrashError::ConfirmationRequired.to_string());
         }
+        if super::holds_essential_root(candidate.path()) {
+            return Err(TrashError::ProtectedPath.to_string());
+        }
         // The native adapter reopens every captured ancestor and root by ID, then pins
         // exact objects against replacement. It does not enumerate a wide parent directory.
         if row.candidate.execution_policy == JunkExecutionPolicy::NativeRevalidationRequired {

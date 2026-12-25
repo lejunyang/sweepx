@@ -740,6 +740,46 @@ fn same_path_identity(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Whether moving or removing `path` would take a user profile, primary user folder or Windows
+/// system root with it, because it is that directory or one of its ancestors.
+///
+/// A rule root can come from an environment variable such as `HF_HUB_CACHE`, so a matching rule
+/// alone does not prove that the directory is only a cache.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn holds_essential_root(path: &Path) -> bool {
+    const VARIABLES: &[&str] = &[
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "PUBLIC",
+        "OneDrive",
+        "SystemRoot",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramData",
+    ];
+    let mut roots: Vec<PathBuf> = VARIABLES
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .collect();
+    if let Some(home) = user_home_for_safety() {
+        roots.extend(important_user_dirs(&home));
+    }
+    holds_any_root(path, &roots)
+}
+
+/// Compares resolved directories so case, short names and linked ancestors cannot hide a match.
+fn holds_any_root(path: &Path, roots: &[PathBuf]) -> bool {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    roots.iter().any(|root| {
+        root.starts_with(path)
+            || std::fs::canonicalize(root).is_ok_and(|root| root.starts_with(&resolved))
+    })
+}
+
 fn is_protected_path(path: &Path) -> bool {
     if path.parent().is_none() {
         return true;
@@ -1158,6 +1198,30 @@ mod tests {
                 PathSafety::Protected
             );
         }
+    }
+
+    #[test]
+    fn essential_roots_cover_themselves_and_ancestors_but_not_contents() {
+        let owner = tempfile::tempdir().unwrap();
+        let profile = owner.path().join("Users").join("me");
+        let cache = profile.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let roots = [profile.clone()];
+        assert!(holds_any_root(&profile, &roots));
+        assert!(holds_any_root(&owner.path().join("Users"), &roots));
+        assert!(!holds_any_root(&cache, &roots));
+        assert!(!holds_any_root(&owner.path().join("Users/other"), &roots));
+        #[cfg(unix)]
+        {
+            let alias = owner.path().join("alias");
+            std::os::unix::fs::symlink(owner.path().join("Users"), &alias).unwrap();
+            assert!(holds_any_root(&alias.join("me"), &roots));
+        }
+        let Some(home) = user_home_for_safety().filter(|home| home.is_absolute()) else {
+            return;
+        };
+        assert!(holds_essential_root(&home));
+        assert!(!holds_essential_root(&home.join("Downloads/old-build")));
     }
 
     #[test]
