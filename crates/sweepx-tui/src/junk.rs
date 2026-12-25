@@ -918,9 +918,17 @@ impl JunkModel {
     }
 
     fn eligible(&self, key: &str) -> bool {
-        if self.presentation != ResultPresentation::Junk
-            && self.outcome != Some(JunkOutcome::Complete)
-        {
+        let settled = match self.presentation {
+            ResultPresentation::Junk => true,
+            // Each row is one file observed by itself, so an unread place elsewhere does not
+            // concern it. A stopped or failed scan still offers nothing.
+            ResultPresentation::LargeFiles | ResultPresentation::Duplicates => matches!(
+                self.outcome,
+                Some(JunkOutcome::Complete | JunkOutcome::Partial)
+            ),
+            ResultPresentation::ManagedCaches => self.outcome == Some(JunkOutcome::Complete),
+        };
+        if !settled {
             return false;
         }
         !self.busy

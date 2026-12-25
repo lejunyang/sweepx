@@ -265,11 +265,13 @@ impl Sink {
 }
 impl FileAnalysisSink for Sink {
     fn on_large_files(&mut self, report: &LargeFileReport) {
-        let rows = self.rows(&report.files, None, report.complete);
+        let rows = self.rows(&report.files, None, false);
         *self.preview.lock().unwrap() = Some(rows);
     }
     fn on_large_files_final(&mut self, report: &LargeFileReport) {
-        let rows = self.rows(&report.files, None, report.complete);
+        // Places that could not be read may hide other files. They say nothing against these,
+        // which were observed themselves and are checked again before any move.
+        let rows = self.rows(&report.files, None, true);
         self.modified.clear();
         self.send(Packet::Large(rows));
     }
@@ -312,6 +314,8 @@ struct Provider {
     revision: u64,
     busy: bool,
     complete: bool,
+    /// The scan ended by itself, so its rows are final even if some places were not read.
+    settled: bool,
     retained: usize,
     rejected: bool,
     receiver: Option<Receiver<Packet>>,
@@ -342,6 +346,7 @@ impl Provider {
             revision: 0,
             busy: false,
             complete: false,
+            settled: false,
             retained: 0,
             rejected: false,
             receiver: None,
@@ -434,6 +439,7 @@ impl Provider {
         self.cancel = cancel;
         self.busy = true;
         self.complete = false;
+        self.settled = false;
         self.rejected = false;
         self.live_keys.clear();
         self.keepers.clear();
@@ -598,7 +604,8 @@ impl JunkProvider for Provider {
                     if result.is_ok() {
                         self.remove(&key);
                     } else {
-                        self.complete = false;
+                        // Only this file needs a new look before another try.
+                        self.live_keys.remove(&key);
                     }
                     return Some(JunkEvent::TrashResult {
                         key,
@@ -642,6 +649,8 @@ impl JunkProvider for Provider {
                     *self.preview.lock().unwrap() = None;
                     self.busy = false;
                     self.complete = outcome == JunkOutcome::Complete && !self.rejected;
+                    self.settled =
+                        self.complete || (outcome == JunkOutcome::Partial && !self.rejected);
                     if self.complete {
                         let obsolete: Vec<_> = self
                             .rows
@@ -726,7 +735,7 @@ impl JunkProvider for Provider {
     }
     fn prioritize(&mut self, _key: &str) {}
     fn toggle_keeper(&mut self, key: &str) -> Result<(), String> {
-        if self.busy || !self.complete || self.trash.is_some() || !self.pending.is_empty() {
+        if self.busy || !self.settled || self.trash.is_some() || !self.pending.is_empty() {
             return Err("complete the content analysis and pending updates first".into());
         }
         let row = self.rows.get(key).ok_or("unknown file key")?;
@@ -778,7 +787,7 @@ impl JunkProvider for Provider {
         result
     }
     fn trash(&mut self, keys: &[String]) -> Result<(), String> {
-        if self.busy || !self.complete || self.trash.is_some() || !self.pending.is_empty() {
+        if self.busy || !self.settled || self.trash.is_some() || !self.pending.is_empty() {
             return Err("complete or refresh the analysis and pending updates first".into());
         }
         let selected = self.selected(keys)?;
