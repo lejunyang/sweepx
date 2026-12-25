@@ -73,6 +73,8 @@ On the duplicates page Space chooses folders, `a` takes another path and `‚Üê/‚Ü
 
 Each page cleans under the same conditions as its command. On the browse page `d` first shows the path and size: `Enter` moves an ordinary item to Trash, a common or important directory needs `y`. The view then stays where it was and counts the directory again. Until the cursor is moved it stays on the largest item.
 
+On Windows NTFS drives the browse page remembers the directory sizes of the whole drive. The next time it reads the change log that the system keeps anyway and counts only directories with changes again, taking the other numbers from last time. This needs no administrator rights and no resident process, and counting again after a move to Trash works the same way. `r` still counts everything. So does a log that no longer reaches back far enough, or a last full count that is more than 7 days old. A file that stays open while it grows may show its new size only after it is closed. The stored sizes are for display and never a basis for deletion. They are kept next to the state directory in one whose name ends in `-sizes` (by default `%LOCALAPPDATA%\sweepx\state-sizes`) and can be deleted at any time. macOS and Linux currently count everything each time.
+
 Quitting while another page is still cleaning first switches to that page; quitting again stops the rest. Without a terminal, or with `--format json` or `ndjson`, the bare command only prints its usage and exits with 2.
 
 ## Independent large-file ranking

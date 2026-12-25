@@ -1,6 +1,6 @@
 //! `sweepx` without a subcommand: browsing and every kind of cleanup in one screen.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -43,7 +43,11 @@ pub(crate) fn run(
     let pages = vec![
         WorkspacePage::new(text("浏览", "Browse"), {
             let (context, roots) = (context.clone(), roots.clone());
-            move |host| browse(&context, roots.clone(), unit, sort, host)
+            let saved_sizes = cache_state_root.as_deref().and_then(saved_sizes_directory);
+            move |host| {
+                let saved_sizes = saved_sizes.clone();
+                browse(&context, roots.clone(), unit, sort, saved_sizes, host)
+            }
         }),
         // Known cache locations are few, so their result is usually ready before it is opened.
         WorkspacePage::new(text("垃圾", "Junk"), move |host| {
@@ -169,11 +173,20 @@ fn typed_folder(locale: Locale, text: &str) -> Result<PathBuf, String> {
         .ok_or_else(refused)
 }
 
+/// Next to the state directory rather than in it: the sizes can be deleted at any time and are
+/// no part of what that directory accounts for.
+fn saved_sizes_directory(state: &Path) -> Option<PathBuf> {
+    let mut name = state.file_name()?.to_owned();
+    name.push("-sizes");
+    Some(state.with_file_name(name))
+}
+
 fn browse(
     context: &CoreContext,
     roots: Vec<PathBuf>,
     unit: HumanSizeUnit,
     sort: ScanSort,
+    saved_sizes: Option<PathBuf>,
     host: &mut PageHost,
 ) -> Result<PageExit, String> {
     let request = ScanRequest {
@@ -192,7 +205,10 @@ fn browse(
         summary,
         ..
     } = scan.into_tui_parts();
-    let provider = tui_detail_rescan_provider(&summary);
+    let mut provider = tui_detail_rescan_provider(&summary);
+    if let Some(directory) = saved_sizes {
+        provider = provider.with_saved_sizes(directory);
+    }
     let model = BrowserModel::from_progressive_roots(
         context.locale(),
         status,
