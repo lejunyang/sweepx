@@ -868,7 +868,10 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let selected_size =
         crate::byte_value_label_with_unit(&total(model, &keys, &view.parents), model.unit);
     let breadcrumb = &view.title;
-    let coverage = model.coverage_summary();
+    let mut coverage = model.cleanup_summary();
+    if coverage.is_empty() {
+        coverage = model.coverage_summary();
+    }
     frame.render_widget(
         Paragraph::new(format!(
             "{mode} · {} · {} {} · {} {} ({selected_size}) · {} {}\n{}\n{} {} · {}",
@@ -1035,7 +1038,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         model.text("搜索路径或规则；空格分隔多个词，匹配任意一个\nEnter 应用 · Esc 取消编辑 · Backspace 删除字符 · Ctrl-U 清空搜索", "Search paths or rules; space-separated terms match any\nEnter Apply · Esc Cancel editing · Backspace Erase · Ctrl-U Clear search").to_owned()
     } else {
         format!(
-            "{} · {} · {}\n{}{}\n{}",
+            "{} · {} · {}\n{}{}{}\n{}",
             model.text("Enter 展开 · Space 选择", "Enter Open · Space Select"),
             if matches!(view.location, Location::Search) {
                 model.text("a 全选匹配项", "a Select matches")
@@ -1058,6 +1061,11 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                 ""
             } else {
                 model.text(" · u 清空选中", " · u Clear selection")
+            },
+            if model.cleanup_summary().is_empty() {
+                ""
+            } else {
+                model.text(" · l 清理结果", " · l Cleanup result")
             },
             model.text(
                 "Esc 返回/清除筛选 · f 更新 · r/R 刷新 · c 取消 · q 退出",
@@ -1758,6 +1766,38 @@ mod tests {
         });
         assert!(model.cleanup_status.is_empty());
         assert!(model.review.is_some());
+    }
+
+    #[test]
+    fn finished_batches_report_totals_and_every_failure_until_the_next_batch() {
+        let mut model = model();
+        model.locale = Locale::ZhCn;
+        for key in ["omem-a", "omy-b", "keep-c"] {
+            add(&mut model, key, &[], "Temp", known(1024), false);
+        }
+        assert!(model.cleanup_details().is_none());
+        model.cleanup_submitted(["omem-a", "omy-b", "keep-c"].map(String::from));
+        for (key, error) in [
+            ("omem-a", None),
+            ("omy-b", Some("Permission denied")),
+            ("keep-c", Some("backend failure 7")),
+        ] {
+            let path = model.rows[key].row.path().to_owned();
+            model.apply(JunkEvent::TrashResult {
+                key: key.into(),
+                error: error.map(|error| format!("{path}: {error}")),
+            });
+        }
+        let summary = model.cleanup_summary();
+        assert!(summary.contains("1 项") && summary.contains(&model.unit.format(1024)));
+        assert!(summary.contains("失败 2 项"));
+        let details = model.cleanup_details().unwrap();
+        assert!(details.contains("没有权限") && details.contains("backend failure 7"));
+        // Each path appears once even though worker messages repeat it.
+        assert_eq!(details.matches("omy-b").count(), 1);
+        add(&mut model, "next", &[], "Temp", known(10), false);
+        model.cleanup_submitted(["next".to_string()]);
+        assert!(model.cleanup_summary().is_empty());
     }
 
     #[test]

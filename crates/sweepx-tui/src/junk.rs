@@ -33,6 +33,7 @@ pub enum ResultPresentation {
 }
 mod quarantine;
 use quarantine::QuarantineView;
+mod cleanup_result;
 mod coverage;
 mod grouped;
 mod issues;
@@ -358,6 +359,7 @@ pub struct JunkModel {
     busy: bool,
     trash_pending: BTreeSet<String>,
     cleanup_status: String,
+    cleanup_result: cleanup_result::CleanupResult,
     outcome: Option<JunkOutcome>,
     phase: &'static str,
     progress: Option<u64>,
@@ -403,6 +405,7 @@ impl JunkModel {
             busy: true,
             trash_pending: BTreeSet::new(),
             cleanup_status: String::new(),
+            cleanup_result: Default::default(),
             outcome: None,
             phase: "rules",
             progress: None,
@@ -461,6 +464,10 @@ impl JunkModel {
     fn cleanup_submitted(&mut self, keys: impl IntoIterator<Item = String>) {
         // A queued target is no longer an editable selection. Keep unrelated selections and
         // already running jobs independent; a rejected submission never reaches this method.
+        if self.trash_pending.is_empty() {
+            self.cleanup_result = Default::default();
+            self.diagnostic.clear();
+        }
         for key in keys {
             self.marked.remove(&key);
             self.trash_pending.insert(key);
@@ -516,6 +523,7 @@ impl JunkModel {
                 view.preview = None;
             }
             self.trash_pending.remove(&key);
+            self.record_cleanup(&key, error.as_deref());
             if self.trash_pending.is_empty() {
                 self.cleanup_status.clear();
             }
@@ -525,7 +533,10 @@ impl JunkModel {
                     row.observed_partial = false;
                 }
                 self.outcome = Some(JunkOutcome::Partial);
-                self.diagnostic(error);
+                if self.grouped.is_none() {
+                    // Views without the result page keep the latest reason inline.
+                    self.diagnostic(error);
+                }
             } else {
                 self.remove(&key);
             }
@@ -603,6 +614,7 @@ impl JunkModel {
                 self.rejected = false;
                 self.issue_count = 0;
                 self.issue_history.clear();
+                self.cleanup_result = Default::default();
                 self.issues.clear();
                 self.notice_history.clear();
             }
@@ -1553,6 +1565,12 @@ pub fn run_junk_loop<
         }
         if key.code == KeyCode::Char('e') && model.presentation == ResultPresentation::Junk {
             model.coverage_cursor = Some(0);
+            continue;
+        }
+        if key.code == KeyCode::Char('l')
+            && let Some(text) = model.cleanup_details()
+        {
+            model.inspection_text = Some((text, 0));
             continue;
         }
         let inspect_files = key.code == KeyCode::Char('i');
