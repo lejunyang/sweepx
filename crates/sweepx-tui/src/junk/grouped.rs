@@ -1098,12 +1098,16 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                 )
             }
         );
-        for key in keys {
-            if let Some(row) = model.rows.get(key) {
-                text.push_str(row.row.path());
-                text.push('\n');
-            }
-        }
+        text.push_str(&targets::target_lines(
+            model,
+            keys,
+            keys.iter().map(|key| {
+                model
+                    .rows
+                    .get(key)
+                    .map_or(key.as_str(), |row| row.row.path())
+            }),
+        ));
         render_overlay(
             frame,
             &text,

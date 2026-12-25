@@ -37,12 +37,14 @@ mod cleanup_result;
 mod coverage;
 mod grouped;
 mod issues;
+mod messages;
 pub use issues::JunkIssueKind;
 mod inspection;
 pub mod temp_inventory;
 pub use grouped::JunkGrouping;
 pub use inspection::JunkInspection;
 mod review;
+mod targets;
 pub use review::JunkTrashReview;
 
 /// Shared presentation data; no display field can authorize filesystem operations.
@@ -450,6 +452,9 @@ impl JunkModel {
     }
 
     fn diagnostic(&mut self, mut message: String) {
+        if let Some(text) = messages::localized(&message, self.locale) {
+            message = text.into();
+        }
         if message.len() > 2048 {
             let mut end = 2000;
             while !message.is_char_boundary(end) {

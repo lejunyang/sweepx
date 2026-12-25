@@ -81,6 +81,6 @@ Candidate-cache hits also rebuild current Git interpretation. Changes to ignore 
 SweepX is now a **runnable development preview**: scanning, TUI browsing, single-item Trash, Linux stale-temp quarantine, and Linux bounded file/directory Permanent can be exercised. General `plan`, `approve`, `execute`, and broader Permanent remain future work.
 
 
-Project junk candidates remain visible, selectable and refreshable. Exclusive ownership and inactivity are still unverified, so `junk --trash` and TUI Trash refuse them. Names, risk tiers, formats and Git ignore do not substitute for that proof; generic build-output rules explicitly allow reporting only.
+Project junk can be selected in `junk --tui` and moved to Trash after a confirmation that lists each size. Directories holding Git-tracked files or a nested repository cannot be selected. Exclusive ownership and inactivity are still unverified, so `junk --trash` refuses project junk. Names, risk tiers, formats and Git ignore do not substitute for that proof; generic build-output rules explicitly allow reporting only.
 
 `pnpm-store` / `osdk-cache` inspect individual package versions, model aliases and download caches. pnpm shows links, observed projects and project logical totals while preserving shared content; single links and scope-limited absence do not prove global disuse. OSDK downloads use Trash; models use a separate manager operation. [Commands and boundaries](cli.md#pnpm-store--osdk-cache).
