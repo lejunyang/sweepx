@@ -181,16 +181,9 @@ fn known_windows_caches_and_review_containers_use_native_roots_and_preserve_guar
             .iter()
             .find(|c| c.path == path.to_string_lossy())
             .unwrap();
-        // The fixture's ordinary-file lengths are an independent logical-size oracle.
-        let expected = if path == &hub && cfg!(unix) {
-            sweepx_model::ByteValue::LowerBound {
-                value: sweepx_model::DecimalU128::new(bytes),
-                reason: sweepx_model::ReasonCode::IncompleteStreamCoverage,
-            }
-        } else {
-            sweepx_platform::known_u128(bytes)
-        };
-        assert_eq!(candidate.reclaimable, expected);
+        // The fixture's ordinary-file lengths are an independent logical-size oracle. The POSIX
+        // link inside the hub is recorded whole without being followed, so its size stays known.
+        assert_eq!(candidate.reclaimable, sweepx_platform::known_u128(bytes));
         let is_cache = path == &dx || path == &d3d;
         assert_eq!(
             candidate.execution_policy,

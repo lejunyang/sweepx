@@ -582,11 +582,14 @@ fn reviewed_directory_move_preserves_descendant_links_without_touching_external_
         .find(|r| r.row.observed_native_path().as_ref() == Some(&path))
         .unwrap();
     let key = row.key.clone();
-    assert!(!row.complete());
+    // POSIX links are recorded whole without being followed, so they do not hide any contents.
+    assert!(row.complete());
     let preview = provider.preview_reviewed_trash(&key).unwrap();
-    assert!(preview.incomplete);
+    assert!(!preview.incomplete);
     assert!(
-        matches!(preview.bytes, sweepx_model::ByteValue::LowerBound { value, .. } if value.0 == 16)
+        matches!(preview.bytes, sweepx_model::ByteValue::Known { value } if value.0 == 16),
+        "{:?}",
+        preview.bytes
     );
     let destination = bin.path().join("recoverable-directory");
     let moved = destination.clone();
