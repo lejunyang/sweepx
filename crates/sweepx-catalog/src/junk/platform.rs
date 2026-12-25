@@ -74,6 +74,11 @@ const fn default_true() -> bool {
     true
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)] // Signature required by serde.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Admitted report-only platform rule. Matching never grants deletion authority.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -87,6 +92,10 @@ pub struct PlatformJunkRule {
     /// Dedicated item inventory required instead of blanket root Trash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_inventory: Option<String>,
+    /// Shows the match and its size without admitting any cleanup, for locations that can mix
+    /// caches with data an application cannot recreate.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub report_only: bool,
     /// Matching contract validated together with platform, root kind and depth.
     pub match_kind: String,
     /// Native basename alternatives for a named descendant.

@@ -52,19 +52,14 @@ pub(crate) fn retained_project_data(candidate: &JunkCandidate) -> bool {
     })
 }
 
-/// Whether irreversible removal may be offered at all. Packaged applications can redirect
-/// ordinary AppData writes into `LocalCache`, so that rule never leaves the Recycle Bin path.
-/// Generic build-output names need a current positive ignore answer, not only a missing refusal.
+/// Whether irreversible removal may be offered at all. Generic build-output names need a current positive ignore answer, not only a missing refusal.
 pub(crate) fn can_delete_permanently(candidate: &JunkCandidate) -> bool {
     can_review(candidate)
-        && match candidate.rule_id.as_str() {
-            "windows.packaged-app-cache" => false,
-            "project.build-output" => candidate
+        && (candidate.rule_id != "project.build-output"
+            || candidate
                 .git
                 .as_ref()
-                .is_some_and(|evidence| evidence.status == "ignored"),
-            _ => true,
-        }
+                .is_some_and(|evidence| evidence.status == "ignored"))
 }
 
 /// Worker-only execution of an explicitly reviewed whole directory, like the independent `trash`

@@ -196,6 +196,11 @@ impl JunkRow for Row {
                 "包含包、版本及引用信息，使用专用清理流程。",
                 "Contains package, version and reference information; uses a dedicated cleanup workflow.",
             )
+        } else if candidate.rule_id == "windows.packaged-app-local-cache" {
+            (
+                "可能混有应用的设置和真实数据，只能查看。要清理请在应用里操作。",
+                "May mix application settings and real data; view only. Clean it from the application.",
+            )
         } else if candidate.rule_id == "tool.npm-other-data" {
             (
                 "npm 旧版或其他工具留下的数据，用途尚未确认。",
