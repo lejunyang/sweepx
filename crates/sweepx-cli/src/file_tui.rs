@@ -21,19 +21,22 @@ use sweepx_tui::junk::{
     JunkEvent, JunkOutcome, JunkProvider, JunkRow, ResultPresentation, run_junk_browser,
     run_junk_page,
 };
-use sweepx_tui::{PageExit, PageHost};
+use sweepx_tui::{PageExit, PageHost, TerminationFlag};
 
+/// The user sees progress and can stop the comparison, so only a day keeps it finite.
+pub(crate) const INTERACTIVE_DEADLINE_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_ROWS: usize = 16_384;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// One worker per kind of analysis: a detached worker blocked in native I/O keeps its slot, so
 /// repeated refreshes cannot pile up threads, while large files and duplicates may run together.
+const WORKER_BUSY: &str = "a file analysis worker is still running";
 static LARGE_FILES_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DUPLICATES_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct AnalysisPermit(&'static AtomicBool);
 impl AnalysisPermit {
     fn acquire(slot: &'static AtomicBool) -> Result<Self, String> {
         slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "a file analysis worker is still running".to_string())?;
+            .map_err(|_| WORKER_BUSY.to_string())?;
         Ok(Self(slot))
     }
 }
@@ -839,8 +842,7 @@ fn preflight(
     for row in unique.values() {
         collector.observe(&row.entry);
     }
-    let mut reader = reader;
-    let report = collector.analyze(&mut reader, true, cancel);
+    let report = collector.analyze(&reader, true, cancel);
     if !report.complete {
         return Err(format!(
             "duplicate preflight incomplete: {:?}",
@@ -914,7 +916,24 @@ pub(crate) fn run_page(
         roots,
         state_dir: None,
     };
-    let provider = Provider::new(context, request, None, options)?;
+    // A scan the user just left stops at its next read. Wait for it instead of failing the page.
+    let started = Instant::now();
+    let provider = loop {
+        let request = ScanRequest {
+            roots: request.roots.clone(),
+            state_dir: None,
+        };
+        match Provider::new(context.clone(), request, None, options.clone()) {
+            Err(error)
+                if error == WORKER_BUSY
+                    && started.elapsed() < Duration::from_secs(5)
+                    && host.termination.termination_signal().is_none() =>
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => break result?,
+        }
+    };
     run_junk_page(locale, unit, sort, provider, host)
 }
 

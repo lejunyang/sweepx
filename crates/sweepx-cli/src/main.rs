@@ -198,18 +198,20 @@ enum Commands {
         /// Read local content for SHA-256 groups; --tui requires choosing a keeper before Trash.
         #[arg(long, conflicts_with = "large_files")]
         duplicates: bool,
-        /// Inclusive file-size threshold in bytes for --duplicates (default 1 KiB).
-        #[arg(long, requires = "duplicates", default_value_t = 1024)]
+        /// Inclusive file-size threshold in bytes for --duplicates (default 1 MiB).
+        #[arg(long, requires = "duplicates", default_value_t = 1024 * 1024)]
         min_duplicate_bytes: u128,
-        /// Total attempted content-range bytes; failed reads remain charged (default 8 GiB).
-        #[arg(long, requires = "duplicates", default_value_t = 8 * 1024 * 1024 * 1024u64, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
+        /// Total attempted content-range bytes; failed reads remain charged (default 1 TiB).
+        #[arg(long, requires = "duplicates", default_value_t = 1u64 << 40, value_parser = clap::value_parser!(u64).range(1..=i64::MAX as u64))]
         duplicate_read_bytes: u64,
-        /// Distinct retained native file objects (default 20000, maximum 100000).
-        #[arg(long, requires = "duplicates", default_value_t = 20000, value_parser = clap::value_parser!(u32).range(1..=100000))]
+        /// Distinct retained native file objects (default and maximum 100000); the smallest files
+        /// are given up first when there are more.
+        #[arg(long, requires = "duplicates", default_value_t = 100000, value_parser = clap::value_parser!(u32).range(1..=100000))]
         duplicate_max_files: u32,
-        /// Cooperative content-phase deadline in milliseconds (default 30000, maximum 300000).
-        #[arg(long, requires = "duplicates", default_value_t = 30000, value_parser = clap::value_parser!(u64).range(1..=300000))]
-        duplicate_deadline_ms: u64,
+        /// Cooperative content-phase deadline in milliseconds (default 300000, maximum 86400000).
+        /// The interactive view has no deadline unless one is given; c stops it.
+        #[arg(long, requires = "duplicates", value_parser = clap::value_parser!(u64).range(1..=86_400_000))]
+        duplicate_deadline_ms: Option<u64>,
         /// Inclusive exact file-size threshold in bytes for --large-files (default 100 MiB).
         #[arg(long, requires = "large_files", default_value_t = 100 * 1024 * 1024)]
         min_file_bytes: u128,
@@ -595,7 +597,8 @@ fn main() -> ProcessExitCode {
                         minimum_logical_bytes: min_duplicate_bytes.into(),
                         max_read_bytes: duplicate_read_bytes,
                         max_files: duplicate_max_files as usize,
-                        max_duration_ms: duplicate_deadline_ms,
+                        max_duration_ms: duplicate_deadline_ms
+                            .unwrap_or(file_tui::INTERACTIVE_DEADLINE_MS),
                         max_read_operations: duplicate_max_files as usize * 4,
                         ..Default::default()
                     })
@@ -630,7 +633,7 @@ fn main() -> ProcessExitCode {
                 minimum_logical_bytes: min_duplicate_bytes.into(),
                 max_read_bytes: duplicate_read_bytes,
                 max_files: duplicate_max_files as usize,
-                max_duration_ms: duplicate_deadline_ms,
+                max_duration_ms: duplicate_deadline_ms.unwrap_or(300_000),
                 max_read_operations: duplicate_max_files as usize * 4,
                 ..Default::default()
             };
