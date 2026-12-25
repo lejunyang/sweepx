@@ -313,11 +313,16 @@ impl TuiDetailRescanProvider {
             {
                 *sizes = Default::default();
             }
-            if request.reason == DetailRescanReason::RefreshListing
-                && let Some(saved) = &live.saved
+            if let Some(saved) = &live.saved
                 && let Ok(mut saved) = saved.lock()
             {
-                saved.forget();
+                match request.reason {
+                    DetailRescanReason::RefreshListing => saved.forget(),
+                    DetailRescanReason::RefreshChanged => {
+                        saved.touch(&request.binding.source_directory_identity);
+                    }
+                    _ => {}
+                }
             }
             let scanned = if listing {
                 live.scanner
