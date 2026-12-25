@@ -385,7 +385,7 @@ pub fn assemble_platform_candidate(
 
 // Interpret the admitted rule's purpose, not its risk label or a cache-looking path.
 fn platform_execution_policy(rule: &PlatformJunkRule) -> JunkExecutionPolicy {
-    if matches!(rule.root_kind.as_str(), "npm_logs" | "npm_other") {
+    if rule.report_only || matches!(rule.root_kind.as_str(), "npm_logs" | "npm_other") {
         return JunkExecutionPolicy::ReportOnly;
     }
     if matches!(

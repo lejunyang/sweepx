@@ -96,9 +96,10 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         "windows.nvidia-shader-cache" => named(Applications, "NVIDIA"),
         "windows.directx-shader-cache" => named(Applications, "DirectX"),
         "windows.huggingface-cache" => named(DeveloperTools, "Hugging Face"),
-        "macos.user-caches" | "linux.xdg-user-cache" | "windows.packaged-app-cache" => {
-            location(Applications, source)
-        }
+        "macos.user-caches"
+        | "linux.xdg-user-cache"
+        | "windows.packaged-app-cache"
+        | "windows.packaged-app-local-cache" => location(Applications, source),
         "macos.tencent-meeting-cache" => named(Applications, "Tencent Meeting"),
         "macos.jetbrains-cache" => named(DeveloperTools, "JetBrains"),
         "macos.xcode-derived-data" => named(DeveloperTools, "Xcode"),

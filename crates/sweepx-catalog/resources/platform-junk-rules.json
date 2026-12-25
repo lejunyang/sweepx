@@ -727,16 +727,34 @@
     "rootKind": "windows_packages",
     "matchKind": "named_descendant",
     "names": [
-      "LocalCache",
       "TempState"
     ],
     "requiredMarkers": [],
     "depth": 2,
     "risk": "R2",
-    "evidence": "Windows exposes LocalCacheFolder and TemporaryFolder separately from persistent LocalFolder data; only those package children are selected and LocalState remains outside the match.",
-    "sourceReviewedAt": "2026-08-29",
+    "evidence": "Windows exposes TemporaryFolder separately from persistent LocalFolder data and may delete it at any time; only that package child is selected and LocalState remains outside the match.",
+    "sourceReviewedAt": "2026-12-25",
     "references": [
       "https://learn.microsoft.com/windows/apps/develop/data/store-and-retrieve-app-data"
+    ]
+  },
+  {
+    "id": "windows.packaged-app-local-cache",
+    "platform": "windows",
+    "rootKind": "windows_packages",
+    "matchKind": "named_descendant",
+    "names": [
+      "LocalCache"
+    ],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 2,
+    "risk": "R3",
+    "evidence": "Packaged desktop applications have ordinary AppData writes redirected below LocalCache, so the directory can hold settings and installed packages beside caches. It is reported for size only.",
+    "sourceReviewedAt": "2026-12-25",
+    "references": [
+      "https://learn.microsoft.com/windows/msix/desktop/desktop-to-uwp-behind-the-scenes",
+      "https://docs.python.org/3/using/windows.html"
     ]
   },
   {

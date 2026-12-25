@@ -2713,7 +2713,7 @@ mod tests {
     #[test]
     fn embedded_platform_junk_rules_are_narrow_and_evidence_bearing() {
         let rules = load_platform_junk_rules().unwrap();
-        assert_eq!(rules.len(), 35);
+        assert_eq!(rules.len(), 36);
         let osdk = rules
             .iter()
             .find(|rule| rule.id == "tool.osdk-data")
@@ -2799,8 +2799,15 @@ mod tests {
             .iter()
             .find(|rule| rule.id == "windows.packaged-app-cache")
             .unwrap();
-        assert_eq!(windows.names, ["LocalCache", "TempState"]);
+        assert_eq!(windows.names, ["TempState"]);
         assert_eq!(windows.depth, 2);
+        assert!(!windows.report_only);
+        let mixed = rules
+            .iter()
+            .find(|rule| rule.id == "windows.packaged-app-local-cache")
+            .unwrap();
+        assert_eq!(mixed.names, ["LocalCache"]);
+        assert!(mixed.report_only);
 
         // The derived browser rule must describe several browsers purely in data, and no spec
         // may name durable profile storage.
