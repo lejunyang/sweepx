@@ -274,6 +274,32 @@ fn an_outside_signal_ends_every_page_and_keeps_its_exit_code() {
 }
 
 #[test]
+fn another_page_can_be_shown_first() {
+    let log = Log::default();
+    let pages = vec![
+        recorder("one", &log),
+        recorder("two", &log),
+        recorder("three", &log),
+    ];
+    let mut workspace = Workspace::new(Locale::EnUs, pages).unwrap();
+    workspace.active = 1;
+    let code = run_loop(
+        &mut workspace,
+        &mut Terminal::new(TestBackend::new(40, 5)).unwrap(),
+        &mut Script::new(keys("xq")),
+        &crate::NeverTerminate,
+    )
+    .unwrap();
+    assert_eq!(code, 0);
+    workspace.close();
+    workspace.join();
+    // The pages before it stay closed until they are opened.
+    let log = log.lock().unwrap();
+    assert_eq!(log[0], "two start");
+    assert!(log.iter().all(|line| line.starts_with("two")), "{log:?}");
+}
+
+#[test]
 fn page_surface_drops_text_covered_by_a_wide_character_and_follows_resizes() {
     let (sender, _receiver) = channel();
     let shared = Arc::new(PageShared {

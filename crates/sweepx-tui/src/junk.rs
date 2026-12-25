@@ -35,6 +35,7 @@ mod quarantine;
 use quarantine::QuarantineView;
 mod cleanup_result;
 mod coverage;
+mod files;
 mod grouped;
 mod issues;
 mod messages;
@@ -59,6 +60,10 @@ pub trait JunkRow: Send + Sync {
     fn evidence(&self) -> &str;
     /// Current risk, classification, activity and blockers; stable machine values remain intact.
     fn context(&self) -> String;
+    /// When the content last changed. Display and filtering only; never mutation authority.
+    fn modified(&self) -> Option<std::time::SystemTime> {
+        None
+    }
     /// Localized purpose and next action for ordinary users; diagnostic fields stay separate.
     fn user_context(&self, _locale: Locale) -> String {
         self.context()
@@ -272,6 +277,19 @@ pub trait JunkProvider {
     fn prioritize(&mut self, key: &str);
     /// Begin a bounded, explicitly selected Trash batch on a worker.
     fn trash(&mut self, keys: &[String]) -> Result<(), String>;
+    /// Smallest file size this analysis collects and the threshold its view starts with.
+    fn file_sizes(&self) -> (u128, u128) {
+        (0, 0)
+    }
+    /// Like [`Self::trash`], naming for each group of duplicates one unselected copy that stays
+    /// and that the selected copies are compared with again.
+    fn trash_keeping(&mut self, keys: &[String], _kept: &[String]) -> Result<(), String> {
+        self.trash(keys)
+    }
+    /// Shows the folder of a file in the operating system's file manager.
+    fn show_folder(&mut self, _key: &str) -> Result<(), String> {
+        Err("folders cannot be shown from this view".into())
+    }
     /// Capture one explicit review target without filesystem work on the UI thread.
     fn preview_reviewed_trash(&mut self, _key: &str) -> Result<JunkTrashReview, String> {
         Err("reviewed Trash is unavailable for this item".into())
@@ -345,6 +363,7 @@ struct ViewRow {
 pub struct JunkModel {
     presentation: ResultPresentation,
     grouped: Option<grouped::GroupedView>,
+    files: Option<files::FilesView>,
     scan_mode: &'static str,
     locale: Locale,
     unit: HumanSizeUnit,
@@ -393,6 +412,7 @@ impl JunkModel {
         Self {
             presentation: ResultPresentation::Junk,
             grouped: None,
+            files: None,
             scan_mode: "custom",
             locale,
             unit,
@@ -437,14 +457,33 @@ impl JunkModel {
     /// Selects path order or descending logical-size order; unknown sizes remain distinct and last.
     pub fn with_sort(mut self, sort: ScanSort) -> Self {
         self.sort = sort;
+        if let Some(view) = &mut self.files {
+            view.sorted_by(sort);
+        }
         self.dirty = true;
+        self
+    }
+
+    /// Sets the smallest file size the analysis collects and the threshold shown first.
+    pub fn with_file_sizes(mut self, (collected, shown): (u128, u128)) -> Self {
+        if self.files.is_some() {
+            let mut view = files::FilesView::new(collected, shown);
+            view.sorted_by(self.sort);
+            self.files = Some(view);
+        }
         self
     }
 
     /// Selects the analysis vocabulary without changing safety or queue semantics.
     pub fn with_presentation(mut self, presentation: ResultPresentation) -> Self {
         self.presentation = presentation;
-        self
+        self.files = matches!(
+            presentation,
+            ResultPresentation::LargeFiles | ResultPresentation::Duplicates
+        )
+        .then(|| files::FilesView::new(0, 0));
+        let sort = self.sort;
+        self.with_sort(sort)
     }
 
     fn text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
@@ -541,7 +580,7 @@ impl JunkModel {
                     row.observed_partial = false;
                 }
                 self.outcome = Some(JunkOutcome::Partial);
-                if self.grouped.is_none() {
+                if self.grouped.is_none() && self.files.is_none() {
                     // Views without the result page keep the latest reason inline.
                     self.diagnostic(error);
                 }
@@ -797,6 +836,21 @@ impl JunkModel {
             return;
         }
         let selected = self.order.get(self.cursor).cloned();
+        if let Some(view) = &self.files {
+            self.order = self.order_files(view);
+            self.cursor = selected
+                .filter(|_| !self.files_cursor_follows_top())
+                .and_then(|key| self.order.iter().position(|item| *item == key))
+                .unwrap_or(self.cursor)
+                .min(self.order.len().saturating_sub(1));
+            self.dirty = false;
+            self.page_summary = if self.order.is_empty() {
+                String::new()
+            } else {
+                self.unit.format(self.shown_file_bytes())
+            };
+            return;
+        }
         self.order = self.rows.keys().cloned().collect();
         self.order.sort_by(|a, b| {
             let bytes = |row: &ViewRow| match row.row.logical_bytes() {
@@ -809,12 +863,7 @@ impl JunkModel {
                 ScanSort::Size => bytes(&self.rows[b]).cmp(&bytes(&self.rows[a])),
                 ScanSort::Path => std::cmp::Ordering::Equal,
             };
-            let group_order = if self.presentation == ResultPresentation::Duplicates {
-                self.rows[a].row.rule().cmp(self.rows[b].row.rule())
-            } else {
-                std::cmp::Ordering::Equal
-            };
-            size_order.then(group_order).then_with(|| {
+            size_order.then_with(|| {
                 self.rows[a]
                     .row
                     .path()
@@ -832,30 +881,18 @@ impl JunkModel {
         self.page_summary = match &self.grouped {
             _ if self.rows.is_empty() => String::new(),
             Some(view) => view.total_label(self),
-            None => self.unit.format(self.listed_bytes()),
+            None => {
+                let sizes = self.rows.values().filter_map(files::known_bytes);
+                self.unit.format(sizes.fold(0, u128::saturating_add))
+            }
         };
-    }
-
-    /// Size of the listed files; for duplicates only what the extra copies take.
-    fn listed_bytes(&self) -> u128 {
-        let mut kept = BTreeSet::new();
-        self.rows
-            .values()
-            .filter(|row| {
-                self.presentation != ResultPresentation::Duplicates || !kept.insert(row.row.rule())
-            })
-            .fold(0, |sum, row| match row.row.logical_bytes() {
-                EvidenceValue::Known { value } | EvidenceValue::LowerBound { value, .. } => {
-                    sum.saturating_add(value.0)
-                }
-                _ => sum,
-            })
     }
 
     /// Reports what a surrounding page bar shows and whether keys are text right now.
     fn page_state(&self) -> crate::PageState {
         crate::PageState {
             typing: self.grouped.as_ref().is_some_and(|view| view.is_editing())
+                || self.files.as_ref().is_some_and(|view| view.is_editing())
                 || self.review.as_ref().is_some_and(|view| view.takes_text())
                 || self.quarantine.is_some(),
             scanning: self.busy,
@@ -881,9 +918,17 @@ impl JunkModel {
     }
 
     fn eligible(&self, key: &str) -> bool {
-        if self.presentation != ResultPresentation::Junk
-            && self.outcome != Some(JunkOutcome::Complete)
-        {
+        let settled = match self.presentation {
+            ResultPresentation::Junk => true,
+            // Each row is one file observed by itself, so an unread place elsewhere does not
+            // concern it. A stopped or failed scan still offers nothing.
+            ResultPresentation::LargeFiles | ResultPresentation::Duplicates => matches!(
+                self.outcome,
+                Some(JunkOutcome::Complete | JunkOutcome::Partial)
+            ),
+            ResultPresentation::ManagedCaches => self.outcome == Some(JunkOutcome::Complete),
+        };
+        if !settled {
             return false;
         }
         !self.busy
@@ -953,12 +998,6 @@ impl JunkModel {
                 .get(key)
                 .is_some_and(|row| !row.row.report_allows_trash())
         }) {
-            if self.presentation == ResultPresentation::Duplicates {
-                return self.text(
-                    "保留者不能回收，请先取消选中保留者",
-                    "Keepers cannot be moved; unselect them before Trash",
-                );
-            }
             self.text(
                 "所选项证据仅供报告，尚不满足回收条件",
                 "Selected evidence is report-only and does not meet Trash requirements",
@@ -1055,6 +1094,10 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         grouped::render(frame, model);
         return;
     }
+    if let Some(view) = &model.files {
+        files::render(frame, model, view);
+        return;
+    }
     let [header, list, details, help] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Min(3),
@@ -1063,28 +1106,18 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
     ])
     .areas(frame.area());
     let title = match model.presentation {
-        ResultPresentation::Junk => model.text("垃圾候选", "Junk candidates"),
-        ResultPresentation::LargeFiles => {
-            model.text("大文件（大小不代表垃圾）", "Large files (size is not junk)")
-        }
-        ResultPresentation::Duplicates => model.text(
-            "重复内容组（明确选择保留者）",
-            "Duplicate content (choose a keeper)",
-        ),
+        // The file analyses have their own view.
+        ResultPresentation::Junk
+        | ResultPresentation::LargeFiles
+        | ResultPresentation::Duplicates => model.text("垃圾候选", "Junk candidates"),
         ResultPresentation::ManagedCaches => model.text(
             "缓存逐项查看（项目引用与链接线索）",
             "Cache items (project references and link clues)",
         ),
     };
-    let progress = match (model.progress, model.phase) {
-        // The content phase counts bytes, every other phase counts entries.
-        (Some(bytes), "content") => format!(
-            "{} {}",
-            model.text("已读", "read"),
-            model.unit.format(bytes.into())
-        ),
-        (Some(count), _) => format!("{} {count}", model.text("观察", "observed")),
-        (None, _) => format!(
+    let progress = match model.progress {
+        Some(count) => format!("{} {count}", model.text("观察", "observed")),
+        None => format!(
             "{} {}",
             model.text("观察", "observed"),
             model.text("未报告", "not reported")
@@ -1115,10 +1148,6 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
             model.text("回收中", "Moving")
         } else if row.historical {
             model.text("历史/不完整", "Historical/partial")
-        } else if model.presentation == ResultPresentation::Duplicates
-            && !row.row.report_allows_trash()
-        {
-            model.text("保留者", "Keeper")
         } else if model.presentation != ResultPresentation::Junk && !row.row.complete() {
             model.text("暂定", "Provisional")
         } else if row.current {
@@ -1128,7 +1157,7 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         };
         Row::new(vec![
             Cell::from(if model.marked.contains(key) {
-                "●"
+                "☑"
             } else {
                 " "
             }),
@@ -1211,11 +1240,7 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         .block(Block::default().borders(Borders::ALL)),
         details,
     );
-    let hint = if model.presentation == ResultPresentation::Duplicates {
-        model.text("↑↓ 移动 · Space 选择 · p 保留/取消保留 · r/R 全量刷新 · c 取消 · d/Delete 回收所选副本 · q 退出", "↑↓ Move · Space Select · p Choose/clear keeper · r/R Refresh all · c Cancel · d/Delete Trash selected copies · q Quit")
-    } else if model.presentation == ResultPresentation::LargeFiles {
-        model.text("↑↓ 移动 · Space 选择 · a 全选(≤256) · u 清空 · r/R 全量刷新 · c 取消 · d/Delete 回收所选文件 · q 退出", "↑↓ Move · Space Select · a Select all (≤256) · u Clear · r/R Refresh all · c Cancel · d/Delete Trash selected files · q Quit")
-    } else if model.presentation == ResultPresentation::ManagedCaches {
+    let hint = if model.presentation == ResultPresentation::ManagedCaches {
         model.text("↑↓ 移动 · Enter 项目/占用详情 · Space 选择 · r 刷新 · c 取消 · d/Delete 回收所选缓存 · q 退出", "↑↓ Move · Enter Projects/sizes · Space Select · r Refresh · c Cancel · d/Delete Trash selected caches · q Quit")
     } else {
         model.text(
@@ -1483,6 +1508,12 @@ pub fn run_junk_loop<
             }
         }
         if model.search_key(key) {
+            continue;
+        }
+        if matches!(model.files_key(key, provider), files::FilesKey::Done) {
+            if let Some(key) = model.order.get(model.cursor) {
+                provider.prioritize(key);
+            }
             continue;
         }
         if model.review.is_some() && model.review_key(key, provider) {
@@ -1765,17 +1796,6 @@ pub fn run_junk_loop<
                     }
                 }
             }
-            KeyCode::Char('p')
-                if model.presentation == ResultPresentation::Duplicates
-                    && !model.busy
-                    && model.trash_pending.is_empty() =>
-            {
-                if let Some(key) = model.order.get(model.cursor)
-                    && let Err(error) = provider.toggle_keeper(key)
-                {
-                    model.diagnostic(error);
-                }
-            }
             KeyCode::Char('f') if !model.busy && model.trash_pending.is_empty() => {
                 match provider.refresh_changed() {
                     Ok(()) => model.busy = true,
@@ -1858,8 +1878,9 @@ fn provider_model<P: JunkProvider>(
     provider: &P,
 ) -> JunkModel {
     let mut model = JunkModel::new(locale, unit)
-        .with_sort(sort)
-        .with_presentation(provider.presentation());
+        .with_presentation(provider.presentation())
+        .with_file_sizes(provider.file_sizes())
+        .with_sort(sort);
     model.scan_mode = provider.scan_mode();
     model.max_bytes = provider.candidate_byte_budget().min(256 * 1024 * 1024);
     if provider.grouped() {

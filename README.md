@@ -19,7 +19,7 @@
 | `sweepx cache status` | Linux、macOS、Windows：preview cache 只读诊断 | 只支持 `human`/`json`；`--format ndjson` 是 usage error。缺失 state/cache 返回 `absent` + exit 0，且不创建默认或显式 state/cache 目录。检查范围只限 `preview-cache/current.json`、current generation、`generations/` 与 `quarantine/` 的浅层结构、大小与校验健康；不 scan、不 repair、不 quarantine，也不暴露 cache 条目或 path 内容。`available` 只表示缓存结构/校验可读，不代表 live/current 文件事实；warning/error 或 quarantine presence 返回 `degraded` + exit 4 |
 | `sweepx cleaner list/show` | 读取内置 Cleaner manifest、规则与兼容性元数据 | 只报告元数据；不执行 Cleaner。版本不兼容时 list 为 partial，show 失败关闭 |
 | `sweepx cleaner cargo-detect` | **实验性** live-only Cargo target 只读检测入口 | Scanner 现有有界 locator batch reader，并在三平台 backend 上提供 handle-relative/handle-bound 的有界文件读取路径；workspace 固定输入收集器只读取已 admission 的 `Cargo.toml` 与 `.cargo/config*`。两份 workspace config 现在通过同一个 retained `.cargo` handle、单个有界枚举 cursor 观察，并拒绝 ASCII 大小写 alias/重复项；由于尚无抗 ABA 的目录 generation 证明，该观察仍明确为 non-atomic。`data.hints[].evidence.cargo.configScope` 只记录 workspace pair/config 状态、外部来源状态、环境变量存在性和 redacted declaration metadata，不记录环境变量值，也不公开 workspace config `target-dir` 原文。只有显式设置且为绝对路径的 `CARGO_HOME` 会在 Cleaner compatibility gate 通过后被私下捕获，并在 scan 后重验；随后只观察该 home 根下直属 `config` / `config.toml` 的存在性。命中只投影 `cargoHomeConfig.state=present_redacted`，且该观察仍是 non-atomic；未命中以及未显式设置、使用默认 home 的情况都保持 `not_checked`，不会提升为 `verified_absent`。为验证 presence integrity，scanner 只做有界、no-follow、handle-bound 的 metadata inspection；配置内容不会被读取、解析、使用或序列化，`target-dir` 值也不会被提取，wire evidence 不包含 `CARGO_HOME` 值或 home/config 路径。SweepX 的 `cargo-detect` surface 没有 Cargo passthrough `--target-dir` 或 `--config`，所以该 CLI 入口把 `cli.targetDir` 与 `cli.configOverrides` 记为 `verified_absent`；普通 Core 调用默认保持 `not_checked`，只有显式使用 no-overrides invocation contract 才可作同样声明。process cwd 也仅在 compatibility gate 通过后私下捕获，并记录 capture-time identity；随后只在精确 native path 与重验后的 workspace root identity 都匹配时投影 `path_matches_revalidated_workspace_root`。由于未跨阶段持有 cwd handle，该状态仍保留 `invocation_cwd_identity_not_bound` blocker；cwd path 本身不序列化到 wire contract。Cargo-home ledger 不读取、解析、使用或序列化配置内容来闭合 precedence，ancestor configs 与 workspace pair 也仍未解决；因此 `precedenceComplete=false`，`targetDir` 继续保持 `NotChecked(config_scope_not_checked)`，`targetShape` 继续保持 `Unknown(config_scope_not_checked)`，且 `candidateAllowed`、`planAllowed`、`approvalAllowed`、`executionAllowed` 全部为 `false`。Core 的 `cleaner_cargo_detect_with_cancel(..., &CancellationToken)` 只让调用方协作取消 scan 之后的 fixed-input/evidence collection；同步 scan 使用另一个内部 token。当前 CLI 没有 Ctrl-C、`sweepx cancel` 或 live registry 接线来触发该 token |
-| `sweepx` | 不带子命令时打开一个界面，用数字键切换浏览、垃圾、大文件和重复文件 | 换页保留各页结果、位置和选择，后台扫描继续；各页的清理条件与对应命令相同，浏览页的 `d` 每次都先确认；没有终端时只显示用法，退出码 2 |
+| `sweepx [目录]...` | 不带子命令时打开一个界面，用数字键切换浏览、垃圾、大文件和重复文件；写目录就只看它们，`--large` / `--duplicates` 先打开对应的页 | 换页保留各页结果、位置和选择，后台扫描继续；各页的清理条件与对应命令相同，浏览页的 `d` 每次都先确认；没有终端时只显示用法，退出码 2 |
 | `sweepx scan --tui` | 后台统计大小并浏览目录；复用本次扫描结果，`r` 重新扫描 | macOS 可查看普通文件和链接详情；权限拒绝、对象变化或身份依据缺失时刷新失败。可导航和查看；`d`/`Delete` 选择移到回收站，退出全屏后再次确认并重验 live identity；不支持 symlink/reparse/root，且没有永久删除降级 |
 | `sweepx trash` | **development preview** 的系统回收站入口 | `sweepx trash /absolute/path` 直接回收普通文件/真实目录；重要目录要求交互终端确认，系统/home/state/Trash 根拒绝。提交前重验，失败绝不转永久删除；macOS 使用原生 Foundation 接口，拒绝非 UTF-8 路径，部分系统可通过从回收站拖出恢复 |
 | `sweepx delete` | **Linux-only development preview** 的有界文件/目录永久删除 | `sweepx delete /resolved/absolute/path` 展示 R4 封闭计划并要求精确回输 `PERMANENT 1 <ACTION_COUNT> <FULL_DIGEST>`；每项先写 intent、再重验并以非递归 `unlinkat`/`rmdir` 后序删除。最多 256 actions、深度 64、manifest path bytes 1 MiB；拒绝链接、特殊文件、提权进程、机器输出和非前台终端；不是 secure erase |
@@ -73,6 +73,9 @@ irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 需要仓库声明的 Rust toolchain。下列命令只展示当前存在的接口；请始终使用你明确选择的绝对路径。
 
 ```bash
+# 打开界面，只看一个目录；不写目录就是整个系统盘
+cargo run -p sweepx-cli -- ~/Projects
+
 # 查看当前能力矩阵
 cargo run -p sweepx-cli -- --locale zh-CN capabilities
 
@@ -165,7 +168,7 @@ Linux/macOS/Windows 的普通 `junk` 报告与垃圾 TUI 使用当前原生文�
 
 大文件模式在子树结束后流式释放目录工作状态，保留的目录聚合满额后仍继续发现文件。默认不因累计目录数或单目录累计枚举量截断；单批、句柄、活动目录状态、详情及 top-K 的保留预算仍生效，权限、挂载、取消和真实资源缺口保持不完整。目录摘要只累计逻辑大小，唯一字节数与分配量保持未知，避免保留整树硬链接索引；榜单文件自身的原生元数据不变。详情截断仍可使整个 scan 为 partial，而 `data.largeFiles.complete` 单独反映榜单覆盖。
 
-`scan --duplicates ROOT...` 显式读取本地普通文件，先按大小及头尾采样筛选，再计算完整 SHA-256 并复验原生身份、大小和变化指纹。硬链接别名排除；采样相同不作为重复证明。默认比较至少 1 MiB 的文件，最多保留 100,000 个对象（超出时先放弃最小的），内容阶段合作期限 5 分钟；可能省出空间最多的先比对，最多同时读四个文件；可用 `--min-duplicate-bytes`、`--duplicate-max-files`、`--duplicate-read-bytes`、`--duplicate-deadline-ms` 调整。失败读取仍扣预算，云占位/不支持的 provider、变化和资源不足保持明确缺口并返回 partial。JSON 的 `data.duplicates` 保留完整组、计数及不完整原因，human 最多显示 40 个文件路径；未启用时普通 scan 不增加此字段。结果不选择保留者、不证明可丢弃或可回收空间；与 `--large-files` 互斥。加上 `--tui` 可动态查看内容组，按 `p` 为每组明确选择保留者，选择其他副本后按 `d` 回收；整个扫描必须完整结束，后台会按原预算重读内容并复验保留者/所选文件，变化或未知则拒绝，不自动选择或永久删除。`r/R` 全量刷新、`c` 取消，刷新清除保留者选择。
+`scan --duplicates ROOT...` 显式读取本地普通文件，先按大小及头尾采样筛选，再计算完整 SHA-256 并复验原生身份、大小和变化指纹。硬链接别名排除；采样相同不作为重复证明。默认比较至少 1 MiB 的文件，最多保留 100,000 个对象（超出时先放弃最小的），内容阶段合作期限 5 分钟；可能省出空间最多的先比对，最多同时读四个文件；可用 `--min-duplicate-bytes`、`--duplicate-max-files`、`--duplicate-read-bytes`、`--duplicate-deadline-ms` 调整。失败读取仍扣预算，云占位/不支持的 provider、变化和资源不足保持明确缺口并返回 partial。JSON 的 `data.duplicates` 保留完整组、计数及不完整原因，human 最多显示 40 个文件路径；未启用时普通 scan 不增加此字段。结果不选择保留者、不证明可丢弃或可回收空间；与 `--large-files` 互斥。加上 `--tui` 可动态查看内容组，勾选要清理的副本后按 `d`，确认页写明每组保留哪一份（可按 `p` 指定），`Enter` 才移到回收站；扫描必须自己结束，有读不了的位置时已列出的文件仍可清理，后台会按原预算重读内容并复验保留者/所选文件，变化或未知则拒绝，不会永久删除。`r/R` 全量刷新、`c` 取消，刷新清除保留者选择。
 
 实时列表每批处理最多 128 个结果并响应键盘；本批收到结果后继续排空队列，空闲时才等待输入，避免大量结果在固定输入等待中排队。此机制也由大文件和重复内容视图共用。
 

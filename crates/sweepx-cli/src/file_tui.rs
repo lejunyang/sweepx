@@ -8,13 +8,13 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use sweepx_core::{
     CancellationToken, CoreContext, DuplicateGroup, DuplicateOptions, DurableSnapshotStore,
     FileAnalysisOptions, FileAnalysisSink, LargeFileOptions, LargeFileReport, ScanRequest,
 };
 use sweepx_i18n::Locale;
-use sweepx_model::{ByteValue, EvidenceValue, HumanSizeUnit, ScanSort, ScannedEntry};
+use sweepx_model::{ByteValue, HumanSizeUnit, ScanSort, ScannedEntry};
 use sweepx_platform::RegularFileObservation;
 use sweepx_protocol::OutputStatus;
 use sweepx_tui::junk::{
@@ -61,6 +61,12 @@ impl Options {
             Self::Duplicates(options) => FileAnalysisOptions::Duplicates(options),
         }
     }
+    fn minimum_bytes(&self) -> u128 {
+        match self {
+            Self::Large(options) => options.minimum_logical_bytes.0,
+            Self::Duplicates(options) => options.minimum_logical_bytes.0,
+        }
+    }
     fn active_slot(&self) -> &'static AtomicBool {
         match self {
             Self::Large(_) => &LARGE_FILES_ACTIVE,
@@ -84,14 +90,14 @@ struct Row {
     group: Option<String>,
     keeper: bool,
     complete: bool,
-    locale: Locale,
+    modified: Option<SystemTime>,
 }
 impl Row {
     fn new(
         entry: &ScannedEntry,
         group: Option<(&DuplicateGroup, usize)>,
         complete: bool,
-        locale: Locale,
+        modified: Option<SystemTime>,
     ) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"sweepx.file-view/v1\0");
@@ -139,7 +145,7 @@ impl Row {
             group: group_key,
             keeper: false,
             complete,
-            locale,
+            modified,
         }
     }
 }
@@ -153,56 +159,15 @@ impl JunkRow for Row {
     fn rule(&self) -> &str {
         &self.rule
     }
+    // The view explains itself; neither size nor equal content makes a file disposable.
     fn evidence(&self) -> &str {
-        match (self.locale, self.group.is_some()) {
-            (Locale::ZhCn, true) => {
-                "完整 SHA-256 相同且原生对象不同；按 p 选择保留者。内容相同不代表可丢弃。"
-            }
-            (Locale::ZhCn, false) => "按大小排名；大小不能证明是垃圾或实际可释放空间。",
-            (Locale::EnUs, true) => {
-                "Full SHA-256; different native objects; choose a keeper with p. Content equality does not establish disposability."
-            }
-            (Locale::EnUs, false) => {
-                "Size ranking; size does not establish disposability or reclaimable space."
-            }
-        }
+        ""
     }
     fn context(&self) -> String {
-        let labels = match self.locale {
-            Locale::ZhCn => ["分配大小", "内容组", "保留者", "覆盖完整"],
-            Locale::EnUs => ["allocated", "group", "keeper", "coverage"],
-        };
-        let text = |zh, en| if self.locale == Locale::ZhCn { zh } else { en };
-        let allocated = match &self.entry.allocated_bytes {
-            EvidenceValue::Known { value } => HumanSizeUnit::Auto.format(value.0),
-            EvidenceValue::LowerBound { value, .. } => {
-                format!("≥ {}", HumanSizeUnit::Auto.format(value.0))
-            }
-            EvidenceValue::Unknown { .. } => text("未知", "unknown").into(),
-            EvidenceValue::NotChecked { .. } => text("未核验", "not checked").into(),
-            EvidenceValue::Unsupported { .. } => text("不支持", "unsupported").into(),
-        };
-        format!(
-            "{}={} · {}={} · {}={} · {}={}",
-            labels[0],
-            allocated,
-            labels[1],
-            self.group
-                .as_deref()
-                .unwrap_or(text("不适用", "not applicable")),
-            labels[2],
-            if self.keeper {
-                text("是", "yes")
-            } else {
-                text("否", "no")
-            },
-            labels[3],
-            if self.complete {
-                text("是", "yes")
-            } else {
-                text("否", "no")
-            }
-        )
+        String::new()
+    }
+    fn modified(&self) -> Option<SystemTime> {
+        self.modified
     }
     fn logical_bytes(&self) -> &ByteValue {
         &self.entry.logical_bytes
@@ -248,7 +213,14 @@ struct Sink {
     last_progress: Option<Instant>,
     cancel: CancellationToken,
     rejected: bool,
-    locale: Locale,
+    /// Change times already read, so that repeated previews look at each file once.
+    modified: BTreeMap<String, Option<SystemTime>>,
+}
+/// Reads when a listed file last changed. The scan does not carry it, and only the few files that
+/// reach the list need it. It is shown and filtered by, never used to allow a cleanup.
+fn modified_time(entry: &ScannedEntry) -> Option<SystemTime> {
+    let path = super::trash_command::path_from_live_locator(entry).ok()?;
+    std::fs::symlink_metadata(path).ok()?.modified().ok()
 }
 impl Sink {
     fn send(&self, mut packet: Packet) {
@@ -271,12 +243,15 @@ impl Sink {
         let mut rows = Vec::new();
         let mut cost = 0usize;
         for (index, entry) in entries.iter().enumerate() {
-            let row = Row::new(
-                entry,
-                group.map(|group| (group, index)),
-                complete,
-                self.locale,
-            );
+            let modified = match self.modified.get(&entry.display_path) {
+                Some(modified) => *modified,
+                None => {
+                    let modified = modified_time(entry);
+                    self.modified.insert(entry.display_path.clone(), modified);
+                    modified
+                }
+            };
+            let row = Row::new(entry, group.map(|group| (group, index)), complete, modified);
             cost = cost.saturating_add(row.retained_bytes());
             if rows.len() >= MAX_ROWS || cost > MAX_BYTES {
                 self.rejected = true;
@@ -290,15 +265,19 @@ impl Sink {
 }
 impl FileAnalysisSink for Sink {
     fn on_large_files(&mut self, report: &LargeFileReport) {
-        let rows = self.rows(&report.files, None, report.complete);
+        let rows = self.rows(&report.files, None, false);
         *self.preview.lock().unwrap() = Some(rows);
     }
     fn on_large_files_final(&mut self, report: &LargeFileReport) {
-        let rows = self.rows(&report.files, None, report.complete);
+        // Places that could not be read may hide other files. They say nothing against these,
+        // which were observed themselves and are checked again before any move.
+        let rows = self.rows(&report.files, None, true);
+        self.modified.clear();
         self.send(Packet::Large(rows));
     }
     fn on_duplicate_group(&mut self, group: &DuplicateGroup) {
         let rows = self.rows(&group.files, Some(group), true);
+        self.modified.clear();
         self.send(Packet::Group(rows));
     }
     fn on_progress(&mut self, phase: &'static str, count: u128, path: &str) {
@@ -327,12 +306,16 @@ struct Provider {
     request: ScanRequest,
     store: Option<DurableSnapshotStore>,
     options: Options,
+    /// Size threshold the view starts with.
+    shown: u128,
     rows: BTreeMap<String, Arc<Row>>,
     live_keys: BTreeSet<String>,
     keepers: BTreeMap<String, String>,
     revision: u64,
     busy: bool,
     complete: bool,
+    /// The scan ended by itself, so its rows are final even if some places were not read.
+    settled: bool,
     retained: usize,
     rejected: bool,
     receiver: Option<Receiver<Packet>>,
@@ -349,11 +332,13 @@ impl Provider {
         request: ScanRequest,
         store: Option<DurableSnapshotStore>,
         options: Options,
+        shown: Option<u128>,
     ) -> Result<Self, String> {
         let mut provider = Self {
             context,
             request,
             store,
+            shown: shown.unwrap_or(options.minimum_bytes()),
             options,
             rows: BTreeMap::new(),
             live_keys: BTreeSet::new(),
@@ -361,6 +346,7 @@ impl Provider {
             revision: 0,
             busy: false,
             complete: false,
+            settled: false,
             retained: 0,
             rejected: false,
             receiver: None,
@@ -408,7 +394,7 @@ impl Provider {
                     last_progress: None,
                     cancel: worker_cancel.clone(),
                     rejected: false,
-                    locale: context.locale(),
+                    modified: BTreeMap::new(),
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     sweepx_core::scan_file_analysis_completion_with_observer(
@@ -427,16 +413,13 @@ impl Provider {
                             OutputStatus::Cancelled => JunkOutcome::Cancelled,
                             _ => JunkOutcome::Partial,
                         };
-                        let reasons = serde_json::to_string(&scan.incomplete_reasons)
-                            .expect("finite analysis reason names");
-                        (
-                            outcome,
-                            if outcome == JunkOutcome::Complete {
-                                String::new()
-                            } else {
-                                format!("analysis incomplete: {reasons}")
-                            },
-                        )
+                        let message = match outcome {
+                            JunkOutcome::Partial => {
+                                incomplete_text(&scan.incomplete_reasons, context.locale())
+                            }
+                            _ => String::new(),
+                        };
+                        (outcome, message)
                     }
                     Ok(Err(error)) => (JunkOutcome::Failed, error.to_string()),
                     Err(_) => (
@@ -456,6 +439,7 @@ impl Provider {
         self.cancel = cancel;
         self.busy = true;
         self.complete = false;
+        self.settled = false;
         self.rejected = false;
         self.live_keys.clear();
         self.keepers.clear();
@@ -488,6 +472,17 @@ impl Provider {
             return;
         }
         self.retained = cost;
+        // Every preview repeats the whole ranking; only what changed has to be shown again.
+        let unchanged = self.live_keys.contains(&row.key)
+            && self.rows.get(&row.key).is_some_and(|old| {
+                old.complete == row.complete
+                    && old.entry.logical_bytes == row.entry.logical_bytes
+                    && old.group == row.group
+                    && old.keeper == row.keeper
+            });
+        if unchanged {
+            return;
+        }
         self.live_keys.insert(row.key.clone());
         self.rows.insert(row.key.clone(), row.clone());
         self.pending.push_back(JunkEvent::Candidate {
@@ -527,6 +522,74 @@ impl Provider {
             .collect()
     }
 }
+/// What an incomplete scan means for the list, in one sentence for the most telling reason.
+fn incomplete_text(reasons: &[String], locale: Locale) -> String {
+    let has = |names: &[&str]| {
+        reasons
+            .iter()
+            .any(|reason| names.contains(&reason.as_str()))
+    };
+    let (zh, en) = if has(&["retention_limit"]) {
+        (
+            "文件太多，只列出了最大的一部分",
+            "Too many files; only the largest ones are listed",
+        )
+    } else if has(&["read_limit", "deadline"]) {
+        (
+            "比对到上限就停了，可能还有没找到的",
+            "The comparison stopped at its limit; more duplicates may exist",
+        )
+    } else if has(&["traversal_incomplete"]) || reasons.is_empty() {
+        (
+            "有些位置读不了（没有权限，或扫描时有变动），那里的文件没有列出",
+            "Some places could not be read (no permission, or they changed); their files are not listed",
+        )
+    } else {
+        (
+            "有些文件读不了或扫描时有变动，没有比对",
+            "Some files could not be read or changed during the scan, so they were not compared",
+        )
+    };
+    if locale == Locale::ZhCn { zh } else { en }.into()
+}
+/// Opens the file manager at a file. Displayed text never reaches it, only the native path.
+fn show_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        // Explorer reads its own command line, where the quotes belong after the comma. A file
+        // name cannot contain a quote.
+        let mut argument = std::ffi::OsString::from("/select,\"");
+        argument.push(path);
+        argument.push("\"");
+        let mut command = std::process::Command::new("explorer.exe");
+        command.raw_arg(argument);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("/usr/bin/open");
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(path));
+        command
+    };
+    let null = std::process::Stdio::null;
+    let mut child = command
+        .stdin(null())
+        .stdout(null())
+        .stderr(null())
+        .spawn()?;
+    // Only collects the exit status; the page does not depend on the other program.
+    std::thread::Builder::new()
+        .name("sweepx-file-manager".into())
+        .spawn(move || child.wait())
+        .map(drop)
+}
 impl JunkProvider for Provider {
     fn presentation(&self) -> ResultPresentation {
         self.options.presentation()
@@ -541,7 +604,8 @@ impl JunkProvider for Provider {
                     if result.is_ok() {
                         self.remove(&key);
                     } else {
-                        self.complete = false;
+                        // Only this file needs a new look before another try.
+                        self.live_keys.remove(&key);
                     }
                     return Some(JunkEvent::TrashResult {
                         key,
@@ -585,6 +649,8 @@ impl JunkProvider for Provider {
                     *self.preview.lock().unwrap() = None;
                     self.busy = false;
                     self.complete = outcome == JunkOutcome::Complete && !self.rejected;
+                    self.settled =
+                        self.complete || (outcome == JunkOutcome::Partial && !self.rejected);
                     if self.complete {
                         let obsolete: Vec<_> = self
                             .rows
@@ -669,7 +735,7 @@ impl JunkProvider for Provider {
     }
     fn prioritize(&mut self, _key: &str) {}
     fn toggle_keeper(&mut self, key: &str) -> Result<(), String> {
-        if self.busy || !self.complete || self.trash.is_some() || !self.pending.is_empty() {
+        if self.busy || !self.settled || self.trash.is_some() || !self.pending.is_empty() {
             return Err("complete the content analysis and pending updates first".into());
         }
         let row = self.rows.get(key).ok_or("unknown file key")?;
@@ -698,8 +764,30 @@ impl JunkProvider for Provider {
         }
         Ok(())
     }
+    fn file_sizes(&self) -> (u128, u128) {
+        (self.options.minimum_bytes(), self.shown)
+    }
+    fn show_folder(&mut self, key: &str) -> Result<(), String> {
+        let row = self.rows.get(key).ok_or("unknown file key")?;
+        super::trash_command::path_from_live_locator(&row.entry)
+            .ok()
+            .and_then(|path| show_in_file_manager(&path).ok())
+            .ok_or_else(|| "no file manager could be opened".into())
+    }
+    fn trash_keeping(&mut self, keys: &[String], kept: &[String]) -> Result<(), String> {
+        let before = self.keepers.clone();
+        for key in kept {
+            let row = self.rows.get(key).ok_or("unknown file key")?;
+            let group = row.group.clone().ok_or("this file has no other copy")?;
+            self.keepers.insert(group, key.clone());
+        }
+        let result = self.trash(keys);
+        // The worker owns the copies it compares with; only `p` decides what stays marked.
+        self.keepers = before;
+        result
+    }
     fn trash(&mut self, keys: &[String]) -> Result<(), String> {
-        if self.busy || !self.complete || self.trash.is_some() || !self.pending.is_empty() {
+        if self.busy || !self.settled || self.trash.is_some() || !self.pending.is_empty() {
             return Err("complete or refresh the analysis and pending updates first".into());
         }
         let selected = self.selected(keys)?;
@@ -852,12 +940,7 @@ fn preflight(
     let mut validated = BTreeMap::new();
     for group in &report.groups {
         for (index, stamp) in group.live_observations.iter().enumerate() {
-            let row = Row::new(
-                &group.files[index],
-                Some((group, index)),
-                true,
-                Locale::EnUs,
-            );
+            let row = Row::new(&group.files[index], Some((group, index)), true, None);
             validated.insert(row.key, (row.group, stamp));
         }
     }
@@ -886,7 +969,8 @@ pub(crate) fn run(
     sort: ScanSort,
 ) -> ExitCode {
     let locale = context.locale();
-    let provider = match Provider::new(context, ScanRequest { roots, state_dir }, store, options) {
+    let request = ScanRequest { roots, state_dir };
+    let provider = match Provider::new(context, request, store, options, None) {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("{error}");
@@ -902,11 +986,24 @@ pub(crate) fn run(
     }
 }
 
+/// What the large files page collects: enough to filter without scanning again.
+pub(crate) fn browsable_large_files() -> (Options, u128) {
+    const MIB: u128 = 1024 * 1024;
+    let options = LargeFileOptions {
+        minimum_logical_bytes: (10 * MIB).into(),
+        max_files: 5_000,
+        ..Default::default()
+    };
+    (Options::Large(options), 100 * MIB)
+}
+
 /// Runs the same analysis view as one page of the workspace, without recorded scan state.
+/// `shown` is the size threshold the page starts with, by default everything collected.
 pub(crate) fn run_page(
     context: CoreContext,
     roots: Vec<PathBuf>,
     options: Options,
+    shown: Option<u128>,
     unit: HumanSizeUnit,
     sort: ScanSort,
     host: &mut PageHost,
@@ -923,7 +1020,7 @@ pub(crate) fn run_page(
             roots: request.roots.clone(),
             state_dir: None,
         };
-        match Provider::new(context.clone(), request, None, options.clone()) {
+        match Provider::new(context.clone(), request, None, options.clone(), shown) {
             Err(error)
                 if error == WORKER_BUSY
                     && started.elapsed() < Duration::from_secs(5)

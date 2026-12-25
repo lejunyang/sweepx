@@ -47,13 +47,13 @@ fn advice(error: &str, locale: Locale) -> Option<&'static str> {
         ("已取消，没有处理。", "Cancelled before it was processed.")
     } else if has(&["exceeds recycle bin capacity"]) {
         (
-            "太大，回收站放不下，原目录还在。",
-            "Too large for the Recycle Bin; the directory was kept.",
+            "太大，回收站放不下，没有移动。",
+            "Too large for the Recycle Bin; nothing was moved.",
         )
     } else if has(&["different filesystem"]) {
         (
-            "这块盘上没有可用的回收站，原目录还在。",
-            "This volume has no usable Trash; the directory was kept.",
+            "这块盘上没有可用的回收站，没有移动。",
+            "This volume has no usable Trash; nothing was moved.",
         )
     } else if has(&[
         "being used by another process",
@@ -70,10 +70,7 @@ fn advice(error: &str, locale: Locale) -> Option<&'static str> {
         "access is denied",
         "operation not permitted",
     ]) {
-        (
-            "没有权限移动它。",
-            "You do not have permission to move this directory.",
-        )
+        ("没有权限移动它。", "You do not have permission to move it.")
     } else if has(&["protected system, home"]) {
         (
             "这是受保护的系统或用户目录。",

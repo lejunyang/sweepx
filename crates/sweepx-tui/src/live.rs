@@ -35,7 +35,7 @@ use thiserror::Error;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    MAX_PAGE_ROWS, byte_value_label_with_unit, coverage_label, object_type_label,
+    MAX_PAGE_ROWS, byte_value_label_with_unit, coverage_label, key_help, object_type_name,
     output_status_label,
 };
 
@@ -3799,7 +3799,7 @@ pub fn render_live_browser_at_phase(
 ) {
     // The footer grows when a full path is pinned, because a path long enough to need this feature is
     // usually long enough to wrap. Taking the space from the list keeps the layout total unchanged.
-    let footer_height = if model.path_detail_shown() { 6 } else { 3 };
+    let footer_height = if model.path_detail_shown() { 6 } else { 4 };
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -4165,6 +4165,15 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
                         reason: sweepx_model::ReasonCode::NotRevalidated,
                     },
                     _,
+                ) if model.is_virtual_roots() => match model.locale {
+                    Locale::ZhCn => "打开后统计",
+                    Locale::EnUs => "Counted once opened",
+                },
+                (
+                    sweepx_model::EvidenceValue::NotChecked {
+                        reason: sweepx_model::ReasonCode::NotRevalidated,
+                    },
+                    _,
                 ) => match model.locale {
                     Locale::ZhCn => "已从其他路径统计",
                     Locale::EnUs => "Counted at another path",
@@ -4257,14 +4266,14 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
             };
             vec![
                 TableCell::from(name),
-                TableCell::from(object_type_label(row.object_type().clone())),
+                TableCell::from(object_type_name(row.object_type(), model.locale)),
                 TableCell::from(size),
                 TableCell::from(status),
             ]
         } else {
             vec![
                 TableCell::from(name),
-                TableCell::from(object_type_label(row.object_type().clone())),
+                TableCell::from(object_type_name(row.object_type(), model.locale)),
                 TableCell::from(logical),
                 TableCell::from(reclaimable),
                 TableCell::from(children),
@@ -4389,7 +4398,7 @@ fn browser_footer_text(model: &BrowserModel) -> String {
     let help = if model.inspection.is_some() {
         format!("{help} | {} / 32", model.review_paths().count())
     } else {
-        help.to_owned()
+        help
     };
     let detail = if model.inspection.is_some() {
         format!("{help} | {}", inspection_state_label(model))
@@ -4423,11 +4432,11 @@ fn browser_footer_text(model: &BrowserModel) -> String {
             Some(DetailRescanState::Pending { .. }) => scanning_label(model.locale()),
             Some(DetailRescanState::Stale { failure, .. }) => failure.label(),
             _ => match model.locale {
-                Locale::ZhCn => "本次扫描结果 · r 重新扫描",
-                Locale::EnUs => "Scan-time results · r rescan",
+                Locale::ZhCn => "显示的是本次扫描的结果",
+                Locale::EnUs => "Showing the results of this scan",
             },
         };
-        format!("{help} | {state}")
+        format!("{help}\n{state}")
     } else {
         match model.current_detail_rescan_state() {
             Some(DetailRescanState::Stale { revision, failure }) => {
@@ -4541,8 +4550,8 @@ fn status_label(locale: Locale) -> &'static str {
 
 fn read_only_label(locale: Locale) -> &'static str {
     match locale {
-        Locale::ZhCn => "扫描 + 回收站预览",
-        Locale::EnUs => "Scan + Trash preview",
+        Locale::ZhCn => "按键",
+        Locale::EnUs => "Keys",
     }
 }
 
@@ -4553,15 +4562,25 @@ fn inspection_label(locale: Locale) -> &'static str {
     }
 }
 
-fn inspection_help(locale: Locale) -> &'static str {
-    match locale {
-        Locale::ZhCn => {
-            "q 返回列表  ↑/↓ 选择  Enter/→ 进入  Esc/← 上级  Space 标记(≤32)  p 完整路径"
-        }
-        Locale::EnUs => {
-            "q back to results  ↑/↓ select  Enter/→ open  Esc/← parent  Space mark (≤32)  p full path"
-        }
-    }
+fn inspection_help(locale: Locale) -> String {
+    key_help(match locale {
+        Locale::ZhCn => [
+            "↑↓ 移动",
+            "Enter 进入",
+            "Esc 上一层",
+            "空格 标记",
+            "p 完整路径",
+            "q 返回",
+        ],
+        Locale::EnUs => [
+            "↑↓ Move",
+            "Enter Open",
+            "Esc Up",
+            "Space Mark",
+            "p Full path",
+            "q Back",
+        ],
+    })
 }
 
 fn allocated_label(locale: Locale) -> &'static str {
@@ -4571,15 +4590,27 @@ fn allocated_label(locale: Locale) -> &'static str {
     }
 }
 
-fn help_text(locale: Locale) -> &'static str {
-    match locale {
-        Locale::ZhCn => {
-            "↑/↓ 选择  Enter/→ 进入目录  Esc/Backspace/← 返回  p 完整路径  d/Delete 移到回收站  q/Ctrl-C 退出"
-        }
-        Locale::EnUs => {
-            "↑/↓ select  Enter/→ open  Esc/Backspace/← back  p full path  d/Delete move to Trash  q/Ctrl-C quit"
-        }
-    }
+fn help_text(locale: Locale) -> String {
+    key_help(match locale {
+        Locale::ZhCn => [
+            "↑↓ 移动",
+            "Enter 进入",
+            "Esc 上一层",
+            "d 移到回收站",
+            "p 完整路径",
+            "r 重新扫描",
+            "q 退出",
+        ],
+        Locale::EnUs => [
+            "↑↓ Move",
+            "Enter Open",
+            "Esc Up",
+            "d Move to Trash",
+            "p Full path",
+            "r Scan again",
+            "q Quit",
+        ],
+    })
 }
 
 fn name_label(locale: Locale) -> &'static str {
@@ -5106,7 +5137,7 @@ pub(crate) mod tests {
             .map(|cell| cell.symbol())
             .collect();
         assert!(screen.replace(' ', "").contains("文件详情"));
-        assert!(screen.replace(' ', "").contains("q返回列表"));
+        assert!(screen.replace([' ', '\u{a0}'], "").contains("q返回"));
         assert!(
             !screen.contains("scan-live")
                 && !screen.contains("partial")
@@ -5173,7 +5204,7 @@ pub(crate) mod tests {
         assert!(
             screen.contains("On disk") && screen.contains("Files") && screen.contains("31 / 32")
         );
-        assert!(!screen.contains("move to Trash"));
+        assert!(!screen.contains("Trash"));
         let mut unbound = model.nodes[0].entry.clone();
         unbound.native_locator = None;
         assert!(matches!(
@@ -7205,7 +7236,7 @@ pub(crate) mod tests {
         // keybinding change fail here, which says nothing about rescan staleness.
         let footer = browser_footer_text(&model);
         assert!(
-            footer.starts_with(help_text(Locale::EnUs)),
+            footer.starts_with(&help_text(Locale::EnUs)),
             "footer must lead with the help line: {footer}"
         );
         assert!(
@@ -8055,7 +8086,7 @@ pub(crate) mod tests {
         assert!(rendered.contains("file.txt"));
         assert!(rendered.contains("sub"));
         assert!(!rendered.contains("deep.txt"));
-        assert!(rendered.contains("Scan + Trash preview"));
+        assert!(rendered.contains("Keys"));
         assert_eq!(
             events.polls,
             [BROWSER_EVENT_POLL_INTERVAL, BROWSER_EVENT_POLL_INTERVAL]

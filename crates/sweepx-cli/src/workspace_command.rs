@@ -27,19 +27,42 @@ const DUPLICATE_SIZES: [u128; 6] = [
 ];
 const DUPLICATE_DEFAULT_SIZE: usize = 2;
 
+pub(crate) const BROWSE: usize = 0;
+pub(crate) const LARGE_FILES: usize = 2;
+pub(crate) const DUPLICATES: usize = 3;
+
+/// What the command line asked to see.
+pub(crate) struct Start {
+    /// Folders every page is limited to. Empty means the system disk and the known junk places.
+    pub(crate) folders: Vec<PathBuf>,
+    /// The page shown first.
+    pub(crate) page: usize,
+    pub(crate) cache_state_root: Option<PathBuf>,
+}
+
 /// Opens the workspace on an interactive terminal and returns when the user leaves it.
 pub(crate) fn run(
     context: CoreContext,
-    roots: Vec<PathBuf>,
+    start: Start,
     unit: HumanSizeUnit,
     sort: ScanSort,
-    cache_state_root: Option<PathBuf>,
 ) -> ExitCode {
     let locale = context.locale();
+    let Start {
+        folders,
+        page,
+        cache_state_root,
+    } = start;
+    let roots = if folders.is_empty() {
+        crate::default_full_scan_roots()
+    } else {
+        folders.clone()
+    };
     let text = |zh: &str, en: &str| match locale {
         Locale::ZhCn => zh.to_owned(),
         Locale::EnUs => en.to_owned(),
     };
+    let opened = !folders.is_empty();
     let pages = vec![
         WorkspacePage::new(text("浏览", "Browse"), {
             let (context, roots) = (context.clone(), roots.clone());
@@ -47,21 +70,23 @@ pub(crate) fn run(
         }),
         // Known cache locations are few, so their result is usually ready before it is opened.
         WorkspacePage::new(text("垃圾", "Junk"), move |host| {
-            junk_tui::run_page(locale, unit, sort, cache_state_root.clone(), host)
+            let cache = cache_state_root.clone();
+            junk_tui::run_page(folders.clone(), locale, unit, sort, cache, host)
         })
         .in_background(),
         WorkspacePage::new(text("大文件", "Large files"), {
             let (context, roots) = (context.clone(), roots.clone());
             move |host| {
-                let options = file_tui::Options::Large(Default::default());
-                file_tui::run_page(context.clone(), roots.clone(), options, unit, sort, host)
+                let (options, shown) = file_tui::browsable_large_files();
+                let (context, roots) = (context.clone(), roots.clone());
+                file_tui::run_page(context, roots, options, Some(shown), unit, sort, host)
             }
         }),
         WorkspacePage::new(text("重复文件", "Duplicates"), move |host| {
-            duplicates(&context, &roots, unit, sort, host)
+            duplicates(&context, &roots, opened, unit, sort, host)
         }),
     ];
-    match run_workspace(locale, pages) {
+    match run_workspace(locale, pages, page) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("{error}");
@@ -74,14 +99,15 @@ pub(crate) fn run(
 /// to that choice.
 fn duplicates(
     context: &CoreContext,
-    disks: &[PathBuf],
+    roots: &[PathBuf],
+    opened: bool,
     unit: HumanSizeUnit,
     sort: ScanSort,
     host: &mut PageHost,
 ) -> Result<PageExit, String> {
     let locale = context.locale();
     let mut choice = ScopeChoice {
-        folders: scope_folders(locale, disks),
+        folders: scope_folders(locale, roots, opened),
         sizes: DUPLICATE_SIZES.to_vec(),
         size: DUPLICATE_DEFAULT_SIZE,
     };
@@ -105,15 +131,17 @@ fn duplicates(
             max_duration_ms: file_tui::INTERACTIVE_DEADLINE_MS,
             ..Default::default()
         });
-        let exit = file_tui::run_page(context.clone(), choice.roots(), options, unit, sort, host)?;
+        let (context, roots) = (context.clone(), choice.roots());
+        let exit = file_tui::run_page(context, roots, options, None, unit, sort, host)?;
         if exit.code >= 128 {
             return Ok(exit);
         }
     }
 }
 
-/// The home directory and its usual large folders, then whole disks.
-fn scope_folders(locale: Locale, disks: &[PathBuf]) -> Vec<ScopeFolder> {
+/// The home directory and its usual large folders, then the whole disk. Folders that the
+/// command line opened come first and are the ones chosen.
+fn scope_folders(locale: Locale, roots: &[PathBuf], opened: bool) -> Vec<ScopeFolder> {
     let home = crate::user_home_dir().filter(|home| home.is_absolute());
     let mut folders = Vec::new();
     if let Some(home) = &home {
@@ -130,6 +158,12 @@ fn scope_folders(locale: Locale, disks: &[PathBuf]) -> Vec<ScopeFolder> {
             folders.push((names, home.join(folder)));
         }
     }
+    let (chosen, disks) = if opened {
+        (roots, &[][..])
+    } else {
+        (&[][..], roots)
+    };
+    folders.retain(|(_, path)| !chosen.contains(path));
     let mut folders: Vec<_> = folders
         .into_iter()
         // A linked folder cannot be a scan root, so it is not offered either.
@@ -148,6 +182,14 @@ fn scope_folders(locale: Locale, disks: &[PathBuf]) -> Vec<ScopeFolder> {
             chosen: false,
         })
         .collect();
+    if opened {
+        let opened = chosen.iter().map(|path| ScopeFolder {
+            label: String::new(),
+            path: path.clone(),
+            chosen: true,
+        });
+        return opened.chain(folders).collect();
+    }
     if let Some(first) = folders.first_mut() {
         first.chosen = true;
     }

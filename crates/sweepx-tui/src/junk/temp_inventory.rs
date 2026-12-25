@@ -327,17 +327,27 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
         Paragraph::new(detail).block(Block::default().borders(Borders::ALL)),
         chunks[2],
     );
-    let mut help = text(
-        "/ 搜索 · Space 选择 · a 选全部匹配（跨所有页） · d 统一确认清理",
-        "/ Search · Space Select · a Select ALL matches across pages · d Confirm cleanup",
-    )
-    .to_string();
+    let mut keys = vec![
+        text("空格 勾选", "Space Select"),
+        text("a 全选，包括其他页", "a Select all, other pages too"),
+    ];
     if view.page.selected > 0 {
-        help.push_str(text(" · u 清空选中", " · u Clear selection"));
+        keys.push(text("u 清空勾选", "u Clear selection"));
     }
-    help.push_str(text("\n↑↓ 移动 · PgUp/PgDn 翻页 · Enter 查看文件 · r 更新结果 · c 取消清理 · ←/Esc/q 返回", "\n↑↓ Move · PgUp/PgDn Pages · Enter Browse files · r Update results · c Cancel cleanup · ←/Esc/q Back"));
+    keys.extend([
+        text("d 移到回收站", "d Move to Trash"),
+        text("/ 搜名字", "/ Search names"),
+        text("Enter 看里面的文件", "Enter Show files"),
+        text("PgUp/PgDn 翻页", "PgUp/PgDn Pages"),
+        text("r 更新", "r Update"),
+        text("c 停止清理", "c Stop cleaning"),
+        text("q 返回", "q Back"),
+    ]);
+    let help = crate::key_help(keys);
     frame.render_widget(
-        Paragraph::new(help).block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(help)
+            .wrap(Wrap { trim: true })
+            .block(Block::default().borders(Borders::ALL)),
         chunks[3],
     );
     if let Some(preview) = &view.preview {
@@ -890,9 +900,9 @@ mod tests {
             .map(|c| c.symbol())
             .collect::<String>();
         assert!(screen.contains("20000"));
-        let compact = screen.replace(' ', ""); // Ignore padding cells after wide CJK glyphs.
-        assert!(compact.contains("跨所有页"), "{screen}");
-        assert!(compact.contains("u清空选中"), "{screen}");
+        let compact = screen.replace([' ', '\u{a0}'], ""); // Ignore padding cells after wide CJK glyphs.
+        assert!(compact.contains("包括其他页"), "{screen}");
+        assert!(compact.contains("u清空勾选"), "{screen}");
         assert!(!screen.contains("omem") && !screen.contains("omy-"));
         view.page.selected = 0;
         terminal
@@ -905,6 +915,6 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect::<String>();
-        assert!(!screen.replace(' ', "").contains("u清空选中"));
+        assert!(!screen.replace(' ', "").contains("u清空勾选"));
     }
 }

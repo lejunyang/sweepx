@@ -545,7 +545,7 @@ mod tests {
             .map(|c| c.symbol())
             .collect();
         assert!(
-            screen.contains("d Confirm cleanup"),
+            screen.contains("d\u{a0}Move\u{a0}to\u{a0}Trash"),
             "the final confirmation action must fit an ordinary terminal"
         );
         for code in [KeyCode::Char('a'), KeyCode::Char('d')] {

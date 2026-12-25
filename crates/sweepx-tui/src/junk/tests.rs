@@ -949,11 +949,11 @@ fn duplicate_keeper_key_updates_the_row_and_prevents_its_trash_selection() {
         .iter()
         .map(|cell| cell.symbol())
         .collect();
-    assert!(screen.contains("Duplicate content"));
+    assert!(screen.contains("Duplicates"));
 }
 
 #[test]
-fn file_views_require_complete_scope_and_preserve_group_adjacency() {
+fn file_views_require_a_finished_scan_and_preserve_group_adjacency() {
     struct GroupRow {
         row: Arc<dyn JunkRow>,
         group: &'static str,
@@ -990,8 +990,9 @@ fn file_views_require_complete_scope_and_preserve_group_adjacency() {
         ("a", "/a", "digest-1"),
         ("b", "/b", "digest-2"),
         ("z", "/z", "digest-1"),
+        ("y", "/y", "digest-2"),
     ];
-    for (revision, outcome) in [(1, JunkOutcome::Partial), (2, JunkOutcome::Complete)] {
+    for (revision, outcome) in [(1, JunkOutcome::Cancelled), (2, JunkOutcome::Complete)] {
         model.apply(JunkEvent::Started {
             revision,
             keys: None,
@@ -1013,7 +1014,7 @@ fn file_views_require_complete_scope_and_preserve_group_adjacency() {
             replaced: outcome == JunkOutcome::Complete,
         });
         model.reorder();
-        assert_eq!(model.order, ["a", "z", "b"]);
+        assert_eq!(model.order, ["a", "z", "b", "y"]);
         assert_eq!(model.eligible("a"), outcome == JunkOutcome::Complete);
     }
 }

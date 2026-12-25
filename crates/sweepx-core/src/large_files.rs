@@ -225,7 +225,7 @@ pub(super) struct FileAnalysisObserver<'a> {
     completed_roots: usize,
     current_root: Option<PathBuf>,
     sink: Option<&'a mut dyn FileAnalysisSink>,
-    last_preview: Option<Instant>,
+    next_preview: Option<Instant>,
     observed_files: u128,
     root_has_seek_penalty: bool,
 }
@@ -251,7 +251,7 @@ impl<'a> FileAnalysisObserver<'a> {
             completed_roots: 0,
             current_root: None,
             sink,
-            last_preview: None,
+            next_preview: None,
             observed_files: 0,
             root_has_seek_penalty: false,
         })
@@ -319,14 +319,16 @@ impl ClassifiedScanObserver for FileAnalysisObserver<'_> {
         if let Some(sink) = self.sink.as_deref_mut() {
             match &self.collector {
                 FileCollector::Large(collector) => {
-                    if self
-                        .last_preview
-                        .is_none_or(|last| last.elapsed() >= Duration::from_millis(100))
-                    {
+                    let started = Instant::now();
+                    if self.next_preview.is_none_or(|next| started >= next) {
                         let preview = collector.preview();
                         if !preview.files.is_empty() {
-                            self.last_preview = Some(Instant::now());
                             sink.on_large_files(&preview);
+                            // A long ranking takes a while to copy and show. Spacing previews by
+                            // their own cost keeps them a small part of the scan.
+                            self.next_preview = Some(
+                                started + (started.elapsed() * 20).max(Duration::from_millis(100)),
+                            );
                         }
                     }
                 }

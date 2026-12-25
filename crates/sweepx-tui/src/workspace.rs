@@ -737,9 +737,9 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
     termination: &T,
 ) -> Result<u8, BrowserError> {
     workspace.resize(page_area(terminal.size()?));
-    workspace.open(0);
-    for index in 1..workspace.slots.len() {
-        if workspace.slots[index].page.background {
+    workspace.open(workspace.active);
+    for index in 0..workspace.slots.len() {
+        if index != workspace.active && workspace.slots[index].page.background {
             workspace.start(index);
         }
     }
@@ -805,8 +805,13 @@ fn poll<E: BrowserEventSource, T: TerminationFlag>(
 ///
 /// The first page is shown at once. Pages marked [`WorkspacePage::in_background`] start with it,
 /// the others when first opened. Number keys, Tab and Shift-Tab switch pages.
-pub fn run_workspace(locale: Locale, pages: Vec<WorkspacePage>) -> Result<u8, BrowserError> {
+pub fn run_workspace(
+    locale: Locale,
+    pages: Vec<WorkspacePage>,
+    first: usize,
+) -> Result<u8, BrowserError> {
     let mut workspace = Workspace::new(locale, pages)?;
+    workspace.active = first.min(workspace.slots.len() - 1);
     let result = (|| {
         #[cfg(unix)]
         let termination = crate::live::UnixTerminationFlag::install()?;

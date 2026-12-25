@@ -993,6 +993,27 @@ fn object_type_label(object_type: ObjectType) -> &'static str {
     }
 }
 
+/// Name of an object type in a list a person reads.
+fn object_type_name(object_type: &ObjectType, locale: Locale) -> &'static str {
+    let (zh, en) = match object_type {
+        ObjectType::File => ("文件", "File"),
+        ObjectType::Directory => ("目录", "Folder"),
+        ObjectType::Symlink => ("链接", "Link"),
+        ObjectType::ReparsePoint => ("重解析点", "Reparse point"),
+        ObjectType::Other => ("其他", "Other"),
+    };
+    if locale == Locale::ZhCn { zh } else { en }
+}
+
+/// The key line of every page: "key meaning" pairs in one style. A key and its meaning are
+/// never split across lines.
+fn key_help<'a>(keys: impl IntoIterator<Item = &'a str>) -> String {
+    keys.into_iter()
+        .map(|key| key.replace(' ', "\u{a0}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
 fn arithmetic_label(state: ArithmeticState) -> &'static str {
     match state {
         ArithmeticState::Exact => "exact",
