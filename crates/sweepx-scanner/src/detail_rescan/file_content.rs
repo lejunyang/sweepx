@@ -92,7 +92,8 @@ impl<P: PlatformScanner> DetailRescanner<P> {
             scan_root_absolute_path: locator.scan_root_absolute_path.clone(),
             parent_reopen_recipe: locator.parent_reopen_recipe
                 [..locator.parent_reopen_recipe.len() - 1]
-                .to_vec(),
+                .to_vec()
+                .into(),
             entry: parent.clone(),
         };
         let directory_request = DetailRescanRequest {

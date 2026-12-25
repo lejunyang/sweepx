@@ -2690,7 +2690,7 @@ fn locator_parents_are_backed_by_summary(
             entry_is_complete_live(entry)
                 && entry_locator.scan_root == locator.scan_root
                 && entry_locator.scan_root_absolute_path == locator.scan_root_absolute_path
-                && entry_locator.parent_reopen_recipe == locator.parent_reopen_recipe[..index]
+                && entry_locator.parent_reopen_recipe[..] == locator.parent_reopen_recipe[..index]
                 && entry_locator.entry == *component
         })
 }
@@ -4483,7 +4483,8 @@ mod tests {
         target.identity.as_mut().unwrap().parent_id = Some(build_id.clone());
         target.native_basename = native_name("cargo");
         let target_locator = target.native_locator.as_mut().unwrap();
-        target_locator.parent_reopen_recipe = vec![root_component.clone(), build_component.clone()];
+        target_locator.parent_reopen_recipe =
+            vec![root_component.clone(), build_component.clone()].into();
         target_locator.entry.parent_id = Some(build_id);
         target_locator.entry.native_basename = native_name("cargo");
 
@@ -4493,7 +4494,8 @@ mod tests {
             root_component.clone(),
             build_component.clone(),
             target_component,
-        ];
+        ]
+        .into();
         let build_identity = ScanObjectIdentity {
             entry_id: build_component.entry_id.clone(),
             scan_root_id: entry_id_for(1),
@@ -4510,7 +4512,7 @@ mod tests {
             native_locator: Some(NativeLocatorEvidence {
                 scan_root: root_component.clone(),
                 scan_root_absolute_path: Some(native_absolute_root()),
-                parent_reopen_recipe: vec![root_component],
+                parent_reopen_recipe: vec![root_component].into(),
                 entry: build_component,
             }),
             display_path: "/display/build".into(),
@@ -4641,7 +4643,7 @@ mod tests {
         NativeLocatorEvidence {
             scan_root: root_component.clone(),
             scan_root_absolute_path: Some(native_absolute_root()),
-            parent_reopen_recipe,
+            parent_reopen_recipe: parent_reopen_recipe.into(),
             entry: if identity.parent_id.is_none() {
                 root_component
             } else {

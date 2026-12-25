@@ -1873,7 +1873,8 @@ mod tests {
                             .volume_or_mount_identity
                             .clone(),
                         metadata_fingerprint: "fp-root".to_string(),
-                    }],
+                    }]
+                    .into(),
                     entry: NativePathComponent {
                         entry_id: entry_id.clone(),
                         parent_id: Some(root_id.clone()),
