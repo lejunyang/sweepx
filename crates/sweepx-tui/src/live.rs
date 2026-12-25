@@ -35,7 +35,7 @@ use thiserror::Error;
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
-    MAX_PAGE_ROWS, byte_value_label_with_unit, coverage_label, key_help, object_type_name,
+    MAX_PAGE_ROWS, byte_value_label_with_unit, coverage_name, key_help, object_type_name,
     output_status_label,
 };
 
@@ -4057,8 +4057,18 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
         Constraint::Length(16),
         Constraint::Length(28),
     ];
+    let inspecting = model.inspection.is_some();
+    let file_columns = [
+        Constraint::Min(12),
+        Constraint::Length(11),
+        Constraint::Length(13),
+        Constraint::Length(13),
+        Constraint::Length(12),
+    ];
     let columns = if simple {
         &simple_columns[..]
+    } else if inspecting {
+        &file_columns[..]
     } else {
         &BROWSER_COLUMNS[..]
     };
@@ -4069,22 +4079,26 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
             size_label(model.locale()),
             status_label(model.locale()),
         ]
+    } else if inspecting {
+        vec![
+            name_label(model.locale()),
+            type_label(model.locale()),
+            size_label(model.locale()),
+            allocated_label(model.locale()),
+            status_label(model.locale()),
+        ]
     } else {
         vec![
             name_label(model.locale()),
             type_label(model.locale()),
             size_label(model.locale()),
-            if model.inspection.is_some() {
-                allocated_label(model.locale())
-            } else {
-                reclaimable_label(model.locale())
-            },
+            reclaimable_label(model.locale()),
             children_label(model.locale()),
             coverage_header_label(model.locale()),
         ]
     };
     let header = Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD));
-    let name_cells = if simple {
+    let name_cells = if simple || inspecting {
         column_name_cells(area, columns)
     } else {
         name_column_cells(area)
@@ -4124,7 +4138,7 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
         let children = aggregate
             .map(|value| count_value_label(&value.direct_child_count))
             .unwrap_or_else(|| "-".to_string());
-        let coverage = browser_row_coverage_label(row);
+        let coverage = browser_row_coverage_label(row, model.locale);
         let style = if index == model.selected_index() {
             Style::default().add_modifier(Modifier::REVERSED)
         } else {
@@ -4270,6 +4284,14 @@ fn render_browser_rows(frame: &mut Frame<'_>, area: Rect, model: &BrowserModel, 
                 TableCell::from(size),
                 TableCell::from(status),
             ]
+        } else if inspecting {
+            vec![
+                TableCell::from(name),
+                TableCell::from(object_type_name(row.object_type(), model.locale)),
+                TableCell::from(logical),
+                TableCell::from(reclaimable),
+                TableCell::from(coverage),
+            ]
         } else {
             vec![
                 TableCell::from(name),
@@ -4336,17 +4358,18 @@ fn count_value_label(value: &sweepx_model::CountValue) -> String {
     match value {
         sweepx_model::EvidenceValue::Known { value } => value.to_string(),
         sweepx_model::EvidenceValue::LowerBound { value, .. } => format!(">= {value}"),
-        sweepx_model::EvidenceValue::Unknown { .. } => "unknown".to_string(),
-        sweepx_model::EvidenceValue::Unsupported { .. } => "unsupported".to_string(),
-        sweepx_model::EvidenceValue::NotChecked { .. } => "not_checked".to_string(),
+        _ => "—".to_string(),
     }
 }
 
-fn browser_row_coverage_label(row: &BrowserRow) -> String {
+fn browser_row_coverage_label(row: &BrowserRow, locale: Locale) -> &'static str {
     if row.detail_rescan_state().is_stale() {
-        "incomplete/stale".to_string()
+        match locale {
+            Locale::ZhCn => "扫描失败",
+            Locale::EnUs => "Scan failed",
+        }
     } else {
-        coverage_label(&row.effective_coverage().state).to_string()
+        coverage_name(&row.effective_coverage().state, locale)
     }
 }
 

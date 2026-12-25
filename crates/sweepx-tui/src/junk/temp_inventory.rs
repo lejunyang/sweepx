@@ -226,27 +226,30 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
         .split(frame.area());
     let text = |zh, en| view.text(locale, zh, en);
     let header = format!(
-        "{} · {} {} · {} {} · {} {} · {} {}\n{}: {}\n{}",
-        text("本轮扫描目录结果", "Current scan directory results"),
-        text("已发现", "Discovered"),
+        "{} · {} {} · {} {} · {} {}{}\n{}: {}\n{}",
+        text("扫描到的目录", "Scanned directories"),
+        text("共", "All"),
         view.page.discovered,
-        text("匹配（本次清单）", "Snapshot matches"),
+        text("符合搜索", "Matching"),
         view.page.matches,
         text("已选", "Selected"),
         view.page.selected,
-        text("未检查位置", "Unavailable"),
-        view.page.issues,
+        match (view.page.issues, locale) {
+            (0, _) => String::new(),
+            (issues, Locale::ZhCn) => format!(" · {issues} 个位置没检查"),
+            (issues, Locale::EnUs) => format!(" · {issues} places not checked"),
+        },
         text("搜索", "Search"),
         view.query,
         if view.page.enumeration_finished {
             text(
-                "目录枚举完成；容量复用原扫描统计，未知大小也可选择",
-                "Enumeration finished; sizes follow the original scan. Unknown sizes remain selectable",
+                "大小来自这次扫描，显示 — 的还没统计，也可以勾选",
+                "Sizes come from this scan. Those shown as — are not known yet and can still be selected",
             )
         } else {
             text(
-                "正在枚举完整目录清单；完成后可全选全部匹配项",
-                "Enumerating the full directory list; select all matches when enumeration finishes",
+                "正在列出全部目录，列完才能全选",
+                "Listing all directories; select all becomes available when done",
             )
         }
     );
@@ -279,7 +282,7 @@ fn render(frame: &mut Frame<'_>, view: &View, locale: Locale, unit: HumanSizeUni
     .header(Row::new([
         "",
         text("目录", "Directory"),
-        text("逻辑大小", "Logical size"),
+        text("大小", "Size"),
         text("状态", "Status"),
     ]))
     .row_highlight_style(Style::default().bg(Color::DarkGray))

@@ -162,12 +162,6 @@ impl JunkModel {
             && !self.issues.keys().any(|kind| kind.section() == 0)
     }
 
-    pub(super) fn unchecked_kind_count(&self) -> usize {
-        self.issues
-            .keys()
-            .filter(|kind| kind.section() != 2)
-            .count()
-    }
     pub(super) fn has_unchecked_locations(&self) -> bool {
         self.issues.is_empty() || self.issues.keys().any(|kind| kind.section() != 2)
     }
@@ -253,13 +247,12 @@ mod tests {
         let mut model = JunkModel::new(Locale::ZhCn, HumanSizeUnit::Bytes);
         model.record_issue(JunkIssueKind::SkippedEntry, "/app/socket".into());
         model.record_issue(JunkIssueKind::Cache, "cache write refused".into());
-        assert_eq!(model.unchecked_kind_count(), 0);
         assert!(!model.has_unchecked_locations());
         model.record_issue(
             JunkIssueKind::NpmDiscovery,
             "probe_timeout: /tools/npm config get cache: query timed out after 10s".into(),
         );
-        assert_eq!(model.unchecked_kind_count(), 1);
+        assert!(model.has_unchecked_locations());
         assert!(model.discovery_pending());
         let text = model.coverage_details();
         assert!(text.contains("正常排除") && text.contains("应用与工具位置待检查"));
@@ -325,7 +318,6 @@ mod tests {
         );
         assert!(!model.has_unchecked_locations());
         assert!(!model.discovery_pending());
-        assert_eq!(model.unchecked_kind_count(), 0);
         assert!(model.coverage_details().contains("部分工具配置查询不可用"));
     }
 }

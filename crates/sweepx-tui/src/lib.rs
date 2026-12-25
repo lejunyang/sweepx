@@ -1031,6 +1031,15 @@ fn coverage_label(state: &CoverageState) -> &'static str {
     }
 }
 
+/// Coverage as a person reads it. Lost details mean that the listing was cut, not the size.
+fn coverage_name(state: &CoverageState, locale: Locale) -> &'static str {
+    let (zh, en) = match state {
+        CoverageState::Complete | CoverageState::DetailsLost => ("已完成", "Complete"),
+        CoverageState::Incomplete => ("有遗漏", "Incomplete"),
+    };
+    if locale == Locale::ZhCn { zh } else { en }
+}
+
 fn byte_value_label(value: &sweepx_model::ByteValue) -> String {
     byte_value_label_with_unit(value, HumanSizeUnit::Auto)
 }
@@ -1041,9 +1050,10 @@ fn byte_value_label_with_unit(value: &sweepx_model::ByteValue, unit: HumanSizeUn
         sweepx_model::EvidenceValue::LowerBound { value, .. } => {
             format!(">= {}", unit.format(value.0))
         }
-        sweepx_model::EvidenceValue::Unknown { .. } => "unknown".to_string(),
-        sweepx_model::EvidenceValue::Unsupported { .. } => "unsupported".to_string(),
-        sweepx_model::EvidenceValue::NotChecked { .. } => "not_checked".to_string(),
+        // Not zero, and why it is missing does not help to read a list of sizes.
+        sweepx_model::EvidenceValue::Unknown { .. }
+        | sweepx_model::EvidenceValue::Unsupported { .. }
+        | sweepx_model::EvidenceValue::NotChecked { .. } => "—".to_string(),
     }
 }
 

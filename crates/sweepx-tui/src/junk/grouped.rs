@@ -321,15 +321,7 @@ impl JunkModel {
                         None,
                     ),
                     Location::Owners(category) if category == &group.category => {
-                        let label = if group.named_application {
-                            group.owner_label.clone()
-                        } else {
-                            format!(
-                                "{} · {}",
-                                group.owner_label,
-                                self.text("来源目录", "source location")
-                            )
-                        };
+                        let label = group.owner_label.clone();
                         (
                             group.owner.clone(),
                             label,
@@ -872,13 +864,22 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     ])
     .areas(frame.area());
     let mode = match model.scan_mode {
-        "regular" => model.text("常规清理扫描", "Regular cleanup scan"),
-        "deep" => model.text("全盘深度扫描", "Deep disk cleanup scan"),
-        _ => model.text("指定目录扫描", "Selected directory scan"),
+        "regular" => model.text("垃圾（常见缓存位置）", "Junk in the usual cache places"),
+        "deep" => model.text("垃圾（整个系统盘）", "Junk on the whole system disk"),
+        _ => model.text("垃圾（所选目录）", "Junk in the chosen folders"),
     };
     let keys: Vec<_> = model.marked.iter().cloned().collect();
     let selected_size =
         crate::byte_value_label_with_unit(&total(model, &keys, &view.parents), model.unit);
+    let found = match model.locale {
+        Locale::ZhCn => format!("{} 项", model.rows.len()),
+        Locale::EnUs => format!("{} items", model.rows.len()),
+    };
+    let selected = match (keys.len(), model.locale) {
+        (0, _) => String::new(),
+        (count, Locale::ZhCn) => format!(" · 已选 {count} 项，{selected_size}"),
+        (count, Locale::EnUs) => format!(" · {count} selected, {selected_size}"),
+    };
     let breadcrumb = &view.title;
     let mut coverage = model.cleanup_summary();
     if coverage.is_empty() {
@@ -886,7 +887,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     }
     frame.render_widget(
         Paragraph::new(format!(
-            "{mode} · {} · {} {} · {} {} ({selected_size}) · {} {}\n{}\n{} {} · {}",
+            "{mode} · {} · {found}{selected}\n{}\n{}{}",
             if !model.trash_pending.is_empty() {
                 model.text(
                     "清理中（可以继续浏览）",
@@ -900,26 +901,25 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             } else if !model.busy && model.outcome == Some(JunkOutcome::Partial) {
                 if model.discovery_pending() {
                     model.text(
-                        "文件扫描已结束（应用位置待检查）",
-                        "File scan finished; application locations need checking",
+                        "扫描完成，有些应用的位置没查到",
+                        "Finished; some application folders were not found",
                     )
                 } else if model.has_unchecked_locations() {
-                    model.text("扫描完成（有未检查项）", "Finished with omissions")
+                    model.text("扫描完成，有些位置没检查", "Finished; places unchecked")
                 } else {
-                    model.text("扫描完成（有跳过项）", "Finished with exclusions")
+                    model.text("扫描完成，跳过了一些位置", "Finished; places skipped")
                 }
             } else {
                 model.status()
             },
-            model.text("项目", "items"),
-            model.rows.len(),
-            model.text("已选", "selected"),
-            model.marked.len(),
-            model.text("未检查原因", "reasons"),
-            model.unchecked_kind_count(),
             crate::live::sanitize_terminal_text(breadcrumb),
-            model.text("已观察", "observed"),
-            model.progress.map_or_else(|| "—".into(), |v| v.to_string()),
+            match model.progress {
+                Some(seen) if model.busy => match model.locale {
+                    Locale::ZhCn => format!("已看 {seen} 项 · "),
+                    Locale::EnUs => format!("{seen} entries seen · "),
+                },
+                _ => String::new(),
+            },
             crate::live::sanitize_terminal_text(if !model.cleanup_status.is_empty() {
                 &model.cleanup_status
             } else if model.busy {
@@ -965,7 +965,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             } else {
                 crate::byte_value_label_with_unit(&node.bytes, model.unit)
             }),
-            Cell::from(format!("{} / {eligible} / {selected}", node.keys.len())),
+            Cell::from(count_text(model, node.keys.len(), eligible, selected)),
         ])
     });
     let table = Table::new(
@@ -979,9 +979,9 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     )
     .header(Row::new([
         "",
-        model.text("分类 / 应用 / 清理项", "Category / application / item"),
+        model.text("名称", "Name"),
         model.text("大小", "Size"),
-        model.text("项目 / 可选择 / 已选", "Items / selectable / selected"),
+        model.text("数量", "Count"),
     ]))
     .row_highlight_style(Style::default().bg(Color::DarkGray))
     .block(Block::default().borders(Borders::ALL));
@@ -998,17 +998,12 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
                     )
                     .into()
             } else if model.outcome == Some(JunkOutcome::Complete) {
-                model
-                    .text(
-                        "当前检查范围没有匹配的候选",
-                        "No matching candidates in the checked scope",
-                    )
-                    .into()
+                model.text("没有找到垃圾", "No junk found").into()
             } else {
                 model
                     .text(
-                        "有位置未检查，统计不完整",
-                        "Some locations were not checked; accounting is incomplete",
+                        "有些位置没检查，按 e 看是哪些",
+                        "Some places were not checked; press e to see them",
                     )
                     .into()
             }]
@@ -1089,7 +1084,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             crate::byte_value_label_with_unit(&total(model, keys, &view.parents), model.unit);
         let mut text = format!(
             "{} · {} · {size}\n{}\n\n",
-            model.text("清理预览", "Cleanup preview"),
+            model.text("移到回收站", "Move to Trash"),
             keys.len(),
             if model.can_offer_permanent(keys) {
                 model.text(
@@ -1117,7 +1112,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             frame,
             &text,
             view.preview_offset,
-            model.text("清理预览", "Cleanup preview"),
+            model.text("清理前确认", "Confirm the cleanup"),
         );
     } else if let Some((text, offset)) = &model.inspection_text {
         render_overlay(
@@ -1130,6 +1125,33 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             ),
         );
     }
+}
+
+/// How many items a row stands for, and what about them needs to be known before selecting it.
+fn count_text(model: &JunkModel, items: usize, eligible: usize, selected: usize) -> String {
+    if items == 1 {
+        return if eligible == 0 {
+            model.text("只能查看", "view only").into()
+        } else {
+            String::new()
+        };
+    }
+    let mut text = match model.locale {
+        Locale::ZhCn => format!("{items} 项"),
+        Locale::EnUs => format!("{items} items"),
+    };
+    if selected > 0 {
+        text.push_str(&match model.locale {
+            Locale::ZhCn => format!("，已选 {selected}"),
+            Locale::EnUs => format!(", {selected} selected"),
+        });
+    } else if eligible < items {
+        text.push_str(&match model.locale {
+            Locale::ZhCn => format!("，{eligible} 项能清理"),
+            Locale::EnUs => format!(", {eligible} cleanable"),
+        });
+    }
+    text
 }
 
 pub(super) fn render_overlay(frame: &mut Frame<'_>, text: &str, offset: u16, title: &str) {
@@ -1436,7 +1458,7 @@ mod tests {
             .collect::<String>();
         assert!(screen.contains("300 directories"));
         assert!(
-            screen.contains("Enter confirms Trash"),
+            screen.contains("Enter Move to Trash"),
             "confirmation must precede a long path list"
         );
         assert!(provider.refreshed.is_empty());
@@ -2194,7 +2216,7 @@ mod tests {
                 .iter()
                 .map(|cell| cell.symbol())
                 .collect();
-            assert!(screen.contains("Finished with omissions"));
+            assert!(screen.contains("places unchecked"));
             assert!(!screen.contains("Nested candidates counted once"));
             assert!(screen.contains("Projects"));
         }
