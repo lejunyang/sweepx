@@ -123,6 +123,7 @@ impl SavedSizes {
             return (None, None);
         };
         // Before the log is read and the walk begins: a later change then belongs to next time.
+        eprintln!("PROBE root {path:?} {root:?} position {:?}", self.log.position(&path));
         let Some(position) = self.log.position(&path) else {
             return (None, None);
         };
@@ -137,7 +138,10 @@ impl SavedSizes {
             .and_then(|sizes| {
                 let device = root.device.0;
                 let position = sizes.position;
-                let mut changed = self.log.changed_since(&path, device, position, cancel)?;
+                let started = std::time::Instant::now();
+                let changed = self.log.changed_since(&path, device, position, cancel);
+                eprintln!("PROBE changed {:?} in {:?}", changed.as_ref().map(HashSet::len), started.elapsed());
+                let mut changed = changed?;
                 changed.extend(self.touched.iter().cloned());
                 Some(Unchanged::new(sizes, &changed))
             });
@@ -159,11 +163,13 @@ impl SavedSizes {
 
     /// Keeps a completed walk for this session and the next one.
     pub(super) fn finish(&mut self, record: Record) {
+        eprintln!("PROBE finish rows {} usable {} open {:?} volumes {:?}", record.sizes.rows.len(), record.usable, record.open, record.sizes.volumes);
         let Some(sizes) = record.into_sizes() else {
+            eprintln!("PROBE not kept");
             return;
         };
         // Not being able to write only means a full walk next time.
-        let _ = store(&self.directory, &sizes);
+        eprintln!("PROBE stored {:?}", store(&self.directory, &sizes));
         self.touched.clear();
         self.sizes = Some(Arc::new(sizes));
         self.loaded = true;
@@ -398,6 +404,7 @@ pub(super) struct Record {
 impl Record {
     pub(super) fn note(&mut self, size: &DirectorySizeObservation, unchanged: Option<&Unchanged>) {
         if self.usable && self.add(size, unchanged).is_none() {
+            eprintln!("PROBE unusable after {} rows, volumes {:?}: {size:?}", self.sizes.rows.len(), self.sizes.volumes);
             self.usable = false;
             self.sizes.rows = Vec::new();
         }

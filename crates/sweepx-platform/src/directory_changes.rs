@@ -430,8 +430,18 @@ mod tests {
             fs::write(grown.join("file"), vec![b'x'; 10 + round]).unwrap();
             fs::write(emptied.join("file"), b"one").unwrap();
             fs::remove_file(emptied.join("file")).unwrap();
-            let changed = directories_changed_since(&root, device, position, &cancel)
-                .unwrap_or_else(|| panic!("round {round} from {position:?}"));
+            let started = std::time::Instant::now();
+            // On macOS a change reaches the history a moment after the call that made it.
+            let changed = loop {
+                let changed = directories_changed_since(&root, device, position, &cancel)
+                    .unwrap_or_else(|| panic!("round {round} from {position:?}"));
+                let named = changed.contains(&grown_id) && changed.contains(&emptied_id);
+                if named || !cfg!(target_os = "macos") || started.elapsed().as_secs() >= 20 {
+                    break changed;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            };
+            eprintln!("PROBE round {round} named after {:?}, {} changed", started.elapsed(), changed.len());
             assert!(changed.contains(&grown_id), "round {round}");
             assert!(changed.contains(&emptied_id), "round {round}");
             assert!(!changed.contains(&quiet_id), "round {round}");

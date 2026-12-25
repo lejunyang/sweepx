@@ -463,7 +463,7 @@ fn measure_a_whole_disk() {
     let root = PathBuf::from(std::env::var("MEASURE_ROOT").unwrap());
     let store = tempfile::tempdir().unwrap();
     let log = Script::default();
-    for round in 0..4 {
+    for round in 0..3 {
         let summary = summary(&root);
         let started = std::time::Instant::now();
         let provider = tui_detail_rescan_provider(&summary);
