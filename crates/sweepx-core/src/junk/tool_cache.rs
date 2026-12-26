@@ -685,6 +685,41 @@ mod tests {
                 .is_err()
         );
     }
+    #[cfg(windows)]
+    #[test]
+    fn windows_admits_idle_npm_logs_and_names_a_program_that_writes_one() {
+        use std::process::{Command, Stdio};
+        let (_temp, root) = fixture();
+        let logs = log(&root);
+        let (rows, _, _) = scan(&root);
+        let row = rows
+            .iter()
+            .find(|row| row.rule_id == "tool.npm-logs")
+            .unwrap();
+        let source = row.source_entry.as_ref().unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(revalidate_for_trash(&row.rule_id, source, &cancel), Ok(()));
+        let open = fs::File::options()
+            .append(true)
+            .open(logs.join("2026-10-21T01_02_03_004Z-debug-0.log"))
+            .unwrap();
+        let mut writer = Command::new("cmd.exe")
+            .args(["/d", "/c", "sort"])
+            .stdin(Stdio::piped())
+            .stdout(open)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let refused = revalidate_for_trash(&row.rule_id, source, &cancel);
+        drop(writer.stdin.take());
+        writer.wait().unwrap();
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.starts_with("open_installation: in use by ")),
+            "{refused:?}"
+        );
+    }
     #[test]
     fn log_verification_accepts_large_debug_prefixes_rotations_and_complete_timing_metadata() {
         let (_temp, root) = fixture();

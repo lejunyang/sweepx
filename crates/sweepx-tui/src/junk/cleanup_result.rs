@@ -40,7 +40,17 @@ impl CleanupResult {
 
 /// Maps the stable parts of adapter errors to a cause and a next step. The original text is
 /// always shown as well, so an unknown error is never replaced by a guess.
-fn advice(error: &str, locale: Locale) -> Option<&'static str> {
+fn advice(error: &str, locale: Locale) -> Option<String> {
+    if let Some(programs) = programs_in_use(error) {
+        return Some(match locale {
+            Locale::ZhCn => {
+                format!("{programs} 正在使用里面的文件，没有移动。关掉它，按 r 重新检查后再清理。")
+            }
+            Locale::EnUs => format!(
+                "{programs} is using files in it; nothing was moved. Close it, press r to check again, then clean."
+            ),
+        });
+    }
     let error = error.to_lowercase();
     let has = |parts: &[&str]| parts.iter().any(|part| error.contains(part));
     let (zh, en) = if has(&["cancelled"]) {
@@ -59,6 +69,8 @@ fn advice(error: &str, locale: Locale) -> Option<&'static str> {
         "being used by another process",
         "sharing violation",
         "code: 32",
+        "running_installation",
+        "open_installation",
     ]) {
         (
             "正在被其他程序使用。关闭相关程序，按 r 重新检查后再清理。",
@@ -84,7 +96,14 @@ fn advice(error: &str, locale: Locale) -> Option<&'static str> {
     } else {
         return None;
     };
-    Some(if locale == Locale::ZhCn { zh } else { en })
+    Some(if locale == Locale::ZhCn { zh } else { en }.to_owned())
+}
+
+/// Programs an adapter named with `in use by a.exe, b.exe`, up to the original error after it.
+fn programs_in_use(error: &str) -> Option<&str> {
+    let (_, rest) = error.split_once("in use by ")?;
+    let programs = rest.split_once(": ").map_or(rest, |(programs, _)| programs);
+    (!programs.trim().is_empty()).then(|| programs.trim())
 }
 
 impl JunkModel {
@@ -198,6 +217,15 @@ mod tests {
             ),
             ("Os { code: 32, kind: Uncategorized }", "其他程序"),
             ("cancelled before cleanup", "已取消"),
+            ("open_installation", "其他程序"),
+            (
+                "in use by chrome.exe, msedge.exe: The operation was aborted",
+                "chrome.exe, msedge.exe 正在使用",
+            ),
+            (
+                "running_installation: in use by node.exe",
+                "node.exe 正在使用",
+            ),
         ] {
             assert!(
                 advice(error, Locale::ZhCn).unwrap().contains(expected),

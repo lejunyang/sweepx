@@ -214,6 +214,16 @@ pub(crate) fn trash_observed_file(
     candidate.submit().map_err(|error| error.to_string())
 }
 
+/// Moves one file of a package store, unless a process holds exactly this file open.
+pub(crate) fn trash_store_file(
+    entry: &ScannedEntry,
+    cancel: &sweepx_core::CancellationToken,
+) -> Result<(), String> {
+    let path = path_from_live_locator(entry).map_err(|error| error.to_string())?;
+    sweepx_core::tools::scoped_activity::check_object(&path)?;
+    trash_observed_file(entry, None, None, cancel)
+}
+
 /// One candidate in a bulk junk-to-Trash plan.
 pub(crate) struct BulkTrashItem<'a> {
     /// Display path, shown in the plan only.
@@ -572,7 +582,7 @@ impl TrashCandidate {
     pub(crate) fn submit(self) -> Result<(), TrashError> {
         self.submit_with(|path| {
             move_to_system_trash(path).map_err(|error| TrashError::Backend {
-                detail: error.to_string(),
+                detail: with_programs_using(path, error.to_string()),
                 cross_filesystem_linux: linux_cross_filesystem_trash(path),
             })
         })
@@ -599,6 +609,18 @@ impl TrashCandidate {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             _ => Err(TrashError::OutcomeUnknown),
         }
+    }
+}
+
+/// Windows refuses to move a folder while anything inside is open, and only says that the
+/// operation was aborted. Naming the programs tells the user what to close.
+fn with_programs_using(path: &Path, detail: String) -> String {
+    if progress::cancelled() {
+        return detail;
+    }
+    match sweepx_core::tools::scoped_activity::programs_using(path) {
+        programs if programs.is_empty() => detail,
+        programs => format!("in use by {}: {detail}", programs.join(", ")),
     }
 }
 

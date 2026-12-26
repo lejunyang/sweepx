@@ -42,6 +42,7 @@ sweepx-scanner = { version = "0.0.1", path = "../sweepx-scanner", default-featur
 sweepx-scanner = { version = "0.0.1", path = "../sweepx-scanner", default-features = false, features = ["platform-macos"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+sweepx-platform = { version = "0.0.1", path = "../sweepx-platform", features = ["backend-windows"] }
 sweepx-scanner = { version = "0.0.1", path = "../sweepx-scanner", default-features = false, features = ["platform-windows"] }
 windows-sys = { version = "0.61.2", features = [
     "Wdk_Foundation",

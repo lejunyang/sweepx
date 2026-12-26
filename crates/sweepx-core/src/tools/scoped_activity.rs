@@ -7,13 +7,80 @@ use std::path::Path;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::time::Duration;
 
-/// Refuses known process references or unavailable host observations. Supported on macOS/Linux
-/// for the current user's processes; callers must revalidate files and perform recoverable actions.
-/// Checks are not a cross-user audit or a guarantee against a concurrent process launch.
+#[cfg(windows)]
+mod windows;
+
+/// Refuses known process references or unavailable host observations. Covers the current user's
+/// processes on macOS/Linux and those of the current logon session on Windows; callers must
+/// revalidate files and perform recoverable actions. Checks are not a cross-user audit or a
+/// guarantee against a concurrent process launch.
 pub fn check_scopes(scopes: &[&Path], cancel: &CancellationToken) -> Result<(), String> {
     if scopes.is_empty() || scopes.len() > 1024 {
         return Err("activity_scope_limit".into());
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        check_unix(scopes, cancel)
+    }
+    #[cfg(windows)]
+    {
+        windows::check(scopes, usize::MAX, cancel)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = cancel;
+        Err("activity_host_unsupported".into())
+    }
+}
+
+/// The same refusal for a store whose files are moved one at a time.
+///
+/// Windows can only be asked about one object at a time, and a store holds far more files than
+/// can be asked again for every move. There this looks at the store's own top levels, and
+/// [`check_object`] asks about each file right before it moves.
+pub fn check_store(root: &Path, cancel: &CancellationToken) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::check(&[root], 2, cancel)
+    }
+    #[cfg(not(windows))]
+    {
+        check_scopes(&[root], cancel)
+    }
+}
+
+/// Refuses one object of a store that a process holds open. macOS and Linux list every open file
+/// at once in [`check_store`] and have nothing left to ask here.
+pub fn check_object(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::check_object(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+/// Names of the programs that keep something below `path` open, for an error message after a
+/// move failed. Best effort within a few seconds; empty when nothing was found or on systems
+/// where an open file does not prevent the move.
+pub fn programs_using(path: &Path) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        windows::programs_using(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Vec::new()
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_unix(scopes: &[&Path], cancel: &CancellationToken) -> Result<(), String> {
+    use std::process::Command;
     let strings: Vec<_> = scopes
         .iter()
         .map(|p| {
@@ -22,49 +89,39 @@ pub fn check_scopes(scopes: &[&Path], cancel: &CancellationToken) -> Result<(), 
                 .ok_or("activity_path_unavailable")
         })
         .collect::<Result<_, _>>()?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::process::Command;
-        // SAFETY: getuid reads the calling process's identity and has no preconditions.
-        let uid = unsafe { libc::getuid() }.to_string();
-        let mut runner = ProbeRunner::new(
-            ProbeLimits {
-                total_timeout: Duration::from_secs(15),
-                probe_timeout: Duration::from_secs(7),
-                max_processes: 2,
-                max_stdout_bytes: 8 * 1024 * 1024,
-            },
-            cancel.clone(),
-        );
-        let output = runner
-            .run(Command::new("/bin/ps").args(["-u", &uid, "-o", "pid=,command="]))
-            .map_err(|e| format!("activity_unavailable: {e}"))?;
-        if !output.status.success() {
-            return Err("activity_process_list_failed".into());
-        }
-        let text =
-            std::str::from_utf8(&output.stdout).map_err(|_| "activity_encoding_unavailable")?;
-        check_commands(text, &strings, std::process::id())?;
-        #[cfg(target_os = "macos")]
-        let lsof = "/usr/sbin/lsof";
-        #[cfg(target_os = "linux")]
-        let lsof = "/usr/bin/lsof";
-        let output = runner
-            .run(Command::new(lsof).args(["-nP", "-a", "-u", &uid, "-F", "pn"]))
-            .map_err(|e| format!("activity_unavailable: {e}"))?;
-        if !output.status.success() {
-            return Err("activity_open_file_list_failed".into());
-        }
-        let text =
-            std::str::from_utf8(&output.stdout).map_err(|_| "activity_encoding_unavailable")?;
-        check_open_files(text, &strings, std::process::id())
+    // SAFETY: getuid reads the calling process's identity and has no preconditions.
+    let uid = unsafe { libc::getuid() }.to_string();
+    let mut runner = ProbeRunner::new(
+        ProbeLimits {
+            total_timeout: Duration::from_secs(15),
+            probe_timeout: Duration::from_secs(7),
+            max_processes: 2,
+            max_stdout_bytes: 8 * 1024 * 1024,
+        },
+        cancel.clone(),
+    );
+    let output = runner
+        .run(Command::new("/bin/ps").args(["-u", &uid, "-o", "pid=,command="]))
+        .map_err(|e| format!("activity_unavailable: {e}"))?;
+    if !output.status.success() {
+        return Err("activity_process_list_failed".into());
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (strings, cancel);
-        Err("activity_host_unsupported".into())
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| "activity_encoding_unavailable")?;
+    check_commands(text, &strings, std::process::id())?;
+    #[cfg(target_os = "macos")]
+    let lsof = "/usr/sbin/lsof";
+    #[cfg(target_os = "linux")]
+    let lsof = "/usr/bin/lsof";
+    let output = runner
+        .run(Command::new(lsof).args(["-nP", "-a", "-u", &uid, "-F", "pn"]))
+        .map_err(|e| format!("activity_unavailable: {e}"))?;
+    if !output.status.success() {
+        return Err("activity_open_file_list_failed".into());
     }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| "activity_encoding_unavailable")?;
+    check_open_files(text, &strings, std::process::id())
 }
+
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn reference(text: &str, scope: &str) -> bool {
     text.match_indices(scope).any(|(i, _)| {

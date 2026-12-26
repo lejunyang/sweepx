@@ -129,9 +129,10 @@ most 16,384 visible rows and 64 MiB of presentation data. `Enter` opens a bounde
 reference/size detail view; truncated text is labelled, while JSON keeps the full bounded
 inventory. Cancellation and unexpected worker exit have explicit terminal states.
 
-Cache/model execution currently requires the macOS/Linux current-user process/open-file
-activity guard; Windows has no equivalent guard and refuses execution. Read-only native
-inventories remain available. Runtime verification on macOS does not establish Linux/Windows runtime behavior. Cross-target
+Cache/model execution requires the current-user process/open-file activity guard. macOS/Linux
+list processes and open files once per check. Windows has no unprivileged list of open files, so
+it compares process command lines and asks each object which processes hold it open; a store is
+too large for that, so each store file is asked immediately before it moves. Runtime verification on macOS does not establish Linux/Windows runtime behavior. Cross-target
 lint checks the corresponding native branches; tool-specific schemas and fixture behavior
 are tested independently of the machine's real user data.
 

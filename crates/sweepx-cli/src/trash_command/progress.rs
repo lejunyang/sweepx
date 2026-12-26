@@ -61,7 +61,6 @@ pub(crate) fn system_work(
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn cancelled() -> bool {
     CURRENT.with(|slot| {
         slot.borrow()
