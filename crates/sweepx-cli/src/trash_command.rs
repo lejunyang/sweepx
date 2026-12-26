@@ -914,7 +914,7 @@ pub(crate) fn confirm(path: &Path, locale: Locale) -> bool {
 /// This supplies a lossless observation path, not permission to mutate without native revalidation.
 pub(crate) fn path_from_live_locator(entry: &ScannedEntry) -> Result<PathBuf, TrashError> {
     let locator = entry
-        .executable_native_locator()
+        .openable_native_locator()
         .map_err(|_| TrashError::MissingLiveIdentity)?
         .ok_or(TrashError::MissingLiveIdentity)?;
     let root = locator

@@ -590,3 +590,33 @@ fn an_unreadable_directory_elsewhere_leaves_found_files_cleanable() {
     }
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+#[test]
+#[ignore = "moves a fixture to the system Trash"]
+fn a_listed_large_file_reaches_the_system_trash() {
+    let _guard = TEST_SESSION.lock().unwrap();
+    // The Trash of a memory filesystem is of no interest here.
+    let fixture = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let path = root.join("large");
+    fs::write(&path, vec![7; 4096]).unwrap();
+    let options = LargeFileOptions {
+        minimum_logical_bytes: 10.into(),
+        ..Default::default()
+    };
+    let mut provider = provider(root, Options::Large(options));
+    finish(&mut provider);
+    while provider.poll().is_some() {}
+    let key = provider.rows.keys().next().unwrap().clone();
+    provider.trash(&[key]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let error = loop {
+        assert!(Instant::now() < deadline, "the Trash never answered");
+        if let Some(JunkEvent::TrashResult { error, .. }) = provider.poll() {
+            break error;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(error, None);
+    assert!(!path.exists());
+}

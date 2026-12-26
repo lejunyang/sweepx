@@ -441,14 +441,22 @@ fn the_system_log_finds_real_changes_between_runs() {
         Session { provider, summary }
     };
     assert_eq!(session().total(), 103);
-    let detail = session().walk();
-    assert!(
-        matches!(
+    // macOS can record the creation of the fixture only after the first run looked at the log.
+    let started = std::time::Instant::now();
+    let detail = loop {
+        let detail = session().walk();
+        if matches!(
             detail.aggregate.coverage.provenance,
             sweepx_model::FieldProvenance::DerivedFromCurrent { .. }
-        ),
-        "the second run has to start from the stored sizes"
-    );
+        ) {
+            break detail;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a later run has to start from the stored sizes"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    };
     assert_eq!(bytes(&detail.aggregate.apparent_logical_bytes), 103);
     fixture.write("busy/new/d", 4000);
     fs::rename(fixture.root.join("busy/c"), fixture.root.join("quiet/c")).unwrap();
