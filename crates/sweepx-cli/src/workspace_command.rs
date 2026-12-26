@@ -90,7 +90,7 @@ pub(crate) fn run(
             duplicates(&context, &roots, opened, unit, sort, host)
         }),
     ];
-    match run_workspace(locale, pages, page) {
+    match run_workspace(locale, unit, pages, page) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("{error}");

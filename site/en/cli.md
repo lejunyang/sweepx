@@ -74,6 +74,8 @@ Without a subcommand, a terminal shows one screen with four pages:
 
 Folders after `sweepx` limit all four pages to them: Browse opens the folder at once (or lists several to choose from), Junk looks for project build output and dependencies inside, Large files searches only there, and Duplicates starts with them chosen. A word that is neither a folder nor a command is refused with the reason and exit code 2. Write a folder named like a command as `./scan`.
 
+While another page has a selection, a line below the page bar shows how much each page has selected. `C` on any page lists the selections of Junk, Large files and Duplicates in one confirmation; `Enter` moves all of them to Trash, `Esc` moves nothing and keeps the selections. Each page still makes its own checks, and pages clean one after another in their order: files inside a directory that goes first are not counted twice, and duplicates come last. If the copy to keep lies in a directory that is cleaned, another copy stays instead; without one, that page is left out. A page that is still scanning or cannot be cleaned is named with the reason and does not hold up the others. Browse has no selection and still moves one item at a time.
+
 `Tab` and `Shift+Tab` cycle through the pages. Switching keeps results, cursor, filters and selection, and background scans go on. The top line shows what each page found and whether it is still scanning. Digits are text while a search or a typed confirmation is being entered.
 
 On the duplicates page Space chooses folders, `a` takes another path and `←/→` changes the size. `q` in the results returns to this choice for another scope.
