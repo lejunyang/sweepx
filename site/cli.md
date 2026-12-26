@@ -182,7 +182,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 ```
 
-目前有发布基础设施不代表已经发布稳定版本；安装前应核对 GitHub Release。
+目前只发布过 v0.0.1，它没有[统一界面](#统一界面)，也没有 `rm`。要用本页写的内容，请按[介绍](/guide/introduction#安装)从源码安装。
 
 普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；GitHub Pages 在 `main` 更新时独立部署。只有 HEAD commit message 含字面量 `[publish]` 时，二进制与 crates.io 发布任务才运行。GitHub Release 和 Pages 不需要额外 token；crates.io 通过 Trusted Publishing 发布，任务在受保护的 `crates-io` environment 中运行。
 
@@ -244,6 +244,10 @@ Windows 普通清理及深扫会在同一轮遍历中记录 Temp 的全部普通
 宽目录中延后处理的批次沿用首次枚举时的额度，不会重复计费。达到目录累计条数或字节上限时，扫描保留已观察结果并报告 `resource_limit` 和不完整覆盖。
 
 `Enter` 展开分类、来源及嵌套候选，`Esc/Backspace` 返回；`Space` 选择组或候选，`a` 选择当前层，`u` 清空选中（提示仅在有选择时显示）。普通列表和搜索结果使用相同选择与整批确认，原生目录每批最多 4,096 项；其他入口保留各自限制，不静默截断。父项与子项不会同时进入清理计划；从已选父目录取消某个子项时，仅保留其他已识别、符合条件的子候选，未分类的剩余文件不会生成清理目标。`d/Delete` 先展示路径清单和逻辑大小，`↑↓/PgUp/PgDn` 滚动，`Enter` 确认移入回收站；刷新或候选更新使旧预览失效。执行仍逐项复验原生身份。项目所有权/活动未核验及仅报告限制保持不变。
+
+`junk --details ROOT` 可查看嵌套规则：Rust 增量缓存、依赖与测试产物、构建脚本输出、编译指纹、示例程序及常规 `--target` 构建分组；Python `.venv`/`venv` 和 Vite `.vite/deps` 另外核验当前、有界的格式签名。Rust 子项要求普通 `.cargo-lock`、原生 debug/release 父目录和常规 target 祖先链；目标分组还需编译器信息与 cache-tag 文件。不解析自定义 profile/build 路径。这些规则均只报告，恢复所需输入、夹杂的个人文件和进程活动仍未验证。TUI 显示中文/英文类别，并保留只读目录细分。JSON 增加 `entryId`、`parentCandidateEntryId`、`detailsIncluded`、`topLevelCandidateCount`、`sizeSummaryScope`；ID 只用于本次扫描的分组，不授权操作。子项字节已包含在上层目录中，汇总只计不重叠的上层候选；文件大小与占用空间都不证明实际可释放空间。`--details` 与清理选项冲突。
+
+`junk --tui` 可按 `Enter` 查看当前目录候选的只读细分，继续进入子目录及文件，分别查看大小与占用空间。`Space` 记录最多 32 个待核验路径，`p` 查看完整路径，`q` 返回候选；退出后打印最近一次细分清单。清单不授权删除，大小不建立垃圾分类，细分内 `d/Delete` 不执行回收。详情复用后台身份绑定扫描与原有边界、取消及额度。参见 [CLI/TUI 架构](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cli-tui-and-plugins.md)。
 
 `i` 打开只读文件详情，叶项目也可按 `Enter` 打开；扫描中和本轮部分结果仍可查看。`q` 返回列表。选择需要重新检查的可清理项时，会先单独检查，通过后自动选中；不支持直接清理或检查失败时显示原因。`e` 按原因查看未检查或已跳过的位置，包括权限、npm/应用位置发现、目录容量和特殊文件；每类保留最多 3 个位置/错误示例，符号链接的正常跳过不会淹没错误。完成状态区分“有未检查项”和“有跳过项”。无 TUI 的 human 输出默认汇总到分类与来源，`--details` 展示路径、规则和依据；JSON 增加的 `npmDiscovery.detail` 保留首个发现错误的位置与原因。
 

@@ -10,68 +10,37 @@ hero:
     alt: SweepX
   actions:
     - theme: brand
-      text: Get Oriented
+      text: Get started
       link: /en/guide/introduction
     - theme: alt
-      text: Run a Read-only Scan
+      text: Command line
       link: /en/cli
     - theme: alt
       text: 中文
       link: /
 
 features:
-  - title: Runnable, but read-only
-    details: Linux, macOS, and Windows now have degraded development-grade read-only scanners exposed through the same `sweepx scan` / `scan --tui` entry points. macOS traversal is handle-bound and Windows traversal is handle-relative.
-  - title: Evidence never becomes authority
-    details: A scan report records what was there at the time and is never grounds for deletion. Every cleanup checks the files as they are now.
-  - title: Recoverable cleanup previews
-    details: CLI/TUI support explicitly confirmed, live-revalidated single-item Trash. Linux also has full-digest-confirmed, per-item-revalidated off-filesystem quarantine for arbitrary-name stale direct children of /tmp. A failed move to the Trash never turns into permanent deletion.
+  - title: One screen, four pages
+    details: Browse folder sizes, find junk, find large files and find duplicates; switch with the number keys. For Windows, macOS and Linux, in Chinese and English.
+  - title: Fast to open again
+    details: On NTFS volumes and macOS the folder sizes are kept, and opening again only recounts folders that changed. It needs no administrator rights and leaves nothing running in the background.
+  - title: Moves to the Trash by default
+    details: Cleaning lists the contents first and you confirm. If moving to the Trash fails it stops and says why; it never deletes instead.
   - title: Deleting for good asks separately
-    details: "`sweepx rm --permanent` lists what would go and acts only after you type DELETE. No option skips the question, and scripts cannot use it."
+    details: Only four things can be deleted for good, namely caches that rebuild themselves, paths you name, what was just moved to the Trash, and folders on Windows for which you also type DELETE. Scripts cannot do it.
 ---
 
-> [!CAUTION]
-> `rm --permanent` deletes named files and folders for good on all three systems: it checks every path and lists the sizes, an ordinary user types `DELETE` in a terminal, and exactly the same object is then removed from the inside out without following links or crossing volumes. No option skips the question. A Trash failure never turns into permanent deletion, and permanent deletion is not secure erasure.
-
-## What works now
-
-`junk --details ROOT` includes nested artifact rows: Rust incremental caches, dependencies/tests, build-script output, fingerprints, examples and conventional `--target` groups; Python `.venv`/`venv` and Vite `.vite/deps` have current bounded format observations. Rust profile rules require an ordinary `.cargo-lock`, the native debug/release parent and conventional target lineage; target groups also need compiler-info and cache-tag markers. Custom profiles/build paths are not resolved. These rules remain report-only: environment recovery inputs, personal files and process activity are unverified. TUI shows localized category labels and retains read-only directory inspection. JSON adds `entryId`, `parentCandidateEntryId`, `detailsIncluded`, `topLevelCandidateCount` and `sizeSummaryScope`; IDs only group this scan, never authorize actions. Nested byte values are included in their parent, so summaries count non-overlapping outer candidates only. Allocation/logical evidence does not establish uniquely reclaimable space. `--details` conflicts with cleanup flags.
-
-In `junk --tui`, press `Enter` on a current directory candidate to inspect its read-only breakdown, then enter subdirectories and view files. Size and on-disk space are shown separately. `Space` records up to 32 paths for review, `p` shows the full path, and `q` returns to candidates; the latest breakdown's list is printed on exit. This list does not authorize deletion or classify children as junk, and `d/Delete` cannot execute Trash inside the breakdown. Details reuse the existing background identity-bound scanner, boundaries, cancellation and resource limits. See the [CLI/TUI architecture](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cli-tui-and-plugins.md).
-
-| Capability | Current state |
-|---|---|
-| Linux directory scan | development-grade, read-only, degraded |
-| macOS directory scan | development-grade, read-only, handle-bound degraded |
-| Windows directory scan | development-grade, read-only, handle-relative degraded |
-| CLI/TUI | one `sweepx` entry point; without a subcommand it opens a four-page workspace for browsing, junk, large files and duplicates; subcommands print a terminal table by default; `scan --tui` enters first and scans progressively, retaining bounded current-level rows while a single-flight 30 s background pass aggregates recursive sizes |
-| Cleaning | moves to the system Trash by default; `rm --permanent` and direct deletion that is confirmed separately on the screens cannot be undone; Linux also has a `/tmp` quarantine |
-
-The CLI and TUI auto-detect `zh-CN` / `en-US` and accept an explicit `--locale` override. `scan` writes machine output as JSON; `scan --format ndjson` is refused before scanning. A scan prints its result and keeps no record of it.
-Release automation builds five target archives, checksums, installers, and this GitHub Pages site. The v0.0.1 development release is published; no stable release has been published yet.
-
-
-Tool cache roots, browser and known-cache discovery in `junk --system` shares a bounded invocation layout snapshot with classification. Version expansion and shard checks consume the shared budget; classification does not enumerate or resolve paths per candidate. Permission, observation or resource failures set `layoutDiscovery.complete` to false with an `incompleteReason`, report partial and return exit code 4. Confirmed results remain visible; an empty list does not prove there is no junk. The native deadline is cooperative between calls and cannot interrupt blocking OS access. Non-interactive cleanup/Trash requests are rejected before discovery.
-
-Git queries only enrich existing project-rule candidates; they neither discover junk by themselves nor authorize deletion.
+> [!WARNING]
+> This is a development version that has not been used on enough computers yet. Read the confirmation before you clean.
 
 ## Read by question
 
 | What you want to know | Page |
 |---|---|
-| What is actually implemented | [Introduction](/en/guide/introduction) |
-| How to run current commands | [CLI and guarded cleanup previews](/en/cli) |
-| Why imported reports cannot execute | [Safety model](/en/safety) |
+| How to install and use it | [Introduction](/en/guide/introduction) |
+| All commands, keys and output formats | [CLI and TUI](/en/cli) |
+| What is checked before and after cleaning | [Safety model](/en/safety) |
 | How junk is recognized and grouped | [Junk discovery](/en/cli#junk-discovery) |
 | What an Agent may do | [Agent boundaries](/en/agents) |
 | How the crates are layered | [Architecture](/en/architecture) |
-| Where P3 ends and future mutation begins | [Roadmap](/en/roadmap) |
-
-## One-sentence status
-
-SweepX is now a **runnable development preview**: scanning, browsing and cleaning work. General `plan`, `approve` and `execute` remain future work.
-
-
-Project junk can be selected in `junk --tui` and moved to Trash after a confirmation that lists each size. Directories holding Git-tracked files or a nested repository cannot be selected. Exclusive ownership and inactivity are still unverified, so `junk --trash` refuses project junk. Names, risk tiers, formats and Git ignore do not substitute for that proof; generic build-output rules explicitly allow reporting only.
-
-`pnpm-store` / `osdk-cache` inspect individual package versions, model aliases and download caches. pnpm shows links, observed projects and project logical totals while preserving shared content; single links and scope-limited absence do not prove global disuse. OSDK downloads use Trash; models use a separate manager operation. [Commands and boundaries](cli.md#pnpm-store--osdk-cache).
+| What may come later | [Roadmap](/en/roadmap) |
