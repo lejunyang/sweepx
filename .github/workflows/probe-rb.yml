@@ -15,7 +15,7 @@ jobs:
         run: cargo test --locked -p sweepx-platform --features backend-windows activity -- --test-threads 1 --nocapture
       - name: Core
         if: always()
-        run: cargo test --locked -p sweepx-core --lib tools:: -- --test-threads 1 --nocapture
+        run: cargo test --locked -p sweepx-core --lib tools -- --test-threads 1 --nocapture
       - name: Recycle Bin
         if: always()
         run: cargo test --locked -p sweepx-cli --test recycle_bin -- --ignored --test-threads 1 --nocapture
