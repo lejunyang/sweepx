@@ -711,6 +711,11 @@ pub(crate) enum TrashError {
         detail: String,
         cross_filesystem_linux: bool,
     },
+    /// Removing at once stopped partway. What was removed is gone.
+    Removal {
+        removed: u64,
+        detail: String,
+    },
     OutcomeUnknown,
 }
 
@@ -750,6 +755,10 @@ impl std::fmt::Display for TrashError {
             Self::Backend { detail, .. } => {
                 write!(formatter, "operating-system Trash rejected the item: {detail}")
             }
+            Self::Removal { removed, detail } => write!(
+                formatter,
+                "direct deletion stopped after {removed} objects: {detail}"
+            ),
             Self::OutcomeUnknown => formatter.write_str(
                 "Trash returned success but the source path still exists; inspect the Trash before retrying",
             ),

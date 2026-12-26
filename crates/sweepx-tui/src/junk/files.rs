@@ -1466,10 +1466,12 @@ mod tests {
         assert_eq!(provider.trashed[0].0.len(), 2);
         // A file that failed to move needs a new scan; the others do not.
         model.apply(JunkEvent::TrashResult {
+            removed: None,
             key: "/a".into(),
             error: Some("denied".into()),
         });
         model.apply(JunkEvent::TrashResult {
+            removed: None,
             key: "/b".into(),
             error: None,
         });
@@ -1533,7 +1535,11 @@ mod tests {
 
         // Removing the copies leaves ordinary files that are no longer duplicates.
         for key in cleaned.clone() {
-            model.apply(JunkEvent::TrashResult { key, error: None });
+            model.apply(JunkEvent::TrashResult {
+                key,
+                error: None,
+                removed: None,
+            });
         }
         model.reorder();
         assert!(model.order.is_empty());
