@@ -76,42 +76,60 @@ impl PlatformJunkEvidence {
     pub fn precompute_with_cancel(rules: &[PlatformJunkRule], cancel: CancellationToken) -> Self {
         let mut reported = BTreeMap::new();
         let mut query_failures = BTreeMap::new();
-        let mut queries = BTreeMap::new();
-        // Each family owns its budget: a slow Python/OSDK query cannot exhaust npm's inventory.
-        // Discovery is memoized within this invocation, never reused as configuration authority.
-        for rule in rules
+        let tools: BTreeMap<_, _> = rules
             .iter()
             .filter(|rule| rule.root_kind != "npm_reported_cache")
-        {
-            if let Some(tool) = tool_reported_root_for(&rule.root_kind) {
-                let (root, failure) = queries
-                    .entry((tool.program, tool.arguments))
-                    .or_insert_with(|| {
-                        let mut runner = ProbeRunner::for_discovery(cancel.clone());
+            .filter_map(|rule| tool_reported_root_for(&rule.root_kind))
+            .map(|tool| ((tool.program, tool.arguments), tool))
+            .collect();
+        let asks_npm = rules.iter().any(|rule| {
+            matches!(
+                rule.root_kind.as_str(),
+                "npm_reported_cache" | "npm_logs" | "npm_npx" | "npm_other"
+            )
+        });
+        // Nearly all of this time is spent waiting for the tools to start, so all are asked at
+        // once. Each owns its budget: a slow Python/OSDK query cannot exhaust npm's inventory.
+        // Discovery is memoized within this invocation, never reused as configuration authority.
+        let (queries, npm_discovery) = std::thread::scope(|scope| {
+            let asked: Vec<_> = tools
+                .iter()
+                .map(|(key, tool)| {
+                    let mut runner = ProbeRunner::for_discovery(cancel.clone());
+                    let ask = move || {
                         let mut failure = None;
                         let root = tool.resolve_with_failure(&mut runner, &mut failure);
                         (root, failure)
-                    });
+                    };
+                    (*key, scope.spawn(ask))
+                })
+                .collect();
+            let npm = asks_npm.then(|| {
+                tool_installations::discover_npm_installations_with_limits(
+                    &mut ProbeRunner::for_discovery(cancel.clone()),
+                    tool_installations::ToolDiscoveryLimits::default(),
+                )
+            });
+            let answers: BTreeMap<_, _> = asked
+                .into_iter()
+                .map(|(key, asked)| {
+                    let failed = || (None, Some("probe_unavailable: query stopped".to_string()));
+                    (key, asked.join().unwrap_or_else(|_| failed()))
+                })
+                .collect();
+            (answers, npm)
+        });
+        for rule in rules {
+            let Some(tool) = tool_reported_root_for(&rule.root_kind) else {
+                continue;
+            };
+            if let Some((root, failure)) = queries.get(&(tool.program, tool.arguments)) {
                 reported.insert(rule.id.clone(), root.clone());
                 if let Some(failure) = failure {
                     query_failures.insert(rule.id.clone(), failure.clone());
                 }
             }
         }
-        let npm_discovery = if rules.iter().any(|rule| {
-            matches!(
-                rule.root_kind.as_str(),
-                "npm_reported_cache" | "npm_logs" | "npm_npx" | "npm_other"
-            )
-        }) {
-            let mut runner = ProbeRunner::for_discovery(cancel.clone());
-            Some(tool_installations::discover_npm_installations_with_limits(
-                &mut runner,
-                tool_installations::ToolDiscoveryLimits::default(),
-            ))
-        } else {
-            None
-        };
         let tool_discovery_failure = npm_discovery
             .as_ref()
             .and_then(|report| report.incomplete_reason);
