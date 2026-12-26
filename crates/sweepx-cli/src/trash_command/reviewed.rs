@@ -4,6 +4,7 @@ use super::*;
 use sweepx_core::CancellationToken;
 use sweepx_core::junk::candidate::{JunkCandidate, JunkExecutionPolicy};
 use sweepx_core::junk::session::JunkSessionCandidate;
+use sweepx_tui::junk::RemovedSpace;
 
 /// Purpose filter for a separate, single-directory user decision. Specialized package/browser
 /// inventories keep their own ownership/reference checks and cannot use this path.
@@ -69,6 +70,49 @@ pub(crate) fn can_delete_permanently(candidate: &JunkCandidate) -> bool {
                 .is_some_and(|evidence| evidence.status == "ignored"))
 }
 
+/// Caches whose owner rebuilds or downloads the contents again by itself. Only these may be
+/// removed at once with an ordinary confirmation. Generic cache folders, whose contents are not
+/// known, and everything a user or project may have made stay out.
+pub(crate) fn rebuilds_itself(candidate: &JunkCandidate) -> bool {
+    candidate.execution_policy == JunkExecutionPolicy::NativeRevalidationRequired
+        && can_review(candidate)
+        && match candidate.rule_id.as_str() {
+            "tool.npm-cache"
+            | "tool.npm-logs"
+            | "tool.pip-cache"
+            | "macos.xcode-derived-data"
+            | "macos.cargo-registry-cache"
+            | "macos.homebrew-cache"
+            | "macos.go-cache"
+            | "macos.bun-cache"
+            | "macos.yarn-cache"
+            | "macos.gradle-cache"
+            | "macos.deno-cache"
+            | "macos.firefox-cache"
+            | "macos.chromium-cache"
+            | "macos.safari-cache"
+            | "macos.browser-derived-cache"
+            | "windows.cargo-cache"
+            | "windows.gradle-cache"
+            | "windows.nuget-cache"
+            | "windows.go-cache"
+            | "windows.yarn-cache"
+            | "windows.bun-cache"
+            | "windows.firefox-cache"
+            | "windows.chromium-http-cache"
+            | "windows.chromium-code-cache"
+            | "windows.chromium-shader-cache"
+            | "windows.desktop-app-cache"
+            | "windows.nvidia-shader-cache"
+            | "windows.directx-shader-cache" => true,
+            // The rule takes every child of the cache folder; browsers are the known ones.
+            "linux.xdg-user-cache" => {
+                sweepx_core::junk::organization::organize(candidate).named_application
+            }
+            _ => false,
+        }
+}
+
 /// Worker-only execution of an explicitly reviewed whole directory, like the independent `trash`
 /// command. Incomplete descendant accounting remains visible in the preview and does not claim
 /// that all contents are junk. Only the captured directory is moved; traversal is never followed
@@ -80,65 +124,70 @@ pub(crate) fn trash_reviewed_candidate(
     trash_reviewed_with(row, cancel, TrashCandidate::submit)
 }
 
-/// Explicit irreversible mode for a separately confirmed native Windows directory. Never a fallback.
+/// Removes a cache that rebuilds itself at once, after an ordinary confirmation.
+pub(crate) fn remove_cache(
+    row: &JunkSessionCandidate,
+    cancel: &CancellationToken,
+) -> Result<RemovedSpace, String> {
+    if !rebuilds_itself(&row.candidate) {
+        return Err("direct deletion requires a cache that rebuilds itself".into());
+    }
+    remove_reviewed(row, cancel)
+}
+
+/// Explicit irreversible mode for separately confirmed directories. Never a fallback.
 pub(crate) fn delete_reviewed_candidate(
     row: &JunkSessionCandidate,
     cancel: &CancellationToken,
-) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        if cancel.is_cancelled() {
-            return Err("cancelled before direct deletion".into());
-        }
-        if !can_delete_permanently(&row.candidate) || row.directory_aggregate().is_none() {
-            return Err("direct deletion requires an explicitly selected native directory".into());
-        }
-        let entry = row
+) -> Result<RemovedSpace, String> {
+    if !can_delete_permanently(&row.candidate) {
+        return Err("direct deletion requires an explicitly selected native directory".into());
+    }
+    if row.candidate.rule_id == "windows.user-temp"
+        && row
             .candidate
             .source_entry
             .as_ref()
-            .ok_or("native directory unavailable")?;
-        if row.candidate.rule_id == "windows.user-temp"
-            && entry
-                .identity
-                .as_ref()
-                .is_none_or(|identity| identity.parent_id.is_none())
-        {
-            return Err("direct deletion of a scan/container root is refused".into());
-        }
-        let candidate =
-            TrashCandidate::from_scanned_entry(entry).map_err(|error| error.to_string())?;
-        if candidate.requires_confirmation() {
-            return Err(TrashError::ConfirmationRequired.to_string());
-        }
-        // The native adapter reopens every captured ancestor and root by ID, then pins
-        // exact objects against replacement. It does not enumerate a wide parent directory.
-        if row.candidate.execution_policy == JunkExecutionPolicy::NativeRevalidationRequired {
-            sweepx_core::junk::tool_cache::revalidate_for_trash(
-                &row.candidate.rule_id,
-                entry,
-                cancel,
-            )?;
-        }
-        super::progress::phase("deleting");
-        let removed = std::cell::Cell::new(0u64);
-        sweepx_platform::windows::permanent::remove_selected_directory(entry, cancel, |count| {
-            removed.set(count);
-            super::progress::deleted_objects(count);
-        }).map_err(|error| format!("direct deletion stopped after {} objects: {error}; completed removals are not restored", removed.get()))?;
-        if candidate.path().symlink_metadata().is_ok() {
-            return Err("selected directory name still exists after direct deletion; refresh before further action".into());
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
+            .and_then(|entry| entry.identity.as_ref())
+            .is_none_or(|identity| identity.parent_id.is_none())
     {
-        let _ = (row, cancel);
-        Err(
-            "interactive direct deletion is currently available for Windows NTFS directories only"
-                .into(),
-        )
+        return Err("direct deletion of a scan/container root is refused".into());
     }
+    remove_reviewed(row, cancel)
+}
+
+/// Same checks as a move to Trash, then the removal of exactly the captured object.
+fn remove_reviewed(
+    row: &JunkSessionCandidate,
+    cancel: &CancellationToken,
+) -> Result<RemovedSpace, String> {
+    let mut space = RemovedSpace::default();
+    trash_reviewed_with(row, cancel, |candidate| {
+        let path = candidate.path().to_owned();
+        let stopped = |removed: u64, error: std::io::Error| TrashError::Removal {
+            removed,
+            detail: with_programs_using(&path, error.to_string()),
+        };
+        let identity = sweepx_platform::removal::identify(&path).map_err(TrashError::Inspect)?;
+        let holder = path.parent().ok_or(TrashError::InvalidPath)?;
+        let before = sweepx_platform::removal::free_space(holder).ok();
+        candidate.submit_with(|path| {
+            super::progress::phase("deleting");
+            let removed = std::cell::Cell::new(0);
+            sweepx_platform::removal::remove(path, &identity, cancel, |count| {
+                removed.set(count);
+                super::progress::deleted_objects(count);
+            })
+            .map(|_| ())
+            .map_err(|error| stopped(removed.get(), error))
+        })?;
+        let after = sweepx_platform::removal::free_space(holder).ok();
+        space.freed = before
+            .zip(after)
+            .map(|(before, after)| after.saturating_sub(before));
+        Ok(())
+    })?;
+    Ok(space)
 }
 
 pub(crate) fn trash_reviewed_with(
@@ -178,7 +227,7 @@ pub(crate) fn trash_reviewed_with(
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    submit(candidate).map_err(|error| error.to_string())
+    submit(candidate.sized(row.logical_bytes())).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

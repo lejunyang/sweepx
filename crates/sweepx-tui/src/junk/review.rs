@@ -3,13 +3,24 @@
 use super::*;
 use crossterm::event::KeyEvent;
 
+/// What confirming a review does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JunkReviewMode {
+    /// Everything goes to the Trash.
+    Trash,
+    /// Caches that rebuild themselves are removed at once, the rest goes to the Trash.
+    RemoveCaches,
+    /// Everything is removed at once, after typing a word.
+    RemoveAll,
+}
+
 /// Display-only review issued by a provider retaining the native target behind `operation`.
 /// A consumer cannot turn these path/size fields into execution authority.
 pub struct JunkTrashReview {
     /// Invocation-local opaque preview identifier, consumed at most once.
     pub operation: u64,
-    /// Explicit irreversible mode, issued with a fresh ID only after it is selected.
-    pub permanent: bool,
+    /// Issued with a fresh operation ID whenever another mode is selected.
+    pub mode: JunkReviewMode,
     /// Lossless native target spelling for the user's decision, bounded to 4096 UTF-8 bytes.
     pub path: String,
     /// Remaining explicitly selected native paths; total display bytes are bounded to 1 MiB.
@@ -33,7 +44,7 @@ pub(super) struct ReviewView {
 impl ReviewView {
     /// Permanent deletion is confirmed by typing a word, so letters and digits are text here.
     pub(super) fn takes_text(&self) -> bool {
-        self.preview.permanent
+        self.preview.mode == JunkReviewMode::RemoveAll
     }
 }
 
@@ -52,14 +63,23 @@ pub(super) fn invalidates(event: &JunkEvent, model: &JunkModel) -> bool {
 }
 
 impl JunkModel {
-    pub(super) fn can_offer_permanent(&self, keys: &[String]) -> bool {
-        !keys.is_empty()
-            && keys
-                .iter()
-                .all(|key| self.can_review(key) && self.rows[key].row.allows_permanent_delete())
+    /// The mode offered besides the Trash. One confirmation is enough while only caches that
+    /// rebuild themselves are removed; anything else has to be typed.
+    pub(super) fn offered_removal(&self, keys: &[String]) -> Option<JunkReviewMode> {
+        if keys.is_empty() || !keys.iter().all(|key| self.can_review(key)) {
+            return None;
+        }
+        let mut rows = keys.iter().map(|key| &self.rows[key].row);
+        if rows.clone().any(|row| row.rebuilds_itself()) {
+            Some(JunkReviewMode::RemoveCaches)
+        } else if rows.all(|row| row.allows_permanent_delete()) {
+            Some(JunkReviewMode::RemoveAll)
+        } else {
+            None
+        }
     }
 
-    pub(super) fn review_permanent<P: JunkProvider + ?Sized>(
+    pub(super) fn review_removal<P: JunkProvider + ?Sized>(
         &mut self,
         keys: Vec<String>,
         provider: &mut P,
@@ -105,13 +125,10 @@ impl JunkModel {
             && self
                 .review
                 .as_ref()
-                .is_some_and(|view| !view.preview.permanent)
+                .is_some_and(|view| view.preview.mode == JunkReviewMode::Trash)
         {
             let keys = self.review.as_ref().unwrap().keys.clone();
-            if keys
-                .iter()
-                .any(|key| !self.rows[key].row.allows_permanent_delete())
-            {
+            let Some(mode) = self.offered_removal(&keys) else {
                 self.diagnostic(
                     self.text(
                         "这些目录不支持此直接删除入口",
@@ -120,9 +137,9 @@ impl JunkModel {
                     .into(),
                 );
                 return true;
-            }
-            match provider.preview_permanent_delete(&keys) {
-                Ok(preview) if preview.permanent && preview_fits(&preview, keys.len()) => {
+            };
+            match provider.preview_removal(&keys, mode) {
+                Ok(preview) if preview.mode == mode && preview_fits(&preview, keys.len()) => {
                     let view = self.review.as_mut().unwrap();
                     view.preview = preview;
                     view.offset = 0;
@@ -144,11 +161,11 @@ impl JunkModel {
                 KeyCode::Down => view.offset = view.offset.saturating_add(1),
                 KeyCode::PageUp => view.offset = view.offset.saturating_sub(10),
                 KeyCode::PageDown => view.offset = view.offset.saturating_add(10),
-                KeyCode::Backspace if view.preview.permanent => {
+                KeyCode::Backspace if view.takes_text() => {
                     view.delete_confirmation.pop();
                 }
                 KeyCode::Char(character)
-                    if view.preview.permanent && view.delete_confirmation.len() < 6 =>
+                    if view.takes_text() && view.delete_confirmation.len() < 6 =>
                 {
                     let candidate = format!(
                         "{}{}",
@@ -160,7 +177,7 @@ impl JunkModel {
                     }
                 }
                 KeyCode::Enter => {
-                    if view.preview.permanent && view.delete_confirmation != "DELETE" {
+                    if view.takes_text() && view.delete_confirmation != "DELETE" {
                         self.diagnostic(
                             self.text(
                                 "请输入 DELETE 再确认直接删除",
@@ -256,20 +273,7 @@ impl JunkModel {
         }
         match provider.preview_reviewed_trash_many(&keys) {
             Ok(preview)
-                if !preview.permanent
-                    && preview.path.len() <= 4096
-                    && preview.additional_paths.len() + 1 == keys.len()
-                    && preview
-                        .additional_paths
-                        .iter()
-                        .all(|path| path.len() <= 4096)
-                    && preview
-                        .additional_paths
-                        .iter()
-                        .fold(preview.path.len(), |size, path| {
-                            size.saturating_add(path.len())
-                        })
-                        <= 1024 * 1024 =>
+                if preview.mode == JunkReviewMode::Trash && preview_fits(&preview, keys.len()) =>
             {
                 self.review = Some(ReviewView {
                     revision: self.revision,
@@ -306,7 +310,10 @@ fn preview_fits(preview: &JunkTrashReview, count: usize) -> bool {
 
 /// What to make sure of before confirming.
 fn caution(model: &JunkModel, preview: &JunkTrashReview) -> String {
-    let unread = match (preview.incomplete, preview.permanent) {
+    let unread = match (
+        preview.incomplete,
+        preview.mode == JunkReviewMode::RemoveAll,
+    ) {
         (false, _) => "",
         (true, false) => model.text(
             "有些内容没读到，实际会比显示的大。",
@@ -335,7 +342,7 @@ fn caution(model: &JunkModel, preview: &JunkTrashReview) -> String {
             preview.running.join(", ")
         )
     };
-    let permanent = if preview.permanent {
+    let permanent = if preview.mode == JunkReviewMode::RemoveAll {
         model.text(
             "整个目录都不再需要时才确认。实际腾出的空间可能比显示的小。",
             " Confirm only if the entire directory is no longer needed. Logical size is not space freed.",
@@ -368,71 +375,132 @@ pub(super) fn batch_text(model: &JunkModel, view: &ReviewView) -> String {
 pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let view = model.review.as_ref().unwrap();
     let preview = &view.preview;
-    let paths = target_text(model, view);
-    let text = format!(
-        "{} · {} {}\n{}: {}\n\n{}\n{}\n\n{}\n\n{}",
-        if preview.permanent {
-            model.text(
-                "直接删除所选目录（不可恢复）",
-                "Permanently delete selected directories",
+    let (removed, trashed): (Vec<_>, Vec<_>) = view.keys.iter().cloned().partition(|key| {
+        preview.mode == JunkReviewMode::RemoveCaches && model.rows[key].row.rebuilds_itself()
+    });
+    let mixed = !removed.is_empty() && !trashed.is_empty();
+    let title = match preview.mode {
+        JunkReviewMode::Trash => model.text("移到回收站", "Move to Trash"),
+        JunkReviewMode::RemoveCaches if mixed => model.text(
+            "直接删除缓存，其余移到回收站",
+            "Delete caches now, move the rest to Trash",
+        ),
+        JunkReviewMode::RemoveCaches => model.text("直接删除", "Delete now"),
+        JunkReviewMode::RemoveAll => model.text(
+            "直接删除所选目录（不可恢复）",
+            "Permanently delete selected directories",
+        ),
+    };
+    let meaning = match preview.mode {
+        JunkReviewMode::Trash => model
+            .text(
+                "目录里的所有东西都会移走，包括你自己放进去的文件。空间要等清空回收站后才会腾出来。",
+                "Everything inside will move to Trash, including files you put there yourself. Space is freed only after the Trash is emptied.",
             )
-        } else {
-            model.text("移到回收站", "Move to Trash")
-        },
+            .to_owned(),
+        JunkReviewMode::RemoveAll => model
+            .text(
+                "不会进入回收站。所选目录内全部内容将直接删除；中途取消或失败也无法撤销已删除的部分。",
+                "Bypasses Trash. All selected contents are irreversibly deleted; cancellation or failure cannot restore completed removals.",
+            )
+            .to_owned(),
+        JunkReviewMode::RemoveCaches => {
+            let size = crate::byte_value_label_with_unit(
+                &grouped::total(model, &removed, &BTreeMap::new()),
+                model.unit,
+            );
+            let count = removed.len();
+            let caches = match model.locale {
+                Locale::ZhCn => format!(
+                    "{count} 个缓存目录（{size}）会马上删除，不进回收站，不能恢复。需要时程序会重新生成或下载。"
+                ),
+                Locale::EnUs => format!(
+                    "{count} cache directories ({size}) are deleted at once, not moved to Trash, and cannot be restored. Programs rebuild or download them when needed."
+                ),
+            };
+            if mixed {
+                caches
+                    + &match model.locale {
+                        Locale::ZhCn => format!("另外 {} 个移到回收站。", trashed.len()),
+                        Locale::EnUs => format!(" The other {} move to Trash.", trashed.len()),
+                    }
+            } else {
+                caches
+            }
+        }
+    };
+    let actions = match preview.mode {
+        JunkReviewMode::RemoveAll => format!(
+            "{}: [{}]",
+            model.text(
+                "输入 DELETE 后 Enter 确认 · Esc 取消",
+                "Type DELETE then Enter · Esc cancels"
+            ),
+            view.delete_confirmation
+        ),
+        JunkReviewMode::RemoveCaches => model
+            .text("Enter 确认 · Esc 返回", "Enter Confirm · Esc Back")
+            .into(),
+        JunkReviewMode::Trash => match model.offered_removal(&view.keys) {
+            Some(JunkReviewMode::RemoveCaches) => model.text(
+                "Enter 移到回收站 · p 缓存直接删除，马上腾出空间 · Esc 返回",
+                "Enter Move to Trash · p Delete caches now to free space · Esc Back",
+            ),
+            Some(_) => model.text(
+                "Enter 移到回收站 · p 改为直接删除 · Esc 返回",
+                "Enter Move to Trash · p Direct delete · Esc Back",
+            ),
+            None => model.text(
+                "Enter 移到回收站 · Esc 返回",
+                "Enter Move to Trash · Esc Back",
+            ),
+        }
+        .into(),
+    };
+    let paths: String = if mixed {
+        let reviewed = std::iter::once(&preview.path).chain(&preview.additional_paths);
+        let (now, later): (Vec<_>, Vec<_>) = view
+            .keys
+            .iter()
+            .zip(reviewed)
+            .partition(|(key, _)| removed.contains(key));
+        [
+            (model.text("直接删除：", "Deleted now:"), now),
+            (model.text("移到回收站：", "Moved to Trash:"), later),
+        ]
+        .into_iter()
+        .map(|(heading, targets)| {
+            let (keys, paths): (Vec<_>, Vec<_>) = targets
+                .into_iter()
+                .map(|(key, path)| (key.clone(), path.as_str()))
+                .unzip();
+            let lines = targets::target_lines(model, &keys, paths.into_iter());
+            format!("{heading}\n{lines}")
+        })
+        .collect()
+    } else {
+        target_text(model, view)
+    };
+    let text = format!(
+        "{title} · {} {}\n{}: {}\n\n{meaning}\n{}\n\n{actions}\n\n{paths}",
         view.keys.len(),
         model.text("个目录", "directories"),
         model.text("大小", "Size"),
         crate::byte_value_label_with_unit(&preview.bytes, model.unit),
-        if preview.permanent {
-            model.text("不会进入回收站。所选目录内全部内容将直接删除；中途取消或失败也无法撤销已删除的部分。", "Bypasses Trash. All selected contents are irreversibly deleted; cancellation or failure cannot restore completed removals.")
-        } else {
-            model.text("目录里的所有东西都会移走，包括你自己放进去的文件。空间要等清空回收站后才会腾出来。", "Everything inside will move to Trash, including files you put there yourself. Space is freed only after the Trash is emptied.")
-        },
         caution(model, preview),
-        if preview.permanent {
-            format!(
-                "{}: [{}]",
-                model.text(
-                    "输入 DELETE 后 Enter 确认 · Esc 取消",
-                    "Type DELETE then Enter · Esc cancels"
-                ),
-                view.delete_confirmation
-            )
-        } else if view
-            .keys
-            .iter()
-            .all(|key| model.rows[key].row.allows_permanent_delete())
-        {
-            model
-                .text(
-                    "Enter 移到回收站 · p 改为直接删除 · Esc 返回",
-                    "Enter Move to Trash · p Direct delete · Esc Back",
-                )
-                .into()
-        } else {
-            model
-                .text(
-                    "Enter 移到回收站 · Esc 返回",
-                    "Enter Move to Trash · Esc Back",
-                )
-                .into()
-        },
-        paths
     );
     frame.render_widget(ratatui::widgets::Clear, frame.area());
     frame.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((view.offset, 0))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(if preview.permanent {
-                        model.text("确认直接删除", "Confirm permanent deletion")
-                    } else {
-                        model.text("清理前确认", "Confirm the cleanup")
-                    }),
-            ),
+            .block(Block::default().borders(Borders::ALL).title(
+                if preview.mode != JunkReviewMode::Trash {
+                    model.text("确认直接删除", "Confirm permanent deletion")
+                } else {
+                    model.text("清理前确认", "Confirm the cleanup")
+                },
+            )),
         frame.area(),
     );
 }
@@ -527,7 +595,7 @@ mod tests {
             }
             Ok(JunkTrashReview {
                 operation: self.operation.unwrap(),
-                permanent: false,
+                mode: JunkReviewMode::Trash,
                 additional_paths: Vec::new(),
                 path: if self.long_path {
                     "x".repeat(4097)
@@ -643,6 +711,171 @@ mod tests {
         );
         assert!(!model.review_key(key(KeyCode::Enter), &mut provider));
         assert_eq!(provider.confirmed, 1);
+    }
+
+    /// One cache that rebuilds itself and one directory that does not.
+    struct Pair(&'static str, bool);
+    impl JunkRow for Pair {
+        fn key(&self) -> &str {
+            self.0
+        }
+        fn path(&self) -> &str {
+            self.0
+        }
+        fn rule(&self) -> &str {
+            "fixture"
+        }
+        fn evidence(&self) -> &str {
+            ""
+        }
+        fn context(&self) -> String {
+            String::new()
+        }
+        fn logical_bytes(&self) -> &ByteValue {
+            static VALUE: ByteValue = ByteValue::Known {
+                value: DecimalU128::new(21),
+            };
+            &VALUE
+        }
+        fn complete(&self) -> bool {
+            true
+        }
+        fn report_allows_trash(&self) -> bool {
+            true
+        }
+        fn allows_reviewed_trash(&self) -> bool {
+            true
+        }
+        fn rebuilds_itself(&self) -> bool {
+            self.1
+        }
+        fn retained_bytes(&self) -> usize {
+            64
+        }
+    }
+
+    #[derive(Default)]
+    struct PairProvider {
+        issued: u64,
+        modes: Vec<JunkReviewMode>,
+        confirmed: Vec<u64>,
+    }
+    impl PairProvider {
+        fn issue(&mut self, keys: &[String], mode: JunkReviewMode) -> JunkTrashReview {
+            self.issued += 1;
+            self.modes.push(mode);
+            JunkTrashReview {
+                operation: self.issued,
+                mode,
+                path: format!("/native/{}", keys[0]),
+                additional_paths: keys[1..].iter().map(|k| format!("/native/{k}")).collect(),
+                bytes: ByteValue::Known {
+                    value: DecimalU128::new(42),
+                },
+                incomplete: false,
+                running: Vec::new(),
+            }
+        }
+    }
+    impl JunkProvider for PairProvider {
+        fn poll(&mut self) -> Option<JunkEvent> {
+            None
+        }
+        fn cancel(&mut self) {}
+        fn refresh(&mut self, _: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn prioritize(&mut self, _: &str) {}
+        fn trash(&mut self, _: &[String]) -> Result<(), String> {
+            panic!("review entered automatic junk Trash")
+        }
+        fn preview_reviewed_trash_many(
+            &mut self,
+            keys: &[String],
+        ) -> Result<JunkTrashReview, String> {
+            Ok(self.issue(keys, JunkReviewMode::Trash))
+        }
+        fn preview_removal(
+            &mut self,
+            keys: &[String],
+            mode: JunkReviewMode,
+        ) -> Result<JunkTrashReview, String> {
+            Ok(self.issue(keys, mode))
+        }
+        fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
+            self.confirmed.push(operation);
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+
+    fn screen(model: &JunkModel) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        terminal.draw(|frame| render_junk(frame, model)).unwrap();
+        let buffer = terminal.backend().buffer();
+        buffer
+            .content
+            .chunks(110)
+            .map(|line| line.iter().map(|cell| cell.symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn caches_can_be_removed_at_once_with_one_confirmation_while_the_rest_goes_to_trash() {
+        let mut model = JunkModel::new(Locale::EnUs, HumanSizeUnit::Bytes);
+        model.apply(JunkEvent::Started {
+            revision: 1,
+            keys: None,
+        });
+        for row in [Pair("cache", true), Pair("project", false)] {
+            model.apply(JunkEvent::Candidate {
+                revision: 1,
+                current: true,
+                historical: false,
+                row: Arc::new(row),
+            });
+        }
+        model.apply(JunkEvent::Completed {
+            revision: 1,
+            outcome: JunkOutcome::Complete,
+            replaced: true,
+        });
+        let mut provider = PairProvider::default();
+        let both = vec!["cache".to_owned(), "project".to_owned()];
+        model.review_many(both, &mut provider);
+        let text = screen(&model);
+        assert!(text.contains("p Delete caches now"), "{text}");
+        model.review_key(key(KeyCode::Char('p')), &mut provider);
+        let text = screen(&model);
+        assert!(
+            text.contains("1 cache directories (21 B) are deleted at once"),
+            "{text}"
+        );
+        assert!(text.contains("The other 1 move to Trash"), "{text}");
+        let place = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {text}"))
+        };
+        assert!(place("Deleted now:") < place("/native/cache"));
+        assert!(place("/native/cache") < place("Moved to Trash:"));
+        assert!(place("Moved to Trash:") < place("/native/project"));
+        assert!(provider.confirmed.is_empty());
+        // No word to type for something that comes back by itself.
+        model.review_key(key(KeyCode::Enter), &mut provider);
+        assert_eq!(
+            provider.modes,
+            [JunkReviewMode::Trash, JunkReviewMode::RemoveCaches]
+        );
+        assert_eq!(provider.confirmed, [2]);
+
+        model.trash_pending.clear();
+        model.review_many(vec!["project".into()], &mut provider);
+        assert!(!screen(&model).contains("p Delete"));
+        model.review_key(key(KeyCode::Char('p')), &mut provider);
+        assert_eq!(
+            model.review.as_ref().unwrap().preview.mode,
+            JunkReviewMode::Trash
+        );
     }
 
     #[test]

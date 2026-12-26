@@ -179,7 +179,11 @@ fn effectively_selected(model: &JunkModel, view: &GroupedView, key: &str) -> boo
     }
 }
 
-fn total(model: &JunkModel, keys: &[String], parents: &BTreeMap<String, String>) -> ByteValue {
+pub(super) fn total(
+    model: &JunkModel,
+    keys: &[String],
+    parents: &BTreeMap<String, String>,
+) -> ByteValue {
     sum_rows(model, keys, parents, false)
 }
 
@@ -684,9 +688,9 @@ impl JunkModel {
                 }
                 KeyCode::Char('p') => {
                     let (revision, keys) = self.grouped.as_ref().unwrap().preview.as_ref().unwrap();
-                    if *revision == self.revision && self.can_offer_permanent(keys) {
+                    if *revision == self.revision && self.offered_removal(keys).is_some() {
                         let (_, keys) = self.grouped.as_mut().unwrap().preview.take().unwrap();
-                        self.review_permanent(keys, provider);
+                        self.review_removal(keys, provider);
                     }
                 }
                 KeyCode::Enter => {
@@ -1194,7 +1198,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             "{} · {} · {size}\n{}\n\n",
             model.text("移到回收站", "Move to Trash"),
             keys.len(),
-            if model.can_offer_permanent(keys) {
+            if model.offered_removal(keys).is_some() {
                 model.text(
                     "Enter 确认移入回收站 · p 直接删除 · Esc 取消",
                     "Enter confirms Trash · p Direct deletion · Esc cancels",
@@ -1442,7 +1446,7 @@ mod tests {
             self.reviewed.push(keys.to_vec());
             Ok(JunkTrashReview {
                 operation: self.reviewed.len() as u64,
-                permanent: false,
+                mode: JunkReviewMode::Trash,
                 path: format!("/native/{}", keys[0]),
                 additional_paths: keys[1..]
                     .iter()
@@ -1460,9 +1464,13 @@ mod tests {
             self.confirmed.push(operation);
             Ok(())
         }
-        fn preview_permanent_delete(&mut self, keys: &[String]) -> Result<JunkTrashReview, String> {
+        fn preview_removal(
+            &mut self,
+            keys: &[String],
+            mode: JunkReviewMode,
+        ) -> Result<JunkTrashReview, String> {
             let mut preview = self.preview_reviewed_trash_many(keys)?;
-            preview.permanent = true;
+            preview.mode = mode;
             Ok(preview)
         }
         fn close(&mut self) {}
@@ -1591,7 +1599,10 @@ mod tests {
                     &mut provider,
                 );
                 assert!(model.grouped.as_ref().unwrap().preview.is_none());
-                assert!(model.review.as_ref().unwrap().preview.permanent);
+                assert_eq!(
+                    model.review.as_ref().unwrap().preview.mode,
+                    JunkReviewMode::RemoveAll
+                );
                 assert_eq!(provider.reviewed, [vec!["selected"], vec!["selected"]]);
                 model.review_key(
                     KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -1801,6 +1812,7 @@ mod tests {
                 BTreeSet::from(["already-running".into(), "first".into()])
             );
             model.apply(JunkEvent::TrashResult {
+                removed: None,
                 key: "first".into(),
                 error: result,
             });
@@ -1820,12 +1832,18 @@ mod tests {
         search(&mut model, "omem-");
         press(&mut model, &mut provider, KeyCode::Char('a'));
         press(&mut model, &mut provider, KeyCode::Char('d'));
-        assert!(!model.review.as_ref().unwrap().preview.permanent);
+        assert_eq!(
+            model.review.as_ref().unwrap().preview.mode,
+            JunkReviewMode::Trash
+        );
         assert!(model.review_key(
             KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
             &mut provider
         ));
-        assert!(model.review.as_ref().unwrap().preview.permanent);
+        assert_eq!(
+            model.review.as_ref().unwrap().preview.mode,
+            JunkReviewMode::RemoveAll
+        );
         assert!(model.review_key(
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut provider
@@ -1904,6 +1922,7 @@ mod tests {
             &model
         ));
         model.apply(JunkEvent::TrashResult {
+            removed: None,
             key: "omem-a".into(),
             error: None,
         });
@@ -1927,6 +1946,7 @@ mod tests {
         ] {
             let path = model.rows[key].row.path().to_owned();
             model.apply(JunkEvent::TrashResult {
+                removed: None,
                 key: key.into(),
                 error: error.map(|error| format!("{path}: {error}")),
             });
@@ -2123,6 +2143,7 @@ mod tests {
         assert_eq!(model.grouped.as_ref().unwrap().nodes[0].bytes, known(10));
         assert!(model.eligible("a"));
         model.apply(JunkEvent::TrashResult {
+            removed: None,
             key: "a".into(),
             error: Some("uncertain outcome".into()),
         });

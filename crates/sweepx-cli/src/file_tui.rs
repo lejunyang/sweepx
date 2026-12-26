@@ -618,6 +618,7 @@ impl JunkProvider for Provider {
                         self.live_keys.remove(&key);
                     }
                     return Some(JunkEvent::TrashResult {
+                        removed: None,
                         key,
                         error: result.err(),
                     });

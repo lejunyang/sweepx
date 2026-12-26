@@ -426,6 +426,157 @@ fn a_page_learns_once_that_another_page_cleaned_something() {
     assert_eq!(*told.lock().unwrap(), ["viewer"]);
 }
 
+/// Moves two items when a page first runs; one of them cannot be removed when asked to fail.
+struct Moved {
+    items: AtomicUsize,
+    emptied: AtomicUsize,
+    fail: bool,
+    /// Waits for the stop request instead of finishing.
+    hang: bool,
+}
+
+impl SessionTrash for Moved {
+    fn moved(&self) -> MovedItems {
+        MovedItems {
+            items: self.items.load(Ordering::SeqCst),
+            bytes: 30,
+            partial_size: false,
+        }
+    }
+
+    fn empty(&self, stop: &AtomicBool, done: &dyn Fn(usize)) -> EmptiedItems {
+        self.emptied.fetch_add(1, Ordering::SeqCst);
+        done(1);
+        while self.hang && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let kept = usize::from(self.fail || self.hang);
+        self.items.store(kept, Ordering::SeqCst);
+        EmptiedItems {
+            items: 2 - kept,
+            freed: Some(25),
+            failures: (0..kept)
+                .map(|_| ("/origin/kept".into(), "denied".into()))
+                .collect(),
+        }
+    }
+}
+
+fn drive_trash(moved: Arc<Moved>, events: VecDeque<Event>) -> (Vec<String>, String) {
+    let log = Log::default();
+    let mut workspace = Workspace::new(
+        Locale::EnUs,
+        HumanSizeUnit::Bytes,
+        vec![recorder("one", &log)],
+    )
+    .unwrap();
+    workspace.trash = Some(TrashPanel::new(moved, Locale::EnUs, HumanSizeUnit::Bytes));
+    let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
+    run_loop(
+        &mut workspace,
+        &mut terminal,
+        &mut Script::new(events),
+        &PageTermination::default(),
+    )
+    .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(Cell::symbol)
+        .collect();
+    workspace.close();
+    (workspace.join(), screen)
+}
+
+fn moved(items: usize, fail: bool, hang: bool) -> Arc<Moved> {
+    Arc::new(Moved {
+        items: AtomicUsize::new(items),
+        emptied: AtomicUsize::new(0),
+        fail,
+        hang,
+    })
+}
+
+#[test]
+fn moved_items_are_removed_only_after_the_question_and_its_result_is_shown() {
+    // Refused with Esc: nothing removed, the page never saw the keys and the line stays.
+    let trash = moved(2, false, false);
+    let mut events = keys("aE");
+    events.extend([PAUSE, press(KeyCode::Esc)]);
+    events.extend(keys("bq"));
+    let (notes, screen) = drive_trash(Arc::clone(&trash), events);
+    assert_eq!(trash.emptied.load(Ordering::SeqCst), 0);
+    assert_eq!(notes, ["one:ab"]);
+    assert!(
+        screen.contains("Moved 2 items to the Trash, 30 B"),
+        "{screen}"
+    );
+
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter), PAUSE, PAUSE]);
+    events.extend(keys("cq"));
+    let (notes, screen) = drive_trash(Arc::clone(&trash), events);
+    assert_eq!(trash.emptied.load(Ordering::SeqCst), 1);
+    assert_eq!(notes, ["one:c"]);
+    assert!(
+        screen.contains("Removed 2 items from the Trash for good, 25 B more free space"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_key_is_ordinary_text_while_typing_and_does_nothing_without_moved_items() {
+    let trash = moved(2, false, false);
+    let mut events = keys("/E");
+    events.push_back(press(KeyCode::Enter));
+    events.extend(keys("q"));
+    let (notes, _) = drive_trash(Arc::clone(&trash), events);
+    assert_eq!(notes, ["one:E"]);
+
+    let none = moved(0, false, false);
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter)]);
+    events.extend(keys("dq"));
+    let (notes, screen) = drive_trash(Arc::clone(&none), events);
+    assert_eq!(notes, ["one:d"]);
+    assert_eq!(none.emptied.load(Ordering::SeqCst), 0);
+    assert!(!screen.contains("Trash"), "{screen}");
+}
+
+#[test]
+fn items_that_stay_are_explained_and_quitting_warns_while_removing() {
+    let trash = moved(2, true, false);
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter), PAUSE, PAUSE]);
+    // The explanation takes this key; Ctrl-C still leaves at once.
+    events.extend(keys("x"));
+    events.push_back(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    let (notes, screen) = drive_trash(trash, events);
+    assert_eq!(notes, ["one:"]);
+    assert!(screen.contains("1 could not be removed"), "{screen}");
+    assert!(
+        screen.contains("/origin/kept") && screen.contains("denied"),
+        "{screen}"
+    );
+
+    let trash = moved(2, false, true);
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter), PAUSE]);
+    events.extend(keys("q"));
+    events.push_back(PAUSE);
+    events.extend(keys("q"));
+    let (notes, screen) = drive_trash(Arc::clone(&trash), events);
+    // The first quit only warned; the page started again and the second one stopped the work.
+    assert_eq!(notes, ["one:", "one:"]);
+    assert!(screen.contains("Cleanup is still running"), "{screen}");
+    assert_eq!(trash.items.load(Ordering::SeqCst), 1);
+}
+
 /// A view with a selection that answers the steps of a cleanup over several pages. `stuck` never
 /// answers, like a page with another window open.
 fn picker(name: &'static str, items: usize, stuck: bool, log: &Log) -> WorkspacePage {
