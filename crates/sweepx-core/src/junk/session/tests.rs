@@ -3134,19 +3134,30 @@ fn native_watch_refreshes_live_changes_and_releases_listeners_on_session_close()
         .0;
     let revision = settle_live_watch(&session, revision + 2);
     fs::remove_dir_all(&a).unwrap();
-    let removed = drain(&session, JunkSessionRevision(revision + 1));
-    assert!(removed.iter().any(
-        |event| matches!(event.kind, JunkSessionEventKind::Removed { key } if key == old_key)
-    ));
-    assert!(matches!(
-        removed.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
+    // The contents go before their directory. A revision that starts in between still finds the
+    // directory, or loses it halfway and reports itself partial; the row then leaves in a later
+    // one. That one must be complete.
+    let mut revision = revision;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "the removed row never left");
+        revision += 1;
+        let removed = drain(&session, JunkSessionRevision(revision));
+        if removed.iter().any(
+            |event| matches!(event.kind, JunkSessionEventKind::Removed { key } if key == old_key),
+        ) {
+            assert!(matches!(
+                removed.last().unwrap().kind,
+                JunkSessionEventKind::Completed {
+                    outcome: JunkSessionOutcome::Complete,
+                    replaced: true,
+                    ..
+                }
+            ));
+            break;
         }
-    ));
-    let revision = settle_live_watch(&session, revision + 1);
+    }
+    let revision = settle_live_watch(&session, revision);
     fs::create_dir(&a).unwrap();
     fs::write(a.join("new"), b"new native payload").unwrap();
     let added = drain(&session, JunkSessionRevision(revision + 1));

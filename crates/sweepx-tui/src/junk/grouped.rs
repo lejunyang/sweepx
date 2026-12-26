@@ -61,9 +61,17 @@ impl GroupedView {
     pub(super) fn is_editing(&self) -> bool {
         self.editing
     }
-    /// Size of everything found, with nested results counted once.
+    /// Size of everything found except view-only places, with nested results counted once.
     pub(super) fn total_label(&self, model: &JunkModel) -> String {
-        let keys: Vec<_> = model.rows.keys().cloned().collect();
+        let keys: Vec<_> = model
+            .rows
+            .iter()
+            .filter(|(_, row)| !row.row.view_only())
+            .map(|(key, _)| key.clone())
+            .collect();
+        if keys.is_empty() {
+            return String::new();
+        }
         match total(model, &keys, &self.parents) {
             EvidenceValue::Known { value } => model.unit.format(value.0),
             EvidenceValue::LowerBound { value, .. } => format!("{}+", model.unit.format(value.0)),
@@ -1241,6 +1249,9 @@ mod tests {
         fn allows_reviewed_trash(&self) -> bool {
             matches!(self.owner.as_str(), "Temp" | "Cache")
         }
+        fn view_only(&self) -> bool {
+            self.owner == "ViewOnly"
+        }
         fn allows_batch_review(&self) -> bool {
             matches!(self.owner.as_str(), "Temp" | "Cache")
         }
@@ -1908,6 +1919,17 @@ mod tests {
             ),
             known(20)
         );
+    }
+
+    #[test]
+    fn view_only_places_are_listed_but_left_out_of_the_page_total() {
+        let mut model = model();
+        add(&mut model, "shown", &[], "ViewOnly", known(1 << 30), false);
+        let summary = |model: &JunkModel| model.grouped.as_ref().unwrap().total_label(model);
+        assert_eq!(summary(&model), "");
+        add(&mut model, "cache", &[], "a", known(100), true);
+        assert_eq!(summary(&model), model.unit.format(100));
+        assert_eq!(model.rows.len(), 2);
     }
 
     #[test]

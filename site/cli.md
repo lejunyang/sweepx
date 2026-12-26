@@ -378,6 +378,28 @@ sweepx junk --system --clean-temp
 精确已知的文件大小信息量更大。当两者都不精确时，保留由分配量派生的证据，因为它的 reason code 说明了
 体积为何缺失。
 
+### Windows 上的开发工具、浏览器和应用缓存
+
+垃圾页和 `junk --system` 在 Windows 上还会找下面这些位置。能清理的一类，厂商说明里都写了内容会重新下载或生成；其余只显示大小。
+
+| 位置 | 能不能清理 | 清理后会怎样 |
+|---|---|---|
+| Cargo 的 `registry\cache`、`registry\src`、`git\db`、`git\checkouts` | 能 | 下次编译重新下载 |
+| Gradle 的 `caches`、`wrapper\dists`、`daemon` | 能 | 下次构建重新下载 |
+| NuGet 的 `%USERPROFILE%\.nuget\packages`、`v3-cache`、`plugins-cache` | 能 | 每个项目要重新还原一次包 |
+| Go 的 `go-build` 和模块下载缓存 | 能 | 下次编译重新生成或下载 |
+| Yarn、Bun 的全局下载缓存 | 能 | 下次安装依赖重新下载 |
+| Firefox 每个配置的 `cache2`、`startupCache` | 能 | Firefox 重新生成 |
+| VS Code、Discord、Slack、旧版 Teams 的 `Cache`、`Code Cache`、`GPUCache` | 能 | 应用重新生成；先退出应用 |
+| uv 缓存 | 只看 | 用 `uv cache clean` 清理 |
+| Maven 本地仓库 | 只看 | 可能有自己安装进去的包 |
+| Playwright 下载的浏览器 | 只看 | 用 `npx playwright uninstall` 清理 |
+| 缩略图和图标缓存 | 只看 | 在 Windows 设置的“临时文件”里清理 |
+| `Windows.old`、Windows 更新下载 | 只看 | 在 Windows 设置的“临时文件”里清理 |
+| VS Code 的 `CachedData`、`CachedExtensionVSIXs`，AMD 着色器缓存 | 只看 | 厂商没有说明可以直接删 |
+
+`CARGO_HOME` 和 `GRADLE_USER_HOME` 设成绝对路径时以它们为准。设置、登录状态、扩展、未保存文件的备份和浏览器配置都不在这些位置里。这些缓存每个只列成一项，里面的 `node_modules` 之类不再单独列出。只看的位置不计入垃圾页的总大小，也不能勾选。Linux 和 macOS 上，缓存目录里的 uv 和 JetBrains 也只看：uv 不允许直接删，JetBrains 的目录里还有 IDE 的本地历史。依据和链接见[识别约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md)。
+
 ### 浏览器渲染缓存
 
 Windows 的常规与深扫还报告 NVIDIA DXCache／GLCache／NV_Cache、DirectX D3DSCache、当前临时目录、WSL／WER 诊断和 Hugging Face Hub 缓存。临时目录、诊断、模型数据需人工确认范围，不能整根通用回收；模型缓存遵循绝对 `HF_HUB_CACHE`、旧 `HUGGINGFACE_HUB_CACHE`、`HF_HOME`、`XDG_CACHE_HOME` 配置顺序。自定义名称的 Cargo 输出根需自身普通 `CACHEDIR.TAG`、`.rustc_info.json`，并报告当前内容核验；始终只报告，不按体积、名称或年龄推断可删。父子候选汇总只计外层，链接和权限缺口保留不完整状态。详见[识别约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md)。

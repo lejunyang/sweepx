@@ -17,7 +17,9 @@ pub const PLATFORM_JUNK_RULES_JSON: &str = include_str!("../../resources/platfor
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct KnownRoot {
     /// Anchor the components are joined onto. `home` resolves to the current user's home
-    /// directory. Windows rules also admit `local_app_data`, `temp` and `hf_hub_cache`.
+    /// directory. Windows rules also admit `local_app_data`, `roaming_app_data`, `cargo_home`,
+    /// `gradle_user_home`, `windows_directory`, `system_drive`, `temp` and `hf_hub_cache`,
+    /// and Linux rules `xdg_cache_home`.
     /// Resolved anchors must be absolute; unknown bases are rejected.
     pub base: String,
     /// Path components appended to `base`, in order. Every component must be a single non-empty
@@ -36,7 +38,8 @@ pub struct KnownRoot {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BrowserCacheSpec {
     /// Anchor `userData` is resolved against: `application_support` (`~/Library/Application
-    /// Support`), `local_app_data` (`%LOCALAPPDATA%`), or `home`.
+    /// Support`), `local_app_data` (`%LOCALAPPDATA%`), `roaming_app_data` (`%APPDATA%`), or
+    /// `home`.
     pub base: String,
     /// Components from `base` to the browser's user-data directory.
     pub user_data: Vec<String>,
@@ -189,6 +192,7 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
         let expected = match rule.platform.as_str() {
             "linux" => match rule.root_kind.as_str() {
                 "xdg_cache_home" => ("xdg_cache_home", "direct_children", 1),
+                "linux_review_cache" => ("linux_review_cache", "verified_known_root", 0),
                 "linux_tmp" => ("linux_tmp", "stale_inactive_direct_child", 0),
                 _ => return Err(format!("invalid platform junk rule: {}", rule.id)),
             },
@@ -218,7 +222,16 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 "windows_cache"
                 | "windows_diagnostics"
                 | "windows_temp"
-                | "windows_model_cache" => (rule.root_kind.as_str(), "verified_known_root", 0),
+                | "windows_model_cache"
+                // Downloads and build results a development tool documents as rebuildable.
+                | "windows_developer_cache"
+                // Locations worth showing whose contents no vendor page lets us remove by hand.
+                | "windows_review_cache" => (rule.root_kind.as_str(), "verified_known_root", 0),
+                // Exact cache directories beside or inside profiles of browsers and desktop
+                // applications, expanded from the rule's declarative layouts.
+                "windows_browser_cache" | "windows_app_cache" => {
+                    (rule.root_kind.as_str(), "verified_browser_cache", 0)
+                }
                 _ => return Err(format!("invalid platform junk rule: {}", rule.id)),
             },
             // A tool-reported root is the scan root itself, so its depth is 0 and its
@@ -269,6 +282,8 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
             ) != expected
             || !matches!(rule.risk.as_str(), "R1" | "R2" | "R3")
             || (matches!(rule.root_kind.as_str(), "windows_diagnostics" | "windows_temp" | "windows_model_cache") && rule.risk != "R3")
+            // Showing a location must never turn into cleaning it through an edited flag.
+            || (matches!(rule.root_kind.as_str(), "windows_review_cache" | "linux_review_cache") && (!rule.report_only || rule.risk != "R3"))
             || rule.item_inventory.as_deref().is_some_and(|kind| !matches!((kind,rule.root_kind.as_str()),("pnpm","pnpm_reported_store")|("osdk","osdk_reported_data")|("npx","npm_npx")))
             || rule.evidence.trim().is_empty()
             || !valid_verification_date(&rule.source_reviewed_at)
@@ -315,7 +330,8 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 .iter()
                 .all(|known| {
                     (known.base == "home"
-                        || (rule.platform == "windows" && matches!(known.base.as_str(), "local_app_data" | "temp" | "hf_hub_cache")))
+                        || (rule.platform == "linux" && known.base == "xdg_cache_home")
+                        || (rule.platform == "windows" && is_windows_known_root_base(&known.base)))
                         && (!known.components.is_empty()
                             || (known.base == "temp" && rule.root_kind == "windows_temp")
                             || (known.base == "hf_hub_cache" && rule.root_kind == "windows_model_cache"))
@@ -329,7 +345,8 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 .iter()
                 .all(|spec| {
                     let valid_anchor =
-                        matches!(spec.base.as_str(), "application_support" | "local_app_data" | "home");
+                        matches!(spec.base.as_str(), "application_support" | "local_app_data" | "home")
+                            || (rule.platform == "windows" && spec.base == "roaming_app_data");
                     let has_any_target = !spec.shared_caches.is_empty()
                         || !spec.profile_caches.is_empty()
                         || !spec.shared_paths.is_empty()
@@ -373,6 +390,22 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
     }
     Ok(rules)
 }
+
+/// Anchors, besides `home`, a Windows known-root rule may join its components onto.
+pub fn is_windows_known_root_base(base: &str) -> bool {
+    matches!(
+        base,
+        "local_app_data"
+            | "roaming_app_data"
+            | "cargo_home"
+            | "gradle_user_home"
+            | "windows_directory"
+            | "system_drive"
+            | "temp"
+            | "hf_hub_cache"
+    )
+}
+
 fn valid_verification_date(value: &str) -> bool {
     value.len() == 10
         && value.bytes().enumerate().all(|(index, byte)| {
@@ -417,6 +450,33 @@ mod tests {
             let mut edited = original.clone();
             edited[index]["knownRoots"] = serde_json::json!([known]);
             assert!(load_platform_rule_bytes(&serde_json::to_vec(&edited).unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_view_only_location_cannot_be_edited_into_a_cleanable_one() {
+        let original: serde_json::Value = serde_json::from_str(PLATFORM_JUNK_RULES_JSON).unwrap();
+        let index = original
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|rule| rule["id"] == "windows.uv-cache")
+            .unwrap();
+        for (field, value) in [
+            ("reportOnly", serde_json::json!(false)),
+            ("risk", serde_json::json!("R2")),
+            // An anchor alone would select a whole drive or the Windows directory.
+            (
+                "knownRoots",
+                serde_json::json!([{"base":"system_drive","components":[]}]),
+            ),
+        ] {
+            let mut edited = original.clone();
+            edited[index][field] = value;
+            assert!(
+                load_platform_rule_bytes(&serde_json::to_vec(&edited).unwrap()).is_err(),
+                "{field}"
+            );
         }
     }
 

@@ -277,6 +277,271 @@ fn packaged_app_local_cache_is_visible_but_never_admitted_for_cleanup() {
     assert!(rows[1].project_execution_blocker().is_none());
 }
 
+/// Generic cache rules select every folder of the user's cache directory. These two hold work or
+/// must only be cleaned by their own tool, so the specific rule has to win over the generic one.
+#[test]
+fn ide_history_and_uv_stay_view_only_below_a_generic_cache_rule() {
+    for platform in ["linux", "macos"] {
+        let owner = tempfile::tempdir().unwrap();
+        let base = fixture_root(&owner);
+        let caches = base.join("Library").join("Caches");
+        for name in ["JetBrains/IntelliJIdea2026.3/LocalHistory", "uv", "thumbs"] {
+            std::fs::create_dir_all(caches.join(name)).unwrap();
+            std::fs::write(caches.join(name).join("payload"), b"data").unwrap();
+        }
+        let mut rules: Vec<_> = load_platform_junk_rules()
+            .unwrap()
+            .into_iter()
+            .filter(|rule| {
+                rule.platform == platform
+                    && (rule.id.ends_with(".uv-cache")
+                        || rule.id.ends_with(".jetbrains-cache")
+                        || rule.match_kind == "direct_children")
+            })
+            .collect();
+        assert_eq!(rules.len(), 3);
+        for rule in &mut rules {
+            rule.platform = "any".into();
+        }
+        let evidence = PlatformJunkEvidence::precompute_with_layout(
+            &rules,
+            |_| None,
+            Vec::new(),
+            LayoutDiscoveryLimits::default(),
+            CancellationToken::new(),
+            |anchor| {
+                Some(if anchor == "home" {
+                    base.clone()
+                } else {
+                    caches.clone()
+                })
+            },
+        );
+        let policies: std::collections::BTreeMap<_, _> = scan(&caches, &rules, &evidence)
+            .into_iter()
+            .map(|row| (row.path, row.execution_policy))
+            .collect();
+        let row = |name: &str| caches.join(name).to_string_lossy().into_owned();
+        assert_eq!(
+            policies,
+            [
+                (row("JetBrains"), JunkExecutionPolicy::ReportOnly),
+                (row("uv"), JunkExecutionPolicy::ReportOnly),
+                (
+                    row("thumbs"),
+                    JunkExecutionPolicy::NativeRevalidationRequired
+                ),
+            ]
+            .into()
+        );
+    }
+}
+
+#[test]
+fn configured_tool_homes_win_over_defaults_and_relative_ones_are_refused() {
+    let owner = tempfile::tempdir().unwrap();
+    let home = fixture_root(&owner);
+    let configured = home.join("elsewhere");
+    let resolve = |value: Option<&std::ffi::OsStr>| {
+        tool_home_or_default(value.map(Into::into), Some(home.clone()), ".cargo")
+    };
+    assert_eq!(resolve(Some(configured.as_os_str())), Some(configured));
+    assert_eq!(resolve(None), Some(home.join(".cargo")));
+    assert_eq!(resolve(Some("".as_ref())), Some(home.join(".cargo")));
+    assert_eq!(resolve(Some("relative".as_ref())), None);
+    assert_eq!(tool_home_or_default(None, None, ".cargo"), None);
+}
+
+/// A missing anchor would mark every Windows junk scan as incomplete.
+#[cfg(windows)]
+#[test]
+fn windows_rule_anchors_resolve_on_a_real_system() {
+    for rule in load_platform_junk_rules().unwrap() {
+        if rule.platform != "windows" {
+            continue;
+        }
+        let known = rule.known_roots.iter().map(|root| root.base.as_str());
+        for base in known.chain(rule.browser_caches.iter().map(|spec| spec.base.as_str())) {
+            assert!(
+                browser_base_dir(base).is_some_and(|path| path.is_absolute()),
+                "{base}"
+            );
+        }
+    }
+    let drive = browser_base_dir("system_drive").unwrap();
+    assert!(drive.parent().is_none(), "{}", drive.display());
+    assert!(
+        browser_base_dir("windows_directory")
+            .unwrap()
+            .starts_with(&drive)
+    );
+}
+
+/// Every location of the shipped developer, browser, application and view-only Windows rules,
+/// next to the data that must never be picked up with it.
+#[test]
+fn windows_tool_and_app_caches_are_found_whole_and_their_neighbours_are_not() {
+    let owner = tempfile::tempdir().unwrap();
+    let base = fixture_root(&owner);
+    let cleanable = [
+        "cargo/registry/cache",
+        "cargo/registry/src",
+        "cargo/git/db",
+        "cargo/git/checkouts",
+        "gradle/caches",
+        "gradle/wrapper/dists",
+        "gradle/daemon",
+        "home/.nuget/packages",
+        "local/NuGet/v3-cache",
+        "local/NuGet/plugins-cache",
+        "local/go-build",
+        "home/go/pkg/mod/cache/download",
+        "local/Yarn/Cache",
+        "local/Yarn/Berry/cache",
+        "home/.bun/install/cache",
+        "local/Mozilla/Firefox/Profiles/a1.default/cache2",
+        "local/Mozilla/Firefox/Profiles/a1.default/startupCache",
+        "local/Mozilla/Firefox/Profiles/b2.work/cache2",
+        "roaming/Code/Cache",
+        "roaming/Code/Code Cache",
+        "roaming/Code/GPUCache",
+        "roaming/Code - Insiders/Cache",
+        "roaming/discord/Cache",
+        "roaming/Slack/Code Cache",
+        "roaming/Microsoft/Teams/GPUCache",
+    ];
+    let view_only = [
+        "local/uv/cache",
+        "home/.m2/repository",
+        "local/ms-playwright",
+        "local/Microsoft/Windows/Explorer",
+        "drive/Windows.old",
+        "drive/Windows/SoftwareDistribution/Download",
+        "roaming/Code/CachedData",
+        "roaming/Code/CachedExtensionVSIXs",
+        "local/AMD/DxCache",
+        "local/AMD/DxcCache",
+        "local/AMD/GLCache",
+        "local/AMD/VkCache",
+    ];
+    let kept = [
+        "cargo/bin",
+        "cargo/registry/index",
+        "gradle/jdks",
+        "gradle/init.d",
+        "home/.m2/wrapper",
+        "home/.bun/install/global",
+        "home/go/bin",
+        "home/go/pkg/mod/example.com",
+        "local/uv/tools",
+        "local/Yarn/Data",
+        "local/Mozilla/Firefox/Profiles/a1.default/settings",
+        "roaming/Mozilla/Firefox/Profiles/a1.default/cache2",
+        "roaming/Code/User",
+        "roaming/Code/Backups",
+        "roaming/Code/Local Storage",
+        "roaming/discord/Local Storage",
+        "roaming/Slack/IndexedDB",
+        "roaming/Unlisted/Cache",
+        "drive/Windows/SoftwareDistribution/DataStore",
+    ];
+    for path in cleanable.iter().chain(&view_only).chain(&kept) {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+        std::fs::write(base.join(path).join("payload"), b"data").unwrap();
+    }
+    // Both look like a project of the user's own, which project rules recognize by name.
+    for inside in ["cargo/registry/src/example-1.0", "home/.m2/repository/x"] {
+        for name in ["node_modules", "__pycache__"] {
+            std::fs::create_dir_all(base.join(inside).join(name)).unwrap();
+            std::fs::write(base.join(inside).join(name).join("a.pyc"), b"data").unwrap();
+        }
+        std::fs::write(base.join(inside).join("package.json"), b"{}").unwrap();
+    }
+    let own = base.join("home/project");
+    std::fs::create_dir_all(own.join("__pycache__")).unwrap();
+    std::fs::write(own.join("__pycache__/a.pyc"), b"data").unwrap();
+
+    let mut rules: Vec<_> = load_platform_junk_rules()
+        .unwrap()
+        .into_iter()
+        .filter(|rule| {
+            matches!(
+                rule.root_kind.as_str(),
+                "windows_developer_cache"
+                    | "windows_browser_cache"
+                    | "windows_app_cache"
+                    | "windows_review_cache"
+            )
+        })
+        .collect();
+    for rule in &mut rules {
+        rule.platform = "any".into();
+    }
+    let evidence = PlatformJunkEvidence::precompute_with_layout(
+        &rules,
+        |_| None,
+        Vec::new(),
+        LayoutDiscoveryLimits::default(),
+        CancellationToken::new(),
+        |anchor| {
+            let path = match anchor {
+                "home" => "home",
+                "local_app_data" => "local",
+                "roaming_app_data" => "roaming",
+                "cargo_home" => "cargo",
+                "gradle_user_home" => "gradle",
+                "system_drive" => "drive",
+                "windows_directory" => "drive/Windows",
+                _ => return None,
+            };
+            Some(base.join(path))
+        },
+    );
+    assert!(evidence.layout_failure().is_none());
+    let rows = scan(&base, &rules, &evidence);
+    let found = |policy| {
+        rows.iter()
+            .filter(|row| row.execution_policy == policy)
+            .map(|row| row.path.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected = |paths: &[&str]| {
+        paths
+            .iter()
+            .map(|path| {
+                let native: PathBuf = base.join(path).components().collect();
+                native.to_string_lossy().into_owned()
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        found(JunkExecutionPolicy::NativeRevalidationRequired),
+        expected(&cleanable)
+    );
+    let platform_only: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row.rule_id.starts_with("windows."))
+        .filter(|row| row.execution_policy == JunkExecutionPolicy::ReportOnly)
+        .map(|row| row.path.clone())
+        .collect();
+    assert_eq!(platform_only, expected(&view_only));
+    for row in rows.iter().filter(|row| platform_only.contains(&row.path)) {
+        assert!(row.project_execution_blocker().is_some());
+        assert_eq!(
+            crate::junk::organization::organize(row).category,
+            crate::junk::organization::JunkCategory::Review
+        );
+    }
+    // Project rules still apply outside the caches, and only there.
+    let projects: Vec<_> = rows
+        .iter()
+        .filter(|row| !row.rule_id.starts_with("windows."))
+        .map(|row| row.path.clone())
+        .collect();
+    let own: PathBuf = own.join("__pycache__").components().collect();
+    assert_eq!(projects, [own.to_string_lossy().into_owned()]);
+}
+
 #[test]
 fn custom_cargo_outputs_need_own_ordinary_markers_and_refresh_content_after_reuse() {
     let owner = tempfile::tempdir().unwrap();

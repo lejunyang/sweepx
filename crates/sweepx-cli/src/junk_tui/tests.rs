@@ -1234,3 +1234,16 @@ fn returning_from_items_defers_refresh_until_the_native_worker_releases_its_leas
     assert!(provider.pending_item_refresh.is_none());
     stop_adapter_fixture(&mut provider, &rows);
 }
+
+#[test]
+fn every_view_only_place_says_where_to_clean_it_instead() {
+    for rule in sweepx_core::junk::platform::load_platform_junk_rules().unwrap() {
+        assert_eq!(
+            view_only_reason(&rule.id).is_some(),
+            rule.report_only,
+            "{}",
+            rule.id
+        );
+        assert!(!(rule.report_only && cleanup_effect(&rule.id).is_some()));
+    }
+}

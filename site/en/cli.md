@@ -378,6 +378,29 @@ The two quantities are not interchangeable, so the substitution is always visibl
 silent. An allocation that is merely a lower bound does not win by being the nominally correct
 field: an exactly known file size carries more information. When neither is exact, the
 allocation-derived evidence is kept, because its reason code explains why the size is missing.
+
+### Developer tool, browser and application caches on Windows
+
+On Windows the junk page and `junk --system` also look in the places below. For those that can be cleaned, the vendor documents that the contents are downloaded or created again; the others only show their size.
+
+| Location | Cleanable | Afterwards |
+|---|---|---|
+| Cargo `registry\cache`, `registry\src`, `git\db`, `git\checkouts` | Yes | The next build downloads them again |
+| Gradle `caches`, `wrapper\dists`, `daemon` | Yes | The next build downloads them again |
+| NuGet `%USERPROFILE%\.nuget\packages`, `v3-cache`, `plugins-cache` | Yes | Every project must restore its packages once |
+| Go `go-build` and the module download cache | Yes | The next build creates or downloads them again |
+| Yarn and Bun global download caches | Yes | The next install downloads them again |
+| Firefox `cache2` and `startupCache` of every profile | Yes | Firefox creates them again |
+| `Cache`, `Code Cache`, `GPUCache` of VS Code, Discord, Slack and classic Teams | Yes | The application creates them again; quit it first |
+| uv cache | View only | Use `uv cache clean` |
+| Maven local repository | View only | May hold packages you installed yourself |
+| Browsers downloaded by Playwright | View only | Use `npx playwright uninstall` |
+| Thumbnail and icon cache | View only | Use Temporary files in Windows Settings |
+| `Windows.old` and Windows Update downloads | View only | Use Temporary files in Windows Settings |
+| VS Code `CachedData` and `CachedExtensionVSIXs`, AMD shader caches | View only | The vendor does not say they can be removed |
+
+Absolute `CARGO_HOME` and `GRADLE_USER_HOME` values take precedence. Settings, sign-ins, extensions, backups of unsaved files and browser profiles are not in these places. Each cache is one item; a `node_modules` inside it is not listed by itself. View-only places do not count towards the junk page total and cannot be selected. On Linux and macOS, uv and JetBrains in the cache directory are view only too: uv forbids direct removal, and the JetBrains folder also holds Local History. Sources are linked in the [classification contract](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md).
+
 ### Browser render caches
 
 Windows regular/deep scans also report NVIDIA DXCache/GLCache/NV_Cache, DirectX D3DSCache, the current temporary directory, WSL/WER diagnostics and Hugging Face Hub cache. Temporary, diagnostic and model roots require separate review and cannot enter generic whole-root Trash. Hub discovery respects absolute `HF_HUB_CACHE`, legacy `HUGGINGFACE_HUB_CACHE`, `HF_HOME` and `XDG_CACHE_HOME` configuration in that order. Custom-named Cargo output roots require their own ordinary `CACHEDIR.TAG` and `.rustc_info.json`, with current bounded content evidence; they remain report-only. Size, age and names do not establish disposability. Parent/child totals count only outer candidates, and link/permission gaps remain incomplete. See the [classification contract](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md).
