@@ -11,6 +11,7 @@ use sweepx_i18n::Locale;
 use sweepx_model::IdentityEvidence;
 use sweepx_model::{HumanSizeUnit, NativeAbsolutePath, NativeName, ObjectType, ScannedEntry};
 
+pub(crate) mod moved;
 pub(crate) mod progress;
 mod protected;
 pub(crate) mod reviewed;
@@ -121,7 +122,10 @@ pub(crate) fn trash_session_candidate(
     if cancel.is_cancelled() {
         return Err("cancelled".into());
     }
-    candidate.submit().map_err(|error| error.to_string())
+    candidate
+        .sized(row.logical_bytes())
+        .submit()
+        .map_err(|error| error.to_string())
 }
 
 /// Validate native lineage without enumerating a wide NTFS parent for every selected sibling.
@@ -489,6 +493,8 @@ pub(crate) struct TrashCandidate {
     /// object.
     #[cfg(windows)]
     identity: Option<sweepx_platform::EntryIdentity>,
+    /// Size shown to the user, remembered with the moved item.
+    bytes: Option<u128>,
 }
 
 impl TrashCandidate {
@@ -554,12 +560,14 @@ impl TrashCandidate {
                 return Err(TrashError::Changed);
             }
         }
+        let bytes = metadata.is_file().then(|| metadata.len().into());
         Ok(Self {
             path,
             metadata,
             important,
             #[cfg(windows)]
             identity,
+            bytes,
         })
     }
 
@@ -574,18 +582,38 @@ impl TrashCandidate {
         &self.path
     }
 
+    /// Adds the size of a directory's contents, which is only known from the scan.
+    pub(crate) fn sized(
+        mut self,
+        bytes: &sweepx_model::EvidenceValue<sweepx_model::DecimalU128>,
+    ) -> Self {
+        if let sweepx_model::EvidenceValue::Known { value } = bytes {
+            self.bytes = Some(value.0);
+        }
+        self
+    }
+
     /// Whether the caller must obtain an explicit confirmation before moving this target.
     pub(crate) fn requires_confirmation(&self) -> bool {
         self.important
     }
 
     pub(crate) fn submit(self) -> Result<(), TrashError> {
+        let bytes = self.bytes;
+        let origin = self.path.clone();
+        let identity = sweepx_platform::removal::identify(&origin).ok();
+        let mut place = None;
         self.submit_with(|path| {
-            move_to_system_trash(path).map_err(|error| TrashError::Backend {
-                detail: with_programs_using(path, error.to_string()),
-                cross_filesystem_linux: linux_cross_filesystem_trash(path),
-            })
-        })
+            place = move_to_system_trash(path, identity.as_ref()).map_err(|error| {
+                TrashError::Backend {
+                    detail: with_programs_using(path, error.to_string()),
+                    cross_filesystem_linux: linux_cross_filesystem_trash(path),
+                }
+            })?;
+            Ok(())
+        })?;
+        moved::remember(&origin, place, identity, bytes);
+        Ok(())
     }
 
     // Keep final native checks and outcome reconciliation around the single OS adapter seam.
@@ -629,22 +657,40 @@ fn with_programs_using(path: &Path, detail: String) -> String {
 /// authorization or its service. Foundation's system call is still synchronous and cannot be
 /// hard-cancelled; callers must not claim cancellation proves that a move did not happen.
 /// Some macOS versions omit Finder's Put Back action; recovery by moving out of Trash remains.
-fn move_to_system_trash(path: &Path) -> Result<(), trash::Error> {
+/// Returns where the item is now and the Trash's record about it, when that is known.
+fn move_to_system_trash(
+    path: &Path,
+    identity: Option<&sweepx_platform::EntryIdentity>,
+) -> Result<Option<(PathBuf, Option<PathBuf>)>, trash::Error> {
     progress::phase("system");
     #[cfg(windows)]
     {
-        windows_recycle::recycle(path)
+        let _ = identity;
+        Ok(windows_recycle::recycle(path)?.and_then(moved::recycled))
     }
     #[cfg(target_os = "macos")]
     {
-        use trash::macos::{DeleteMethod, TrashContextExtMacos};
-        let mut context = trash::TrashContext::new();
-        context.set_delete_method(DeleteMethod::NsFileManager);
-        context.delete(path)
+        let _ = identity;
+        use objc2_foundation::{NSFileManager, NSString, NSURL};
+        // capture() admits only UTF-8 paths here.
+        let spelling = path.to_str().ok_or_else(|| trash::Error::Unknown {
+            description: "the path is not UTF-8".into(),
+        })?;
+        let url = NSURL::fileURLWithPath(&NSString::from_str(spelling));
+        let mut place = None;
+        NSFileManager::defaultManager()
+            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut place))
+            .map_err(|error| trash::Error::Unknown {
+                description: format!("trashItemAtURL failed: {error}"),
+            })?;
+        Ok(place
+            .and_then(|url| url.path())
+            .map(|path| (PathBuf::from(path.to_string()), None)))
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        trash::delete(path)
+        trash::delete(path)?;
+        Ok(moved::find(path, identity))
     }
 }
 
@@ -664,6 +710,11 @@ pub(crate) enum TrashError {
     Backend {
         detail: String,
         cross_filesystem_linux: bool,
+    },
+    /// Removing at once stopped partway. What was removed is gone.
+    Removal {
+        removed: u64,
+        detail: String,
     },
     OutcomeUnknown,
 }
@@ -704,6 +755,10 @@ impl std::fmt::Display for TrashError {
             Self::Backend { detail, .. } => {
                 write!(formatter, "operating-system Trash rejected the item: {detail}")
             }
+            Self::Removal { removed, detail } => write!(
+                formatter,
+                "direct deletion stopped after {removed} objects: {detail}"
+            ),
             Self::OutcomeUnknown => formatter.write_str(
                 "Trash returned success but the source path still exists; inspect the Trash before retrying",
             ),

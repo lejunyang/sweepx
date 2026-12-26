@@ -253,6 +253,7 @@ impl JunkProvider for Provider {
                 self.report = None;
                 for key in std::mem::take(&mut self.trash_keys) {
                     self.events.push_back(JunkEvent::TrashResult {
+                        removed: None,
                         key,
                         error: Some("Cleanup stopped; refresh this package".into()),
                     });
@@ -332,6 +333,7 @@ impl JunkProvider for Provider {
                 };
                 for key in keys {
                     self.events.push_back(JunkEvent::TrashResult {
+                        removed: None,
                         key,
                         error: error.clone(),
                     });

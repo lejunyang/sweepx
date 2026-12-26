@@ -34,8 +34,15 @@ use crate::{
 mod together;
 use together::{CLEAN_TOGETHER, Together};
 
+mod session_trash;
+use session_trash::TrashPanel;
+pub use session_trash::{EmptiedItems, MovedItems, SessionTrash};
+
 /// Digits select pages, so a workspace never holds more than nine.
 pub const MAX_WORKSPACE_PAGES: usize = 9;
+
+/// Same key on every page, so no page uses it for itself.
+const EMPTY_TRASH: char = 'E';
 
 /// How often the frame looks for keys and repaints while nothing happens.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
@@ -151,6 +158,8 @@ enum PageMessage {
     KeyTaken,
     /// The pending key selects another page.
     Switch(usize),
+    /// The pending key asks to remove for good what the session moved to the Trash.
+    EmptyTrash,
     /// The pending key asks to clean what all pages have selected.
     CleanTogether,
     Painted,
@@ -248,6 +257,10 @@ impl BrowserEventSource for PageEvents {
         };
         if let Some(target) = self.switch_target(&key) {
             self.outbox.send(PageMessage::Switch(target));
+            return Ok(None);
+        }
+        if key.code == KeyCode::Char(EMPTY_TRASH) && !self.typing {
+            self.outbox.send(PageMessage::EmptyTrash);
             return Ok(None);
         }
         if key.code == KeyCode::Char(CLEAN_TOGETHER) && !self.typing {
@@ -425,6 +438,7 @@ struct Workspace {
     exit: Option<PageExit>,
     notes: Vec<String>,
     cleanups: Arc<Mutex<Cleanups>>,
+    trash: Option<TrashPanel>,
     together: Together,
 }
 
@@ -463,21 +477,25 @@ impl Workspace {
             exit: None,
             notes: Vec::new(),
             cleanups: Arc::default(),
+            trash: None,
             together: Together::new(locale, unit),
         })
     }
 
-    fn notice(&self) -> Option<String> {
-        self.together.notice(&self.slots, self.active)
+    /// Lines below the page bar: what a cleanup over all pages would take, and what this session
+    /// moved to the Trash.
+    fn notices(&self) -> Vec<String> {
+        let together = self.together.notice(&self.slots, self.active);
+        let trash = self.trash.as_ref().and_then(TrashPanel::notice);
+        together.into_iter().chain(trash).collect()
     }
 
-    /// Room of a page below the page bar and, while there is one, the notice line.
+    /// Room of a page below the page bar and the notice lines.
     fn page_area(&self, terminal: Size) -> Size {
+        let used = 1 + self.notices().len() as u16;
         Size {
             width: terminal.width,
-            height: terminal
-                .height
-                .saturating_sub(1 + u16::from(self.notice().is_some())),
+            height: terminal.height.saturating_sub(used),
         }
     }
 
@@ -582,6 +600,10 @@ impl Workspace {
     }
 
     /// Another page still moving files to Trash; leaving now would stop it halfway.
+    fn emptying_trash(&self) -> bool {
+        self.trash.as_ref().is_some_and(TrashPanel::is_emptying)
+    }
+
     fn cleaning_elsewhere(&self, page: usize) -> Option<usize> {
         self.slots.iter().enumerate().position(|(index, slot)| {
             index != page && slot.running.is_some() && slot.shared.surface().state.cleaning
@@ -589,6 +611,12 @@ impl Workspace {
     }
 
     fn request_exit(&mut self, page: usize, exit: PageExit) {
+        if exit.code < 128 && !self.quit_warning && self.emptying_trash() {
+            self.notes.extend(exit.notes);
+            self.open(page);
+            self.quit_warning = true;
+            return;
+        }
         // Ctrl-C and termination always win; an ordinary quit first shows unfinished cleanup.
         if exit.code < 128
             && !self.quit_warning
@@ -624,6 +652,12 @@ impl Workspace {
                 self.waiting = Waiting::Nothing;
                 if page == self.active && target != self.active {
                     self.open(target);
+                }
+            }
+            PageMessage::EmptyTrash => {
+                self.waiting = Waiting::Nothing;
+                if let Some(trash) = &mut self.trash {
+                    trash.open();
                 }
             }
             PageMessage::CleanTogether => {
@@ -677,6 +711,15 @@ impl Workspace {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if let Some(trash) = &mut self.trash {
+            if trash.is_open() && is_interrupt(&key) {
+                self.exit = Some(interrupted());
+                return;
+            }
+            if trash.key(&key) {
+                return;
+            }
+        }
         if self.together.is_open() && is_interrupt(&key) {
             self.exit = Some(interrupted());
             return;
@@ -699,6 +742,9 @@ impl Workspace {
     }
 
     fn close(&mut self) {
+        if let Some(trash) = &mut self.trash {
+            trash.close();
+        }
         for slot in &self.slots {
             if let Some(page) = &slot.running {
                 page.termination.0.store(CLOSE_PAGE, Ordering::Release);
@@ -733,11 +779,19 @@ impl Workspace {
         ])
         .areas(area);
         self.render_bar(frame, bar);
-        if let Some(text) = self.notice() {
+        let notices = self.notices();
+        if !notices.is_empty() {
             frame.render_widget(
-                Paragraph::new(text).style(Style::default().add_modifier(Modifier::BOLD)),
+                Paragraph::new(notices.join("\n"))
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
                 notice,
             );
+        }
+        if let Some(trash) = &self.trash
+            && trash.is_open()
+        {
+            trash.render(frame, body);
+            return;
         }
         if self.together.is_open() {
             self.together.render(frame, body, &self.slots);
@@ -872,6 +926,9 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
             workspace.notes.extend(exit.notes);
             return Ok(exit.code);
         }
+        if let Some(trash) = &mut workspace.trash {
+            trash.update();
+        }
         workspace.together.update(&workspace.slots);
         workspace.resize(workspace.page_area(terminal.size()?));
         // Keys are handed over one at a time. A key typed ahead after a page switch must reach
@@ -924,14 +981,17 @@ fn poll<E: BrowserEventSource, T: TerminationFlag>(
 ///
 /// The first page is shown at once. Pages marked [`WorkspacePage::in_background`] start with it,
 /// the others when first opened. Number keys, Tab and Shift-Tab switch pages, and `C` cleans what
-/// all of them have selected.
+/// all of them have selected. `trash` knows what the pages move to the Trash, so that it can be
+/// removed for good from any of them.
 pub fn run_workspace(
     locale: Locale,
     unit: HumanSizeUnit,
     pages: Vec<WorkspacePage>,
     first: usize,
+    trash: Arc<dyn SessionTrash>,
 ) -> Result<u8, BrowserError> {
     let mut workspace = Workspace::new(locale, unit, pages)?;
+    workspace.trash = Some(TrashPanel::new(trash, locale, unit));
     workspace.active = first.min(workspace.slots.len() - 1);
     let result = (|| {
         #[cfg(unix)]

@@ -47,7 +47,7 @@ pub use grouped::JunkGrouping;
 pub use inspection::JunkInspection;
 mod review;
 mod targets;
-pub use review::JunkTrashReview;
+pub use review::{JunkReviewMode, JunkTrashReview};
 
 /// Shared presentation data; no display field can authorize filesystem operations.
 pub trait JunkRow: Send + Sync {
@@ -97,6 +97,11 @@ pub trait JunkRow: Send + Sync {
     fn allows_permanent_delete(&self) -> bool {
         false
     }
+    /// Whether this is a cache its owner rebuilds or downloads again, so that removing it at once
+    /// may be offered with an ordinary confirmation.
+    fn rebuilds_itself(&self) -> bool {
+        false
+    }
     /// Enter opens a specialized item inventory before raw directory descendants.
     fn opens_items(&self) -> bool {
         false
@@ -124,6 +129,14 @@ pub enum JunkOutcome {
     Partial,
     Cancelled,
     Failed,
+}
+
+/// What removing an item at once did to the free space of its volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RemovedSpace {
+    /// Growth of the free space while the item was removed, if both readings succeeded. Other
+    /// programs write meanwhile, so this can be less than the item's size or zero.
+    pub freed: Option<u64>,
 }
 
 /// UI events converted from worker observations. Providers bound their queues and payloads.
@@ -180,7 +193,12 @@ pub enum JunkEvent {
         replaced: bool,
     },
     /// Result from the separate Trash worker; success removes this selected row.
-    TrashResult { key: String, error: Option<String> },
+    TrashResult {
+        key: String,
+        error: Option<String>,
+        /// Set when the item was removed at once instead of moved to Trash.
+        removed: Option<RemovedSpace>,
+    },
     /// Coalesced cleanup status. System work units are OS-defined, never bytes freed.
     /// A zero work total means an unknown total with a known removed-entry count.
     TrashProgress {
@@ -310,8 +328,13 @@ pub trait JunkProvider {
             Err("batch directory review unavailable".into())
         }
     }
-    /// Capture explicit permanent mode; never inferred from a recycling failure.
-    fn preview_permanent_delete(&mut self, _keys: &[String]) -> Result<JunkTrashReview, String> {
+    /// Capture an explicitly chosen mode that removes items at once; never inferred from a
+    /// recycling failure.
+    fn preview_removal(
+        &mut self,
+        _keys: &[String],
+        _mode: JunkReviewMode,
+    ) -> Result<JunkTrashReview, String> {
         Err("direct deletion is unavailable for this selection".into())
     }
     /// Confirm the provider's retained native target, not a display path or a new key lookup.
@@ -580,13 +603,18 @@ impl JunkModel {
         if self.apply_quarantine_event(&event) {
             return;
         }
-        if let JunkEvent::TrashResult { key, error } = event {
+        if let JunkEvent::TrashResult {
+            key,
+            error,
+            removed,
+        } = event
+        {
             self.dirty = true;
             if let Some(view) = &mut self.grouped {
                 view.preview = None;
             }
             self.trash_pending.remove(&key);
-            self.record_cleanup(&key, error.as_deref());
+            self.record_cleanup(&key, error.as_deref(), removed);
             if self.trash_pending.is_empty() {
                 self.cleanup_status.clear();
             }
@@ -1096,7 +1124,7 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
                 .scroll((model.trash_preview_offset, 0))
                 .wrap(Wrap { trim: false })
                 .block(Block::default().borders(Borders::ALL).title(
-                    if model.can_offer_permanent(keys) {
+                    if model.offered_removal(keys).is_some() {
                         model.text(
                             "放入回收站 · Enter 确认 · p 直接删除 · Esc 取消",
                             "Move to Trash · Enter Confirm · p Direct deletion · Esc Cancel",
@@ -1590,9 +1618,9 @@ pub fn run_junk_loop<
         if let Some(keys) = &model.trash_preview {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => model.trash_preview = None,
-                KeyCode::Char('p') if model.can_offer_permanent(keys) => {
+                KeyCode::Char('p') if model.offered_removal(keys).is_some() => {
                     let keys = model.trash_preview.take().unwrap();
-                    model.review_permanent(keys, provider);
+                    model.review_removal(keys, provider);
                 }
                 KeyCode::Up => {
                     model.trash_preview_offset = model.trash_preview_offset.saturating_sub(1)

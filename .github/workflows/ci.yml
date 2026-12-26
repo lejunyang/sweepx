@@ -293,7 +293,10 @@ jobs:
       - name: Move throwaway tool caches to the Windows Recycle Bin
         if: matrix.capability_os == 'windows'
         shell: pwsh
-        run: cargo test --locked --target ${{ matrix.target }} --package sweepx-cli --test recycle_bin -- --ignored --nocapture --test-threads=1
+        run: |
+          cargo test --locked --target ${{ matrix.target }} --package sweepx-cli --test recycle_bin -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --target ${{ matrix.target }} --package sweepx-cli --bin sweepx native_trash_gives_back -- --ignored --nocapture --test-threads=1
       - name: Exercise macOS bulk directory enumeration
         if: matrix.capability_os == 'macos'
         run: >-

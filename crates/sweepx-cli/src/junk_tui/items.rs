@@ -221,6 +221,7 @@ impl JunkProvider for NpxProvider {
                 self.inventory = None;
                 for key in std::mem::take(&mut self.trash_keys) {
                     self.events.push_back(JunkEvent::TrashResult {
+                        removed: None,
                         key,
                         error: Some("Cleanup stopped; refresh this installation".into()),
                     });
@@ -286,7 +287,11 @@ impl JunkProvider for NpxProvider {
                 self.busy = false;
                 self.inventory = None;
                 for (key, error) in results {
-                    self.events.push_back(JunkEvent::TrashResult { key, error });
+                    self.events.push_back(JunkEvent::TrashResult {
+                        key,
+                        error,
+                        removed: None,
+                    });
                 }
             }
         }

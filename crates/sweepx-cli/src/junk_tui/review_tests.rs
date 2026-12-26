@@ -683,11 +683,11 @@ fn explicit_permanent_mode_issues_a_new_binding_and_can_be_cancelled_without_rem
     let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
     let (_owner, mut provider, row, _bin) = fixture();
     let recycle = provider.preview_reviewed_trash(&row.key).unwrap();
-    assert!(!recycle.permanent);
+    assert_eq!(recycle.mode, JunkReviewMode::Trash);
     let permanent = provider
-        .preview_permanent_delete(std::slice::from_ref(&row.key))
+        .preview_removal(std::slice::from_ref(&row.key), JunkReviewMode::RemoveAll)
         .unwrap();
-    assert!(permanent.permanent);
+    assert_eq!(permanent.mode, JunkReviewMode::RemoveAll);
     assert_ne!(permanent.operation, recycle.operation);
     assert!(provider.confirm_reviewed_trash(recycle.operation).is_err());
     provider.dismiss_reviewed_trash(permanent.operation);
@@ -708,7 +708,7 @@ fn confirmed_permanent_review_executes_native_removal_and_reconciles_the_view() 
     let source = row.row.observed_native_path().unwrap();
     provider.preview_reviewed_trash(&row.key).unwrap();
     let preview = provider
-        .preview_permanent_delete(std::slice::from_ref(&row.key))
+        .preview_removal(std::slice::from_ref(&row.key), JunkReviewMode::RemoveAll)
         .unwrap();
     provider.confirm_reviewed_trash(preview.operation).unwrap();
     wait_move(&mut provider).unwrap();
@@ -1009,5 +1009,64 @@ fn native_direct_delete_cancellation_reports_partial_changes_without_removing_th
     );
     assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
     assert_eq!(ordinary_native_object_count(&source), before - 1);
+    close(&mut provider);
+}
+
+#[test]
+fn only_known_caches_rebuild_themselves() {
+    use crate::trash_command::reviewed::rebuilds_itself;
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (_owner, mut provider, row, _bin) = fixture();
+    let mut candidate = row.row.candidate.clone();
+    candidate.project_context = None;
+    let mut check = |rule: &str, path: &str, policy| {
+        candidate.rule_id = rule.into();
+        candidate.path = path.into();
+        candidate.execution_policy = policy;
+        rebuilds_itself(&candidate)
+    };
+    use JunkExecutionPolicy::{NativeRevalidationRequired as Checked, ReportOnly};
+    assert!(check("tool.npm-cache", "/c/_cacache", Checked));
+    assert!(!check("tool.npm-cache", "/c/_cacache", ReportOnly));
+    assert!(check("linux.xdg-user-cache", "/h/.cache/mozilla", Checked));
+    // Unknown contents, user data and project output.
+    assert!(!check("linux.xdg-user-cache", "/h/.cache/torch", Checked));
+    assert!(!check("macos.user-caches", "/h/Library/Caches/x", Checked));
+    for rule in [
+        "windows.user-temp",
+        "windows.huggingface-cache",
+        "windows.crash-diagnostics",
+        "rust.target",
+        "node.modules",
+        "tool.pnpm-store",
+        "tool.npm-npx",
+    ] {
+        assert!(!check(rule, "/x", Checked), "{rule}");
+    }
+    close(&mut provider);
+}
+
+#[test]
+fn a_removed_cache_is_gone_at_once_and_other_directories_are_refused() {
+    use crate::trash_command::{moved, reviewed::remove_cache};
+    let _gate = SESSION_FIXTURE_GATE.lock().unwrap();
+    let (owner, mut provider, row, _bin) = fixture();
+    let source = row.row.observed_native_path().unwrap();
+    let cancel = CancellationToken::new();
+    assert!(remove_cache(&row.row, &cancel).is_err());
+    assert!(source.join("payload").exists());
+
+    let mut cache = (*row.row).clone();
+    cache.candidate.rule_id = "tool.pip-cache".into();
+    cache.candidate.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
+    cache.candidate.blockers.clear();
+    cache.candidate.project_context = None;
+    let trashed = moved::summary();
+    let space = remove_cache(&cache, &cancel).unwrap();
+    assert!(space.freed.is_some());
+    assert!(!source.exists());
+    assert!(owner.path().join("Cargo.toml").exists());
+    // It never went through the Trash.
+    assert_eq!(moved::summary(), trashed);
     close(&mut provider);
 }

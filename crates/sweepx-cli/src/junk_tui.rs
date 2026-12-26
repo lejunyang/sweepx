@@ -15,8 +15,8 @@ use sweepx_core::junk::session::{
 use sweepx_i18n::Locale;
 use sweepx_model::{ByteValue, HumanSizeUnit, ScanSort};
 use sweepx_tui::junk::{
-    JunkEvent, JunkInspection, JunkIssueKind, JunkOutcome, JunkProvider, JunkRow, run_junk_browser,
-    run_junk_page,
+    JunkEvent, JunkInspection, JunkIssueKind, JunkOutcome, JunkProvider, JunkReviewMode, JunkRow,
+    RemovedSpace, run_junk_browser, run_junk_page,
 };
 use sweepx_tui::{PageExit, PageHost};
 mod cleanup;
@@ -313,6 +313,10 @@ impl JunkRow for Row {
             && self.allows_reviewed_trash()
             && (self.rule() != "windows.user-temp" || self.allows_batch_review())
     }
+    fn rebuilds_itself(&self) -> bool {
+        crate::trash_command::reviewed::rebuilds_itself(&self.row.candidate)
+            && self.allows_reviewed_trash()
+    }
     fn retained_bytes(&self) -> usize {
         self.row.estimated_retained_bytes().saturating_add(2048)
     }
@@ -430,7 +434,7 @@ struct Provider {
     // Kept across revisions: cancelled Base rows still occupy this private registry.
     retained: usize,
     rejected: bool,
-    trash: Option<Receiver<(String, Result<(), String>)>>,
+    trash: Option<Receiver<(String, cleanup::Outcome)>>,
     cleanup_queue: VecDeque<cleanup::Job>,
     cleanup_targets: BTreeMap<String, Arc<Row>>,
     cleanup_progress: Option<crate::trash_command::progress::Shared>,
@@ -1098,9 +1102,14 @@ impl Provider {
                 if result.is_ok() {
                     self.confirmed_moves(std::slice::from_ref(&key));
                 }
+                let (removed, error) = match result {
+                    Ok(removed) => (removed, None),
+                    Err(error) => (None, Some(error)),
+                };
                 Some(JunkEvent::TrashResult {
                     key,
-                    error: result.err(),
+                    error,
+                    removed,
                 })
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -1223,11 +1232,12 @@ impl JunkProvider for Provider {
     ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
         self.prepare_reviews(keys)
     }
-    fn preview_permanent_delete(
+    fn preview_removal(
         &mut self,
         keys: &[String],
+        mode: JunkReviewMode,
     ) -> Result<sweepx_tui::junk::JunkTrashReview, String> {
-        self.prepare_reviews_mode(keys, true)
+        self.prepare_reviews_mode(keys, mode)
     }
     fn dismiss_reviewed_trash(&mut self, operation: u64) {
         if self
@@ -1490,7 +1500,11 @@ impl JunkProvider for Provider {
             .session
             .suspend_auto_refresh()
             .map_err(|error| error.to_string())?;
-        self.queue_cleanup(rows, crate::trash_command::trash_session_candidate, pause)
+        self.queue_cleanup(
+            rows,
+            |row, cancel| crate::trash_command::trash_session_candidate(row, cancel).map(|()| None),
+            pause,
+        )
     }
     fn close(&mut self) {
         if !self.closed {

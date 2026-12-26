@@ -18,9 +18,16 @@ pub(crate) fn keys(text: &str) -> VecDeque<Event> {
 /// Not a key: the scripted user waits here for work that ignores keys, such as a running move.
 pub(crate) const PAUSE: Event = Event::FocusLost;
 
+/// Not a key either: the scripted user goes on once a page has noted `entry`.
+fn noted(entry: &str) -> Event {
+    Event::Paste(entry.into())
+}
+
 /// Delivers every key as fast as the workspace asks, then waits like an idle keyboard.
 struct Script {
     events: VecDeque<Event>,
+    /// What the pages have noted so far.
+    log: Log,
     /// Ends a test that would otherwise wait forever for a missing reaction.
     deadline: Instant,
 }
@@ -29,6 +36,7 @@ impl Script {
     fn new(events: VecDeque<Event>) -> Self {
         Self {
             events,
+            log: Log::default(),
             deadline: Instant::now() + Duration::from_secs(20),
         }
     }
@@ -36,7 +44,14 @@ impl Script {
 
 impl BrowserEventSource for Script {
     fn poll_event(&mut self, timeout: Duration) -> io::Result<Option<Event>> {
-        if let Some(event) = self.events.pop_front() {
+        if let Some(Event::Paste(entry)) = self.events.front()
+            && self.log.lock().unwrap().contains(entry)
+        {
+            self.events.pop_front();
+        }
+        if !matches!(self.events.front(), Some(Event::Paste(_)))
+            && let Some(event) = self.events.pop_front()
+        {
             if event == PAUSE {
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -102,12 +117,24 @@ pub(crate) fn drive(
     pages: Vec<WorkspacePage>,
     events: VecDeque<Event>,
 ) -> (u8, Vec<String>, String) {
+    drive_noting(pages, events, &Log::default())
+}
+
+/// Drives pages whose notes in `log` the events wait for.
+fn drive_noting(
+    pages: Vec<WorkspacePage>,
+    events: VecDeque<Event>,
+    log: &Log,
+) -> (u8, Vec<String>, String) {
     let mut workspace = Workspace::new(Locale::EnUs, HumanSizeUnit::Bytes, pages).unwrap();
     let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
     let code = run_loop(
         &mut workspace,
         &mut terminal,
-        &mut Script::new(events),
+        &mut Script {
+            log: Arc::clone(log),
+            ..Script::new(events)
+        },
         &PageTermination::default(),
     )
     .unwrap();
@@ -399,6 +426,157 @@ fn a_page_learns_once_that_another_page_cleaned_something() {
     assert_eq!(*told.lock().unwrap(), ["viewer"]);
 }
 
+/// Moves two items when a page first runs; one of them cannot be removed when asked to fail.
+struct Moved {
+    items: AtomicUsize,
+    emptied: AtomicUsize,
+    fail: bool,
+    /// Waits for the stop request instead of finishing.
+    hang: bool,
+}
+
+impl SessionTrash for Moved {
+    fn moved(&self) -> MovedItems {
+        MovedItems {
+            items: self.items.load(Ordering::SeqCst),
+            bytes: 30,
+            partial_size: false,
+        }
+    }
+
+    fn empty(&self, stop: &AtomicBool, done: &dyn Fn(usize)) -> EmptiedItems {
+        self.emptied.fetch_add(1, Ordering::SeqCst);
+        done(1);
+        while self.hang && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let kept = usize::from(self.fail || self.hang);
+        self.items.store(kept, Ordering::SeqCst);
+        EmptiedItems {
+            items: 2 - kept,
+            freed: Some(25),
+            failures: (0..kept)
+                .map(|_| ("/origin/kept".into(), "denied".into()))
+                .collect(),
+        }
+    }
+}
+
+fn drive_trash(moved: Arc<Moved>, events: VecDeque<Event>) -> (Vec<String>, String) {
+    let log = Log::default();
+    let mut workspace = Workspace::new(
+        Locale::EnUs,
+        HumanSizeUnit::Bytes,
+        vec![recorder("one", &log)],
+    )
+    .unwrap();
+    workspace.trash = Some(TrashPanel::new(moved, Locale::EnUs, HumanSizeUnit::Bytes));
+    let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
+    run_loop(
+        &mut workspace,
+        &mut terminal,
+        &mut Script::new(events),
+        &PageTermination::default(),
+    )
+    .unwrap();
+    let screen = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(Cell::symbol)
+        .collect();
+    workspace.close();
+    (workspace.join(), screen)
+}
+
+fn moved(items: usize, fail: bool, hang: bool) -> Arc<Moved> {
+    Arc::new(Moved {
+        items: AtomicUsize::new(items),
+        emptied: AtomicUsize::new(0),
+        fail,
+        hang,
+    })
+}
+
+#[test]
+fn moved_items_are_removed_only_after_the_question_and_its_result_is_shown() {
+    // Refused with Esc: nothing removed, the page never saw the keys and the line stays.
+    let trash = moved(2, false, false);
+    let mut events = keys("aE");
+    events.extend([PAUSE, press(KeyCode::Esc)]);
+    events.extend(keys("bq"));
+    let (notes, screen) = drive_trash(Arc::clone(&trash), events);
+    assert_eq!(trash.emptied.load(Ordering::SeqCst), 0);
+    assert_eq!(notes, ["one:ab"]);
+    assert!(
+        screen.contains("Moved 2 items to the Trash, 30 B"),
+        "{screen}"
+    );
+
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter), PAUSE, PAUSE]);
+    events.extend(keys("cq"));
+    let (notes, screen) = drive_trash(Arc::clone(&trash), events);
+    assert_eq!(trash.emptied.load(Ordering::SeqCst), 1);
+    assert_eq!(notes, ["one:c"]);
+    assert!(
+        screen.contains("Removed 2 items from the Trash for good, 25 B more free space"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_key_is_ordinary_text_while_typing_and_does_nothing_without_moved_items() {
+    let trash = moved(2, false, false);
+    let mut events = keys("/E");
+    events.push_back(press(KeyCode::Enter));
+    events.extend(keys("q"));
+    let (notes, _) = drive_trash(Arc::clone(&trash), events);
+    assert_eq!(notes, ["one:E"]);
+
+    let none = moved(0, false, false);
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter)]);
+    events.extend(keys("dq"));
+    let (notes, screen) = drive_trash(Arc::clone(&none), events);
+    assert_eq!(notes, ["one:d"]);
+    assert_eq!(none.emptied.load(Ordering::SeqCst), 0);
+    assert!(!screen.contains("Trash"), "{screen}");
+}
+
+#[test]
+fn items_that_stay_are_explained_and_quitting_warns_while_removing() {
+    let trash = moved(2, true, false);
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter), PAUSE, PAUSE]);
+    // The explanation takes this key; Ctrl-C still leaves at once.
+    events.extend(keys("x"));
+    events.push_back(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    let (notes, screen) = drive_trash(trash, events);
+    assert_eq!(notes, ["one:"]);
+    assert!(screen.contains("1 could not be removed"), "{screen}");
+    assert!(
+        screen.contains("/origin/kept") && screen.contains("denied"),
+        "{screen}"
+    );
+
+    let trash = moved(2, false, true);
+    let mut events = keys("E");
+    events.extend([PAUSE, press(KeyCode::Enter), PAUSE]);
+    events.extend(keys("q"));
+    events.push_back(PAUSE);
+    events.extend(keys("q"));
+    let (notes, screen) = drive_trash(Arc::clone(&trash), events);
+    // The first quit only warned; the page started again and the second one stopped the work.
+    assert_eq!(notes, ["one:", "one:"]);
+    assert!(screen.contains("Cleanup is still running"), "{screen}");
+    assert_eq!(trash.items.load(Ordering::SeqCst), 1);
+}
+
 /// A view with a selection that answers the steps of a cleanup over several pages. `stuck` never
 /// answers, like a page with another window open.
 fn picker(name: &'static str, items: usize, stuck: bool, log: &Log) -> WorkspacePage {
@@ -414,6 +592,8 @@ fn picker(name: &'static str, items: usize, stuck: bool, log: &Log) -> Workspace
             ..PageState::default()
         };
         let mut ticks = 0;
+        host.events.report(state.clone());
+        note("ready".into());
         loop {
             if host.termination.termination_signal().is_some() {
                 return Ok(PageExit::default());
@@ -472,13 +652,28 @@ fn one_answer_cleans_the_selections_of_all_pages_one_after_another() {
             picker("none", 0, false, log),
         ]
     };
+    let ready = |log: &Log| {
+        log.lock().unwrap().clear();
+        let mut events =
+            VecDeque::from(["one", "two", "none"].map(|name| noted(&format!("{name} ready"))));
+        // The frame takes what the pages report in its next turn.
+        events.push_back(PAUSE);
+        events.extend(keys("C"));
+        events.extend([noted("two open [\"/one\"]"), PAUSE, PAUSE]);
+        events
+    };
+    let steps = |log: &Log| {
+        let mut steps = log.lock().unwrap().clone();
+        steps.retain(|step| !step.ends_with(" ready"));
+        steps
+    };
     // Esc leaves every page's confirmation and cleans nothing.
-    let mut events = VecDeque::from([PAUSE]);
-    events.extend(keys("C"));
-    events.extend([PAUSE, PAUSE, press(KeyCode::Esc), PAUSE, PAUSE]);
+    let mut events = ready(&log);
+    events.push_back(press(KeyCode::Esc));
+    events.extend([noted("one dismiss"), noted("two dismiss"), PAUSE, PAUSE]);
     events.extend(keys("q"));
-    let (_, _, screen) = drive(pages(&log), events);
-    let mut seen = std::mem::take(&mut *log.lock().unwrap());
+    let (_, _, screen) = drive_noting(pages(&log), events, &log);
+    let mut seen = steps(&log);
     assert_eq!(seen[..2], ["one open []", "two open [\"/one\"]"]);
     seen[2..].sort();
     assert_eq!(seen[2..], ["one dismiss", "two dismiss"]);
@@ -487,19 +682,14 @@ fn one_answer_cleans_the_selections_of_all_pages_one_after_another() {
         "{screen}"
     );
 
-    let mut events = VecDeque::from([PAUSE]);
-    events.extend(keys("C"));
-    // The script gets one turn of the frame for each event, and Enter means nothing before the
-    // whole question is on screen.
-    events.extend([PAUSE; 5]);
+    let mut events = ready(&log);
     events.push_back(press(KeyCode::Enter));
-    // Pages out of sight work in slower steps.
-    events.extend([PAUSE; 14]);
+    events.extend([noted("two done"), PAUSE, PAUSE]);
     events.extend(keys("q"));
-    let (code, _, screen) = drive(pages(&log), events);
+    let (code, _, screen) = drive_noting(pages(&log), events, &log);
     assert_eq!(code, 0);
     assert_eq!(
-        *log.lock().unwrap(),
+        steps(&log),
         [
             "one open []",
             "two open [\"/one\"]",
@@ -518,16 +708,18 @@ fn one_answer_cleans_the_selections_of_all_pages_one_after_another() {
 #[test]
 fn the_question_names_every_page_and_says_why_one_is_left_out() {
     let log = Log::default();
-    let mut events = VecDeque::from([PAUSE]);
+    let mut events = VecDeque::from([noted("one ready"), noted("two ready"), PAUSE]);
     events.extend(keys("C"));
+    events.push_back(noted("one open []"));
     events.extend([PAUSE; 5]);
     events.push_back(Event::Key(KeyEvent::new(
         KeyCode::Char('c'),
         KeyModifiers::CONTROL,
     )));
-    let (code, _, screen) = drive(
+    let (code, _, screen) = drive_noting(
         vec![picker("one", 2, false, &log), picker("two", 3, true, &log)],
         events,
+        &log,
     );
     assert_eq!(code, 130);
     for text in [
@@ -538,7 +730,9 @@ fn the_question_names_every_page_and_says_why_one_is_left_out() {
     ] {
         assert!(screen.contains(text), "{text}: {screen}");
     }
-    assert_eq!(*log.lock().unwrap(), ["one open []"]);
+    let mut seen = log.lock().unwrap().clone();
+    seen.retain(|step| !step.ends_with(" ready"));
+    assert_eq!(seen, ["one open []"]);
 }
 
 #[test]
