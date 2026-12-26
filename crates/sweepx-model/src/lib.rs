@@ -1353,6 +1353,23 @@ impl NativeLocatorEvidence {
         identity: &ScanObjectIdentity,
         scan_id: &ScanId,
     ) -> Result<(), ScanEntryIdError> {
+        if !matches!(
+            identity.volume_or_mount_identity,
+            IdentityEvidence::Known { .. }
+        ) {
+            self.validate_for_identity(identity, scan_id)?;
+            return Err(ScanEntryIdError::InvalidFormat);
+        }
+        self.validate_for_opening(identity, scan_id)
+    }
+
+    /// Same as [`Self::validate_for_execution`], except that an ordinary file may lack its own
+    /// mount identity as long as it is on the same device as the directory holding it.
+    fn validate_for_opening(
+        &self,
+        identity: &ScanObjectIdentity,
+        scan_id: &ScanId,
+    ) -> Result<(), ScanEntryIdError> {
         self.validate_for_identity(identity, scan_id)?;
         if !matches!(
             identity.platform_file_identity,
@@ -1360,12 +1377,14 @@ impl NativeLocatorEvidence {
         ) || !matches!(
             identity.filesystem_object_domain_identity,
             IdentityEvidence::Known { .. }
-        ) || !matches!(
-            identity.volume_or_mount_identity,
-            IdentityEvidence::Known { .. }
         ) {
             return Err(ScanEntryIdError::InvalidFormat);
         }
+        let file_beside_its_parent = self.entry.object_type == ObjectType::File
+            && self.parent_reopen_recipe.last().is_some_and(|parent| {
+                parent.filesystem_object_domain_identity
+                    == self.entry.filesystem_object_domain_identity
+            });
         self.scan_root_absolute_path
             .as_ref()
             .ok_or(ScanEntryIdError::InvalidFormat)?
@@ -1388,10 +1407,11 @@ impl NativeLocatorEvidence {
             ) || !matches!(
                 component.filesystem_object_domain_identity,
                 IdentityEvidence::Known { .. }
-            ) || !matches!(
+            ) || (!matches!(
                 component.volume_or_mount_identity,
                 IdentityEvidence::Known { .. }
-            ) {
+            ) && !(file_beside_its_parent && component.entry_id == self.entry.entry_id))
+            {
                 return Err(ScanEntryIdError::InvalidFormat);
             }
         }
@@ -1580,6 +1600,25 @@ impl ScannedEntry {
             .as_ref()
             .ok_or(ScanEntryIdError::InvalidFormat)?;
         locator.validate_for_execution(identity, &self.scan_id)?;
+        Ok(Some(locator))
+    }
+
+    /// Like [`Self::executable_native_locator`], for finding the entry again on this host.
+    ///
+    /// The macOS bulk listing reports no mount identity for ordinary files. Such a file is
+    /// accepted when it is on the same device as the directory holding it. The caller has to
+    /// compare the identity of what it opens before it changes anything.
+    pub fn openable_native_locator(
+        &self,
+    ) -> Result<Option<&NativeLocatorEvidence>, ScanEntryIdError> {
+        let Some(locator) = self.validated_native_locator()? else {
+            return Ok(None);
+        };
+        let identity = self
+            .identity
+            .as_ref()
+            .ok_or(ScanEntryIdError::InvalidFormat)?;
+        locator.validate_for_opening(identity, &self.scan_id)?;
         Ok(Some(locator))
     }
 }
@@ -2112,6 +2151,32 @@ mod tests {
             unknown_type.validate_for_execution(&identity, &scan_id),
             Err(ScanEntryIdError::InvalidFormat)
         );
+    }
+
+    #[test]
+    fn a_file_without_its_own_mount_can_only_be_opened_beside_its_parent() {
+        let (scan_id, mut identity, mut locator) = child_locator_fixture();
+        let unknown = IdentityEvidence::unknown(ReasonCode::UnknownIdentity);
+        identity.volume_or_mount_identity = unknown.clone();
+        locator.entry.volume_or_mount_identity = unknown.clone();
+        locator.entry.object_type = ObjectType::File;
+        assert!(locator.validate_for_execution(&identity, &scan_id).is_err());
+        assert!(locator.validate_for_opening(&identity, &scan_id).is_ok());
+
+        let mut directory = locator.clone();
+        directory.entry.object_type = ObjectType::Directory;
+        assert!(directory.validate_for_opening(&identity, &scan_id).is_err());
+
+        let mut parent = locator.clone();
+        parent.parent_reopen_recipe[1].volume_or_mount_identity = unknown;
+        assert!(parent.validate_for_opening(&identity, &scan_id).is_err());
+
+        let elsewhere = IdentityEvidence::known(FilesystemObjectDomainIdentity {
+            device: 9_999.into(),
+        });
+        identity.filesystem_object_domain_identity = elsewhere.clone();
+        locator.entry.filesystem_object_domain_identity = elsewhere;
+        assert!(locator.validate_for_opening(&identity, &scan_id).is_err());
     }
 
     #[test]
