@@ -2194,14 +2194,9 @@ mod tests {
         );
         assert!(evidence.layout_failure().is_none());
         let project = JunkService::built_in().unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         let scan = |root: PathBuf, snapshot: &PlatformJunkEvidence| {
             crate::scan_junk(
                 &crate::ScanRequest { roots: vec![root] },
-                None,
                 &project.with_platform(&rules, snapshot),
                 None,
             )
@@ -2285,18 +2280,14 @@ mod tests {
         let root = fixture.path().canonicalize().unwrap();
         let nested = root.join("Homebrew/downloads");
         std::fs::create_dir_all(&nested).unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         // Both a wider root and a known root scanned on its own must use the same path binding.
         for scan_root in [&root, &root.join("Homebrew")] {
-            let scan = crate::scan_with_store(
-                &context,
+            let scan = crate::scan_for_output(
                 &crate::ScanRequest {
                     roots: vec![scan_root.clone()],
                 },
                 None,
+                &crate::CancellationToken::new(),
             )
             .unwrap();
             let mut expected = BTreeSet::from([scan_root.clone()]);
@@ -2311,10 +2302,10 @@ mod tests {
                 }
             }
             let observed = scan
-                .summary
+                .summary()
                 .roots
                 .iter()
-                .chain(&scan.summary.entries)
+                .chain(&scan.summary().entries)
                 .filter(|entry| entry.object_type == sweepx_model::ObjectType::Directory)
                 .map(|entry| {
                     let path = super::super::git::native_path(entry)

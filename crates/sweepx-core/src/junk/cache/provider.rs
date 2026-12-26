@@ -1193,14 +1193,10 @@ mod tests {
         let empty_evidence = PlatformJunkEvidence::default();
         let project_classifier = project.with_platform(&[], &empty_evidence);
         let old_context = project_classifier.classification_context_digest().unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         let request = crate::ScanRequest {
             roots: vec![root.clone()],
         };
-        let old = crate::scan_junk(&request, None, &project_classifier, None).unwrap();
+        let old = crate::scan_junk(&request, &project_classifier, None).unwrap();
         assert!(old.decisions.is_empty());
         junk_cache::write(
             &cache,
@@ -1257,7 +1253,7 @@ mod tests {
             let plan = provider.plan_entries(root, &[child]).unwrap();
             assert!(matches!(&plan[0], PlannedEntry::ReuseFile(file)
                 if file.logical_bytes == u128::from(fs::symlink_metadata(root.join("file")).unwrap().len())));
-            let fresh = crate::scan_junk(&request, None, &classifier, Some(&provider)).unwrap();
+            let fresh = crate::scan_junk(&request, &classifier, Some(&provider)).unwrap();
             assert_eq!(
                 fresh.decisions.len(),
                 1,

@@ -437,8 +437,10 @@ pub(super) fn append_human_ranking(
 mod tests {
     use super::*;
     use std::fs;
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(target_os = "macos")]
+    use sweepx_model::ReasonCode;
     use sweepx_platform::ScanResourceLimits;
 
     fn fixture_root(fixture: &tempfile::TempDir) -> PathBuf {
