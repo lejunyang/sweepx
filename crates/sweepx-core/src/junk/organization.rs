@@ -122,10 +122,22 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         "windows.nvidia-shader-cache" => named(Applications, "NVIDIA"),
         "windows.directx-shader-cache" => named(Applications, "DirectX"),
         "windows.huggingface-cache" => named(DeveloperTools, "Hugging Face"),
-        "macos.user-caches"
-        | "linux.xdg-user-cache"
-        | "windows.packaged-app-cache"
-        | "windows.packaged-app-local-cache" => location(Applications, source),
+        "linux.xdg-user-cache" => match source.file_name().and_then(|name| name.to_str()) {
+            Some("google-chrome" | "google-chrome-beta" | "google-chrome-unstable") => {
+                named(Browsers, "Google Chrome")
+            }
+            Some("microsoft-edge" | "microsoft-edge-beta" | "microsoft-edge-dev") => {
+                named(Browsers, "Microsoft Edge")
+            }
+            Some("BraveSoftware") => named(Browsers, "Brave"),
+            Some("chromium") => named(Browsers, "Chromium"),
+            Some("vivaldi") => named(Browsers, "Vivaldi"),
+            Some("mozilla") => named(Browsers, "Firefox"),
+            _ => location(Applications, source),
+        },
+        "macos.user-caches" | "windows.packaged-app-cache" | "windows.packaged-app-local-cache" => {
+            location(Applications, source)
+        }
         "macos.tencent-meeting-cache" => named(Applications, "Tencent Meeting"),
         "macos.xcode-derived-data" => named(DeveloperTools, "Xcode"),
         "macos.cargo-registry-cache" => named(DeveloperTools, "Cargo"),
@@ -240,6 +252,15 @@ mod tests {
             JunkCategory::Review
         );
         assert!(!organize_location("macos.user-caches", "/Caches/Chrome-ish").named_application);
+        for (path, owner) in [
+            ("/home/me/.cache/google-chrome", "Google Chrome"),
+            ("/home/me/.cache/mozilla", "Firefox"),
+        ] {
+            let browser = organize_location("linux.xdg-user-cache", path);
+            assert_eq!(browser.category, JunkCategory::Browsers);
+            assert_eq!(browser.owner_label, owner);
+        }
+        assert!(!organize_location("linux.xdg-user-cache", "/c/google-chromes").named_application);
         assert!(!organize_location("macos.chromium-cache", "/Caches/Chrome-ish").named_application);
         assert_eq!(
             organize_location(
