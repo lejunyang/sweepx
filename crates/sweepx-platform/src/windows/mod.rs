@@ -15,6 +15,10 @@ mod live_identity;
 #[cfg(windows)]
 pub use live_identity::read_live_identity;
 
+/// Read-only process observations: what runs, and which processes hold an object open.
+#[cfg(windows)]
+pub mod activity;
+
 /// Native directory validation and explicitly confirmed identity-bound permanent removal.
 #[cfg(windows)]
 pub mod permanent;

@@ -612,7 +612,7 @@ pub(crate) fn execute(
         config.cache.as_path()
     };
     if config.tool == "pnpm" {
-        sweepx_core::tools::scoped_activity::check_scopes(&[activity], cancel)?;
+        sweepx_core::tools::scoped_activity::check_store(activity, cancel)?;
     }
     if config.tool == "pnpm" {
         if models {
@@ -635,12 +635,12 @@ pub(crate) fn execute(
                         if ordinal.is_multiple_of(64)
                             || last_check.elapsed() >= Duration::from_secs(1)
                         {
-                            sweepx_core::tools::scoped_activity::check_scopes(&[activity], cancel)?;
+                            sweepx_core::tools::scoped_activity::check_store(activity, cancel)?;
                             last_check = std::time::Instant::now();
                         }
                         let current =
                             sweepx_core::managed_cache::revalidate_pnpm_file(file, cancel)?;
-                        crate::trash_command::trash_observed_file(&current, None, None, cancel)
+                        crate::trash_command::trash_store_file(&current, cancel)
                     })();
                     ordinal += 1;
                     if result.is_ok() {
