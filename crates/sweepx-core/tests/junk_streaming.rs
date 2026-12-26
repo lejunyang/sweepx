@@ -36,7 +36,6 @@ fn wide_junk_directory_continues_beyond_the_former_cumulative_byte_budget() {
             ScannerOptions {
                 accelerated_preview: false,
                 retain_directory_index: false,
-                retain_file_index: false,
                 resource_limits: limits,
                 ..Default::default()
             },
@@ -45,7 +44,6 @@ fn wide_junk_directory_continues_beyond_the_former_cumulative_byte_budget() {
             &[ScanRoot::new(root.clone()).unwrap()],
             &CancellationToken::new(),
             &service,
-            None,
         )
         .unwrap()
     };

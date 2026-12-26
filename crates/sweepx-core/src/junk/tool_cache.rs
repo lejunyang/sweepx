@@ -478,7 +478,6 @@ mod tests {
             &[sweepx_platform::ScanRoot::new(root.to_path_buf()).unwrap()],
             &CancellationToken::new(),
             &service.with_platform(&rules, &evidence),
-            None,
         )
         .unwrap();
         let aggregates = scanned

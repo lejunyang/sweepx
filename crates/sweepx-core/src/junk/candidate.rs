@@ -401,102 +401,6 @@ fn platform_execution_policy(rule: &PlatformJunkRule) -> JunkExecutionPolicy {
     }
 }
 
-/// Rebuilds transient interpretation of cached filesystem/rule facts for this invocation.
-///
-/// Filesystem reuse cannot prove current tool configuration or Git state. Tool answers come from
-/// the supplied snapshot; missing answers remain unknown. Git enrichment requires a separate
-/// current observation, so old Git confidence is discarded and an explicit blocker is retained.
-/// Unknown rule IDs decline rather than being silently interpreted by a different rule.
-pub fn refresh_candidate_interpretation(
-    mut candidate: JunkCandidate,
-    project_rules: &[JunkRule],
-    platform_rules: &[PlatformJunkRule],
-    evidence: &PlatformJunkEvidence,
-) -> Option<JunkCandidate> {
-    let is_project = project_rules
-        .iter()
-        .any(|rule| rule.id == candidate.rule_id);
-    let platform_rule = platform_rules
-        .iter()
-        .find(|rule| rule.id == candidate.rule_id);
-    if !is_project && platform_rule.is_none() {
-        return None;
-    }
-    if let Some(rule) = platform_rule
-        && matches!(
-            rule.match_kind.as_str(),
-            "verified_browser_cache" | "verified_cache_root" | "verified_known_root"
-        )
-        && candidate.source_entry.as_ref().is_none_or(|entry| {
-            !evidence.matches_layout_root(rule, entry)
-                && !evidence
-                    .temporary_scope_depth(rule, entry)
-                    .is_some_and(|depth| depth <= 1)
-        })
-    {
-        // A valid filesystem cache does not establish the current discovery scope or layout.
-        // Decline a row whose native object is absent from this invocation's snapshot. The
-        // caller separately reports incomplete discovery, so omission cannot claim an empty scope.
-        return None;
-    }
-    candidate.git = None;
-    candidate.classification = is_project.then(|| "known_generated".to_string());
-    candidate.confidence = is_project.then(|| "medium".to_string());
-    candidate.activity = None;
-    candidate.stale_formats.clear();
-    candidate.blockers.clear();
-    candidate.execution_policy = project_rules
-        .iter()
-        .find(|rule| rule.id == candidate.rule_id)
-        .map(|rule| rule.execution_policy.into())
-        .unwrap_or_else(|| {
-            platform_rule
-                .map(platform_execution_policy)
-                .unwrap_or(JunkExecutionPolicy::NativeRevalidationRequired)
-        });
-    candidate.project_format = project_rules
-        .iter()
-        .find(|rule| rule.id == candidate.rule_id)
-        .and_then(|rule| rule.content_format)
-        .map(super::format::ProjectFormatEvidence::not_checked);
-    candidate.project_context = project_rules
-        .iter()
-        .find(|rule| rule.id == candidate.rule_id)
-        .and_then(|rule| rule.context_profile)
-        .map(super::manifest::ProjectContextEvidence::not_checked);
-    candidate.reset_project_format_interpretation();
-    if let Some(rule) = platform_rule
-        && tool_reported_root_for(&rule.root_kind).is_some()
-    {
-        let current = candidate
-            .source_entry
-            .as_ref()
-            .and_then(|entry| classify_tool_root(rule, entry, evidence));
-        if current.is_none() {
-            candidate
-                .blockers
-                .push("tool_evidence_not_revalidated".into());
-        }
-        candidate.activity = Some(
-            current
-                .unwrap_or(ToolRootActivity::Unknown)
-                .code()
-                .to_string(),
-        );
-        candidate.stale_formats = candidate
-            .source_entry
-            .as_ref()
-            .map(|entry| superseded_format_generations(rule, entry, evidence))
-            .unwrap_or_default();
-    }
-    if is_project {
-        candidate
-            .blockers
-            .push("git_evidence_not_revalidated".into());
-    }
-    Some(candidate)
-}
-
 /// The size to report for a junk candidate, and which quantity it actually is.
 ///
 /// `potentially_reclaimable_bytes` is derived from filesystem allocation, and the Windows adapter
@@ -608,7 +512,6 @@ mod execution_tests {
                 roots: vec![root.clone()],
             },
             &service,
-            None,
         )
         .unwrap();
         let aggregates = scan
@@ -684,34 +587,6 @@ mod execution_tests {
             assert_eq!(
                 std::fs::read(root.join(name).join("personal-data")).unwrap(),
                 b"preserve this payload"
-            );
-        }
-        #[cfg(target_os = "macos")]
-        for row in rows {
-            let restored =
-                crate::junk::cache::StoredJunkCandidate::from_candidate(&row).into_candidate();
-            assert_eq!(restored.execution_policy, JunkExecutionPolicy::NotChecked);
-            assert_eq!(
-                restored.project_execution_blocker(),
-                Some("rule_evidence_not_revalidated")
-            );
-            let mut changed_rules = service.project_rules().to_vec();
-            let rule = changed_rules
-                .iter_mut()
-                .find(|rule| rule.id == row.rule_id)
-                .unwrap();
-            rule.execution_policy = sweepx_catalog::junk::ProjectExecutionPolicy::ReportOnly;
-            let refreshed = refresh_candidate_interpretation(
-                restored,
-                &changed_rules,
-                &[],
-                &PlatformJunkEvidence::default(),
-            )
-            .unwrap();
-            assert_eq!(refreshed.execution_policy, JunkExecutionPolicy::ReportOnly);
-            assert_eq!(
-                refreshed.project_execution_blocker(),
-                Some("project_report_only")
             );
         }
     }

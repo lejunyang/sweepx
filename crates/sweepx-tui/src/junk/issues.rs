@@ -20,24 +20,15 @@ pub enum JunkIssueKind {
     AppDiscovery,
     /// A location changed or could not be read for another reason.
     Unavailable,
-    /// Automatic change notification is unavailable.
-    Watch,
     /// Supplementary tool configuration could not be queried; file coverage is unaffected.
     ToolQuery,
-    /// Optional history could not be loaded or published; current file observations survive.
-    Cache,
 }
 
 impl JunkIssueKind {
     fn section(self) -> usize {
         match self {
             Self::NpmDiscovery | Self::AppDiscovery => 1,
-            Self::OtherVolume
-            | Self::SkippedEntry
-            | Self::LinkedEntry
-            | Self::Watch
-            | Self::Cache
-            | Self::ToolQuery => 2,
+            Self::OtherVolume | Self::SkippedEntry | Self::LinkedEntry | Self::ToolQuery => 2,
             _ => 0,
         }
     }
@@ -75,17 +66,9 @@ impl JunkIssueKind {
                 "部分位置读取失败或已发生变化",
                 "Some locations could not be read or have changed",
             ),
-            Self::Watch => (
-                "无法自动检测文件变化",
-                "Automatic change detection is unavailable",
-            ),
             Self::ToolQuery => (
                 "部分工具配置查询不可用",
                 "Some optional tool settings could not be queried",
-            ),
-            Self::Cache => (
-                "上次结果暂时不可用或未能保存",
-                "Previous results could not be loaded or saved",
             ),
         };
         if locale == Locale::ZhCn { zh } else { en }
@@ -243,10 +226,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exclusions_and_optional_cache_errors_are_separate_from_unchecked_tool_locations() {
+    fn exclusions_and_optional_queries_are_separate_from_unchecked_tool_locations() {
         let mut model = JunkModel::new(Locale::ZhCn, HumanSizeUnit::Bytes);
         model.record_issue(JunkIssueKind::SkippedEntry, "/app/socket".into());
-        model.record_issue(JunkIssueKind::Cache, "cache write refused".into());
+        model.record_issue(JunkIssueKind::ToolQuery, "npm config query refused".into());
         assert!(!model.has_unchecked_locations());
         model.record_issue(
             JunkIssueKind::NpmDiscovery,

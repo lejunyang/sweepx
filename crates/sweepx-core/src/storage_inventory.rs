@@ -83,7 +83,6 @@ fn observe_directories_with_cancel(
             &[root],
             cancel,
             &DirectoryRows,
-            None,
             &mut Deadline {
                 until: deadline,
                 cancel,

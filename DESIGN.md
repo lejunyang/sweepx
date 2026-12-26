@@ -850,7 +850,7 @@ crates/
   sweepx-canonical/         # JCS、domain-separated digest、fingerprint
   sweepx-platform/          # shared contracts + linux/macos/windows backend modules
   sweepx-scanner/           # scheduler、queues、budget、aggregate、cancel
-  sweepx-cache/             # generations、field provenance、spill/index
+  sweepx-cache/             # 状态目录：权限检查、句柄、大小上限
   sweepx-probe-host/        # first-party helper protocol/sandbox
   sweepx-catalog/           # schema/vm modules, package admission and built-in rules
   sweepx-safety/            # risk、protections、plan、approval、preflight；sealed permit

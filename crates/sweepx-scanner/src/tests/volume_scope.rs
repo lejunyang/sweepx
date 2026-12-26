@@ -246,14 +246,12 @@ impl JunkClassifier for LocalCandidate {
 fn compact_local_classification_keeps_data_markers_and_suppresses_alias_candidates() {
     let mut fixture = fixture(true);
     fixture.scanner.options.retain_directory_index = false;
-    fixture.scanner.options.retain_file_index = false;
     let result = fixture
         .scanner
         .scan_classified(
             &[ScanRoot::new(&fixture.root).unwrap()],
             &CancellationToken::new(),
             &LocalCandidate,
-            None,
         )
         .unwrap();
     assert!(result.summary.boundaries.is_empty());
@@ -327,7 +325,6 @@ fn selected_physical_alias_is_observed_when_logical_entrance_is_outside_refresh_
             &[ScanRoot::new(&fixture.root).unwrap()],
             &CancellationToken::new(),
             &LocalCandidate,
-            None,
             std::slice::from_ref(&fixture.alias),
             &mut observer,
         )
@@ -450,7 +447,6 @@ fn mixed_logical_and_physical_selections_do_not_skip_a_different_alias_subtree()
             &[ScanRoot::new(&fixture.root).unwrap()],
             &CancellationToken::new(),
             &Payload,
-            None,
             &[logical_a.clone(), physical_b.clone()],
             &mut observer,
         )
@@ -619,7 +615,6 @@ fn live_length_proposal_cannot_hide_firmlink_entrance_replaced_by_file() {
         &[ScanRoot::new(&fixture.root).unwrap()],
         &CancellationToken::new(),
         &LocalCandidate,
-        None,
     );
     assert!(matches!(
         result,
@@ -797,12 +792,7 @@ fn sink_cancel_at_root_acceptance_preserves_cancelled_summary_and_root_identity(
     };
     fixture
         .scanner
-        .scan_with_sink(
-            &[ScanRoot::new(&fixture.root).unwrap()],
-            &cancel,
-            None,
-            &mut sink,
-        )
+        .scan_with_sink(&[ScanRoot::new(&fixture.root).unwrap()], &cancel, &mut sink)
         .expect("sink cancellation during admission must not become scan_failed");
     assert_cancelled_root(&sink.inner.finish(), &fixture.root);
     assert_eq!(

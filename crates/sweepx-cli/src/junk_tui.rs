@@ -41,7 +41,7 @@ pub(crate) fn run(
     locale: Locale,
     unit: HumanSizeUnit,
     sort: ScanSort,
-    cache_state_root: Option<PathBuf>,
+    state_root: Option<PathBuf>,
     quarantine_base: Option<PathBuf>,
 ) -> ExitCode {
     #[cfg(not(target_os = "linux"))]
@@ -49,7 +49,7 @@ pub(crate) fn run(
         eprintln!("--quarantine-dir is available only for Linux temporary objects");
         return ExitCode::from(2);
     }
-    let provider = match start(roots, scope, locale, cache_state_root) {
+    let provider = match start(roots, scope, locale, state_root) {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("{error}");
@@ -77,7 +77,7 @@ pub(crate) fn run_page(
     locale: Locale,
     unit: HumanSizeUnit,
     sort: ScanSort,
-    cache_state_root: Option<PathBuf>,
+    state_root: Option<PathBuf>,
     host: &mut PageHost,
 ) -> Result<PageExit, String> {
     let scope = if folders.is_empty() {
@@ -85,7 +85,7 @@ pub(crate) fn run_page(
     } else {
         ScanScope::Directories
     };
-    let provider = start(folders, scope, locale, cache_state_root)?;
+    let provider = start(folders, scope, locale, state_root)?;
     run_junk_page(locale, unit, sort, provider, host)
 }
 
@@ -93,7 +93,7 @@ fn start(
     roots: Vec<PathBuf>,
     scope: ScanScope,
     locale: Locale,
-    cache_state_root: Option<PathBuf>,
+    state_root: Option<PathBuf>,
 ) -> Result<Provider, String> {
     let (scan_mode, mut request) = match scope {
         ScanScope::Regular(rule_ids) => {
@@ -104,13 +104,7 @@ fn start(
         ScanScope::Deep => ("deep", JunkSessionRequest::deep(roots)),
         ScanScope::Directories => ("custom", JunkSessionRequest::new(roots)),
     };
-    if let Some(root) = cache_state_root {
-        request.set_state_cache(root);
-    }
-    // An interactive cleanup result must remain available while the user reviews it. Cache
-    // writes can otherwise immediately replace a finished scan with another busy revision.
-    request.watch = false;
-    request.track_changes = true;
+    request.state_root = state_root;
     let candidate_byte_budget = request.limits.max_candidate_bytes;
     let session = JunkSession::start(request).map_err(|error| error.to_string())?;
     let mut provider = Provider::new(session);
@@ -125,7 +119,6 @@ struct Row {
     native_key: JunkCandidateKey,
     revision: u64,
     current: bool,
-    preview: bool,
     row: Arc<JunkSessionCandidate>,
 }
 impl JunkRow for Row {
@@ -202,7 +195,7 @@ impl JunkRow for Row {
     fn user_context(&self, locale: Locale) -> String {
         use sweepx_core::junk::candidate::JunkExecutionPolicy as Policy;
         let candidate = &self.row.candidate;
-        let (zh, en) = if self.preview || !self.current {
+        let (zh, en) = if !self.current {
             ("等待本次检查。", "Waiting for the current check.")
         } else if let Some(reason) = view_only_reason(&candidate.rule_id) {
             // Before the coverage note: these places are often partly unreadable, and reading
@@ -746,7 +739,7 @@ impl Provider {
         Some(JunkEvent::Candidate {
             revision: row.revision,
             current: row.current,
-            historical: row.preview || mutated,
+            historical: mutated,
             row,
         })
     }
@@ -836,7 +829,6 @@ impl Provider {
                         native_key: key,
                         revision,
                         current: false,
-                        preview: false,
                         row,
                     }))
                 });
@@ -921,8 +913,6 @@ impl Provider {
                         JunkSessionPhase::Rules => "rules",
                         JunkSessionPhase::Discovery => "discovery",
                         JunkSessionPhase::Supplementary => "supplementary",
-                        JunkSessionPhase::Cache => "cache",
-                        JunkSessionPhase::CacheWrite => "cache_write",
                         JunkSessionPhase::Traversal => "traversal",
                         #[cfg(target_os = "linux")]
                         JunkSessionPhase::TemporaryObjects => "temporary_objects",
@@ -963,7 +953,6 @@ impl Provider {
                     native_key: key,
                     revision,
                     current,
-                    preview: state == JunkSessionCandidateState::Historical,
                     row,
                 });
                 return self.admit(row);
@@ -1040,18 +1029,14 @@ impl Provider {
                     detail: error.detail,
                 });
             }
-            JunkSessionEventKind::Error(error)
-            | JunkSessionEventKind::CacheWarning(error)
-            | JunkSessionEventKind::WatchWarning(error) => {
+            JunkSessionEventKind::Error(error) => {
                 return Some(JunkEvent::Issue {
                     revision,
                     kind: match error.code {
-                        code if code.starts_with("cache_") => JunkIssueKind::Cache,
                         "npm_discovery_incomplete" => JunkIssueKind::NpmDiscovery,
                         "layout_discovery_incomplete" => JunkIssueKind::AppDiscovery,
                         "tool_query_failed" => JunkIssueKind::AppDiscovery,
                         "resource_limit" => JunkIssueKind::Capacity,
-                        "watch_unavailable" => JunkIssueKind::Watch,
                         _ => JunkIssueKind::Unavailable,
                     },
                     detail: error.detail,
@@ -1284,7 +1269,7 @@ impl JunkProvider for Provider {
         if !matches!(kind, "tool.npm-npx" | "tool.pnpm-store") {
             return Ok(None);
         }
-        if self.busy || self.mutation_busy() || !row.current || row.preview {
+        if self.busy || self.mutation_busy() || !row.current {
             return Err(if locale == Locale::ZhCn {
                 "请等待本次扫描完成，再查看包和版本。"
             } else {
@@ -1345,14 +1330,6 @@ impl JunkProvider for Provider {
         self.busy = true;
         Ok(())
     }
-    fn refresh_changed(&mut self) -> Result<(), String> {
-        if self.mutation_busy() {
-            return Err("cleanup is running".into());
-        }
-        self.session.refresh_changed().map_err(|e| e.to_string())?;
-        self.busy = true;
-        Ok(())
-    }
     fn refresh_after_items(&mut self, key: &str) -> Result<(), String> {
         let row = self.rows.get(key).ok_or("unknown candidate")?;
         let path = row
@@ -1375,7 +1352,7 @@ impl JunkProvider for Provider {
         if self.cleanup_overlaps(row) {
             return Err("this directory overlaps an active or queued cleanup target".into());
         }
-        if row.preview || row.revision != self.revision || row.row.directory_aggregate().is_none() {
+        if row.revision != self.revision || row.row.directory_aggregate().is_none() {
             return Err("refresh this item before opening its files".into());
         }
         let directory = row
@@ -1485,12 +1462,10 @@ impl JunkProvider for Provider {
         };
         if keys.is_empty()
             || rows.iter().any(|row| {
-                row.preview
-                    || (!row.current && !row.complete())
-                    || row.row.directory_aggregate().is_none()
+                (!row.current && !row.complete()) || row.row.directory_aggregate().is_none()
             })
         {
-            // Historical cache previews and incomplete observations need a full refresh.
+            // Incomplete observations need a full refresh.
             // A closed Base binding can instead request a fresh scoped recheck, without
             // becoming current or gaining Trash authority before that recheck completes.
             self.session.refresh_all()

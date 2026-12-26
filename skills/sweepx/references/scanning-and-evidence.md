@@ -128,28 +128,15 @@ Never say “exact disk usage,” “will free,” “unused,” or “safe to d
 
 ## Errors and cancellation
 
-Continue safe siblings only when the terminal contract says the scan remains valid. Keep every denial, race, provider error, timeout, resource limit, cache failure, boundary, skip, and incomplete reason visible. A cache write/corruption/lock/quota failure may cause SweepX to quarantine its cache and perform a cold live scan, but must not weaken scanning semantics. Lost correctness details make affected roots incomplete.
+Continue safe siblings only when the terminal contract says the scan remains valid. Keep every denial, race, provider error, timeout, resource limit, cache failure, boundary, skip, and incomplete reason visible. A failure to read or write saved folder sizes only means a full live scan; it must not weaken scanning semantics. Lost correctness details make affected roots incomplete.
 
 Retry only explicitly transient I/O/provider errors, at most twice inside the original deadline, using 50 ms then 200 ms exponential backoff plus 0–25% jitter. Do not retry permissions, protection, unsupported, read-only, boundary, or stable vanished errors.
 
-Request cancellation only through the structured control path:
-
-```sh
-sweepx cancel --operation-id "<operation-id>" --format json
-sweepx status --operation-id "<operation-id>" --watch --format ndjson
-```
-
-For a resumed watch, add `--after "<last-verified-durable-cursor>"`; omit it initially. `accepted` and `already_requested` are acknowledgements, not terminal cancellation, so keep consuming the same operation. On `already_terminal`, read the existing terminal snapshot/event and do not fabricate a new cancelled terminal. On `too_late_platform_submitted`, reconcile the action; never retry or label it cancelled without postcheck evidence.
-
-After a cancellation request, target stopping new root and directory admission within 250 ms; workers still obey their original bounded calls and checkpoints. A cancelled scan is logically terminal but incomplete. Include quarantined platform-call counts and never claim all resources stopped until the OS confirms it. Discard late results detached from the cancelled generation.
+`scan` and `junk` run in the foreground and store no operation record, so there is no cancel or status command. Interrupt the process you started to stop it. Output from an interrupted run is incomplete: discard it and scan again rather than treating it as evidence.
 
 ## Explain candidates
 
-Explain each current candidate before planning:
-
-```sh
-sweepx explain --scan-id "<scan-id>" --candidate-id "<candidate-id>" --format json
-```
+Explain each current candidate from the JSON of the same `sweepx junk --format json` run before planning; there is no separate explain command.
 
 Require the candidate to bind its current scan and retain:
 

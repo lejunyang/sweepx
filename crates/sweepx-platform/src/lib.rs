@@ -38,7 +38,6 @@ use sweepx_model::{
 use thiserror::Error;
 
 /// Persistent, bounded advisory notifications for interactive scan sessions.
-pub mod change_monitor;
 /// Bounded, handle-relative content streams for explicit content analyses.
 pub mod content;
 pub mod directory_changes;
@@ -1206,19 +1205,6 @@ pub trait PlatformScanner: Send + Sync {
         cancel: &CancellationToken,
     ) -> Result<RootAdmission<Self::DirectoryHandle>, PlatformError>;
 
-    /// Registers an admitted directory before traversal with a session's advisory listener.
-    /// Native backends use the retained handle where the OS permits it; no display-path reopen
-    /// may grant scan authority. Failure disables automatic refresh, not ordinary traversal.
-    fn monitor_directory(
-        &self,
-        _directory: &Self::DirectoryHandle,
-        _path: &Path,
-        _root: bool,
-        monitor: &change_monitor::ChangeMonitor,
-    ) {
-        monitor.report_unavailable("backend cannot register directory notifications");
-    }
-
     fn enumerate_children(
         &self,
         directory: &mut Self::DirectoryHandle,
@@ -1250,22 +1236,6 @@ pub trait PlatformScanner: Send + Sync {
         _child: &DirectoryEntryRecord,
     ) -> Option<CachedFileEntry> {
         None
-    }
-
-    /// Confirms a proposed cached logical length using current, handle-relative enumeration facts.
-    ///
-    /// Return true only for a no-follow ordinary file on the retained parent's device, with the
-    /// same logical length and a valid child binding. This does not establish execution authority,
-    /// allocation, hard-link uniqueness or an atomic snapshot. Missing current evidence must return
-    /// false so the scanner performs ordinary inspection. Callers still validate cache history.
-    /// The default disables this shortcut for backends without current enumeration metadata.
-    fn confirms_cached_file(
-        &self,
-        _parent: &Self::DirectoryHandle,
-        _child: &DirectoryEntryRecord,
-        _logical_bytes: u128,
-    ) -> bool {
-        false
     }
 
     /// Performs backend-specific, handle-relative child inspection.

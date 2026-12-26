@@ -138,7 +138,6 @@ fn exercise_selected_data_candidate(physical_entrance: bool) {
         HostPlatformScanner::new(),
         ScannerOptions {
             retain_directory_index: false,
-            retain_file_index: false,
             ..Default::default()
         },
     )
@@ -146,7 +145,6 @@ fn exercise_selected_data_candidate(physical_entrance: bool) {
         &[ScanRoot::new("/").unwrap()],
         &cancel,
         &GeneratedDirectory,
-        None,
         std::slice::from_ref(&candidate_path),
         &mut observer,
     )

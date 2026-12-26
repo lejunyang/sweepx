@@ -1175,7 +1175,7 @@ scanner/collector 的原 typed 元数据保留、cache preview 持久化和普�
 
 行字节计费使用不分配输出的 JSON counter；SHA-256 沿相同旧 domain/compact payload 字节串经固定 16 KiB 缓冲计算，同时得到 payload 长度。借用 envelope 的小型 header 计费不再次遍历 payload。保存借用 generation，由固定 16 KiB 文件缓冲直接写 compact JSON，不保留 payload clone、checksum 全文 Vec 或整份 pretty 编码；core 也直接移动 admission。实际编码上限沿用诊断的 65 MiB，超额在创建 generation 文件前拒绝，不相信 caller 的 `total_estimated_bytes`。最终 writer 再按实际写入字节设限，写入/flush/sync 错误不推进 current 指针；既有临时文件失败/崩溃恢复和原生路径语义未重构，不宣称原子多文件事务。旧 schema/checksum 及 pretty 格式读取兼容，当前行事实及回收准入没有改变。
 
-[受控对照入口](../../crates/sweepx-cache/examples/preview_compaction_bench.rs)在普通整数尺寸上独立求解保留阈值，并核对全部输入字节与数量被 retained/Others 覆盖。32 个父级各 64 个目录行，共 2,048 行，record cap 256；只发生遗漏的父级才有 Others。基线 cache 源码逐字取自 `c693171`，相同 driver 与 root lock 的 registry 版本/checksum 独立核对，两个二进制都是固定 Rust 1.98.0 的 lean 未优化 dev。先做两次独立等价调用，然后各三轮计时，第二轮反转先后顺序；全部输出 JSON 摘要及 147,156 编码字节一致。
+受控对照入口在普通整数尺寸上独立求解保留阈值，并核对全部输入字节与数量被 retained/Others 覆盖。32 个父级各 64 个目录行，共 2,048 行，record cap 256；只发生遗漏的父级才有 Others。基线 cache 源码逐字取自 `c693171`，相同 driver 与 root lock 的 registry 版本/checksum 独立核对，两个二进制都是固定 Rust 1.98.0 的 lean 未优化 dev。先做两次独立等价调用，然后各三轮计时，第二轮反转先后顺序；全部输出 JSON 摘要及 147,156 编码字节一致。
 
 本机 arm64 macOS 26.5.2/25F84 的纯 compaction 阶段，基线 31.71–32.49 秒、新 0.063–0.066 秒；两者全进程最大 RSS 都约 7 MB。本夹具无原生 IO、SweepX/OS 文件缓存或持久化；只证明额度压力下这条压缩算法的变化，不能推断默认缓存命中、文件扫描、实际保存、端到端 TUI、release 或 p95/p99。保存编码的副本去除由源代码及兼容性/失败回归核对，未取得原生保存阶段 RSS/性能测量。
 

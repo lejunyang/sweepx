@@ -197,34 +197,6 @@ impl sweepx_scanner::JunkClassifier for EveryDirectory {
     }
 }
 
-/// Only this immutable fixture supplies the file oracle; the native backend must still confirm
-/// each cached file's current type and length. This isolates the existing scanner cache path.
-struct FixtureFiles(std::collections::BTreeMap<std::path::PathBuf, u128>);
-
-impl sweepx_scanner::SubtreeReuse for FixtureFiles {
-    fn plan_entries(
-        &self,
-        _: &std::path::Path,
-        children: &[sweepx_platform::DirectoryEntryRecord],
-    ) -> Option<Vec<sweepx_scanner::PlannedEntry>> {
-        Some(
-            children
-                .iter()
-                .map(|child| match self.0.get(&child.path) {
-                    Some(bytes) => {
-                        sweepx_scanner::PlannedEntry::ReuseFile(sweepx_platform::CachedFileEntry {
-                            path: child.path.clone(),
-                            file_name: child.file_name.clone(),
-                            logical_bytes: *bytes,
-                        })
-                    }
-                    None => sweepx_scanner::PlannedEntry::Inspect(child.clone()),
-                })
-                .collect(),
-        )
-    }
-}
-
 fn assert_directory_oracle(
     scan: &sweepx_scanner::ClassifiedScan,
     oracle: &std::collections::BTreeMap<std::path::PathBuf, DirectoryOracle>,
@@ -324,7 +296,6 @@ fn native_live_lengths_match_full_file_observations_and_ordinary_walk_after_chan
     let scanner = Scanner::new(
         HostPlatformScanner::new(),
         ScannerOptions {
-            retain_file_index: false,
             ..Default::default()
         },
     );
@@ -348,20 +319,17 @@ fn native_live_lengths_match_full_file_observations_and_ordinary_walk_after_chan
                 &roots,
                 &CancellationToken::new(),
                 &EveryDirectory,
-                None,
                 &mut full_files,
             )
             .unwrap();
         let fast = scanner
-            .scan_classified(&roots, &CancellationToken::new(), &EveryDirectory, None)
+            .scan_classified(&roots, &CancellationToken::new(), &EveryDirectory)
             .unwrap();
         assert_directory_oracle(&full, &directories);
         assert_directory_oracle(&fast, &directories);
         assert_eq!(full_files.0, files);
         assert_eq!(fast.decisions, full.decisions);
         assert_eq!(fast.coverages, full.coverages);
-        assert_eq!(fast.observed_roots, full.observed_roots);
-        assert!(fast.dir_listings.is_empty());
         for aggregate in &fast.summary.aggregates {
             assert!(!matches!(
                 aggregate.filesystem_reported_allocated_bytes,
@@ -371,74 +339,6 @@ fn native_live_lengths_match_full_file_observations_and_ordinary_walk_after_chan
                 aggregate.unique_logical_bytes,
                 ByteValue::Known { .. }
             ));
-        }
-    }
-}
-
-#[test]
-#[ignore = "opt-in release native scan benchmark with an ordinary walk oracle; no Trash"]
-fn benchmark_native_cached_deep_tree() {
-    let owner = tempfile::tempdir().unwrap();
-    #[cfg(unix)]
-    let root = owner.path().canonicalize().unwrap();
-    #[cfg(windows)]
-    let root = owner.path().to_path_buf();
-    for shard in 0..32 {
-        for branch in 0..4 {
-            let directory = root.join(format!(
-                "{shard:02x}/{branch:02x}/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p"
-            ));
-            std::fs::create_dir_all(&directory).unwrap();
-            for file in 0..256 {
-                std::fs::write(directory.join(format!("payload-{file:03}")), [0u8; 37]).unwrap();
-            }
-        }
-    }
-    let mut oracle = std::collections::BTreeMap::new();
-    let mut files = std::collections::BTreeMap::new();
-    ordinary_facts(&root, &mut oracle, &mut files);
-    let fixture = FixtureFiles(files);
-    let scanner = Scanner::new(HostPlatformScanner::new(), ScannerOptions::default());
-    let no_file_index = Scanner::new(
-        HostPlatformScanner::new(),
-        ScannerOptions {
-            retain_file_index: false,
-            ..Default::default()
-        },
-    );
-    let roots = [ScanRoot::new(root).unwrap()];
-    // The ordinary walk and initial scan warm the OS cache. Timings cover only Scanner's full
-    // classified walk and result assembly; assertion/drop time is excluded. Cache reuse below
-    // is the logical-file shortcut, not FSEvents preparation or a whole junk session.
-    let initial = scanner
-        .scan_classified(&roots, &CancellationToken::new(), &EveryDirectory, None)
-        .unwrap();
-    assert_directory_oracle(&initial, &oracle);
-    drop(initial);
-    for repetition in 0..5 {
-        for (mode, scanner, reuse) in [
-            ("os_warm", &scanner, None),
-            (
-                "logical_file_cache",
-                &scanner,
-                Some(&fixture as &dyn sweepx_scanner::SubtreeReuse),
-            ),
-            ("without_file_index", &no_file_index, None),
-        ] {
-            let started = std::time::Instant::now();
-            let scan = scanner
-                .scan_classified(&roots, &CancellationToken::new(), &EveryDirectory, reuse)
-                .unwrap();
-            let elapsed_micros = started.elapsed().as_micros();
-            assert_directory_oracle(&scan, &oracle);
-            println!(
-                "{{\"mode\":\"{mode}\",\"repetition\":{repetition},\"elapsed_micros\":{elapsed_micros},\"os\":\"{}\",\"arch\":\"{}\",\"debug_assertions\":{},\"directories\":{},\"files\":{},\"oracle_equal\":true}}",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                cfg!(debug_assertions),
-                oracle.len(),
-                fixture.0.len(),
-            );
         }
     }
 }

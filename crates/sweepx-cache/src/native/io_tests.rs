@@ -58,11 +58,6 @@ fn run_oracle() {
     {
         refused(root.directory_file());
     }
-    let cache = crate::AtomicGenerationStore::new(&path);
-    assert!(matches!(
-        cache.begin_write(),
-        Err(crate::CacheError::ResourceLimit { .. })
-    ));
     assert_eq!(std::fs::read(path.join("seed.json")).unwrap(), original);
     assert!(!parent.join("must-not-create-root").exists());
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 1);

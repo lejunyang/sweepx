@@ -38,7 +38,6 @@ fn legacy(root: &Path) -> ScanSuccess {
         None,
         None,
         None,
-        None,
         ScanProjection::Materialized,
     )
     .unwrap()
@@ -187,7 +186,6 @@ fn partial_rows_and_independent_ranking_survive_incremental_export() {
             },
             ..Default::default()
         },
-        None,
         None,
         None,
         Some(large_files::FileAnalysisObservation {

@@ -446,12 +446,6 @@ impl Directory {
     /// Compares retained Unix directory objects, including Linux mount identity. Both must
     /// still satisfy their private/native contract; missing evidence returns an error.
     pub fn same_object(&self, other: &Self) -> io::Result<bool> {
-        self.same_retained_directory(other)
-    }
-
-    // Shared quota accounting compares captured objects, not recovered display paths.
-    // Linux adds its captured mount identity; other Unix retains the existing device contract.
-    pub(crate) fn same_retained_directory(&self, other: &Self) -> io::Result<bool> {
         let left = self.private()?;
         let right = other.private()?;
         #[cfg(target_os = "linux")]

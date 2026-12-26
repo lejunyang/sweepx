@@ -15,10 +15,6 @@ use std::{fmt, io, path::Path};
 /// Native cursors separately cap each directory at 4096 records, including dot records.
 pub const STATE_ENTRY_CAP: usize = 4090;
 
-/// Entries protected from cache growth for one terminal operation's namespace/files.
-/// Eight covers the current journal bootstrap's seven names within the total entry bound.
-pub const STATE_RECORD_RESERVE_ENTRIES: usize = 8;
-
 /// Complete metadata-only observation under the cooperative state lock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StateUsage {
@@ -82,7 +78,7 @@ impl StateWriteSession {
             usage: StateUsage::default(),
             owner_pid: std::process::id(),
         };
-        session.usage = session.observe(None)?;
+        session.usage = session.observe()?;
         Ok(session)
     }
 
@@ -116,58 +112,8 @@ impl StateWriteSession {
     /// Reobserves and admits additional lengths/entries, including publication temporaries.
     /// An existing destination remains charged until its replacement is actually published.
     pub fn reserve(&mut self, bytes: u64, entries: usize) -> io::Result<()> {
-        self.reserve_inner(bytes, entries, None)
-    }
-
-    /// Admits disposable cache growth while preserving terminal-record headroom. This reserve
-    /// is already included in the 512 MiB total, not additional disk beyond that bound.
-    pub fn reserve_disposable(&mut self, bytes: u64, entries: usize) -> io::Result<()> {
-        let bytes = bytes
-            .checked_add(crate::STATE_RECORD_RESERVE_BYTES)
-            .ok_or_else(|| exhausted("state_bytes", STATE_DIRECTORY_BYTE_CAP))?;
-        let entries = entries
-            .checked_add(STATE_RECORD_RESERVE_ENTRIES)
-            .ok_or_else(|| exhausted("state_entries", STATE_ENTRY_CAP as u64))?;
-        self.reserve_inner(bytes, entries, None)
-    }
-
-    /// Disposable-cache admission with a held component lock, preserving record headroom.
-    pub fn reserve_disposable_locked(
-        &mut self,
-        bytes: u64,
-        entries: usize,
-        directory: &Directory,
-        lock: &LockGuard,
-    ) -> io::Result<()> {
-        let bytes = bytes
-            .checked_add(crate::STATE_RECORD_RESERVE_BYTES)
-            .ok_or_else(|| exhausted("state_bytes", STATE_DIRECTORY_BYTE_CAP))?;
-        let entries = entries
-            .checked_add(STATE_RECORD_RESERVE_ENTRIES)
-            .ok_or_else(|| exhausted("state_entries", STATE_ENTRY_CAP as u64))?;
-        self.reserve_inner(bytes, entries, Some((directory, lock)))
-    }
-
-    /// Reobserves while one component lock is held. Share-denying Windows locks are accounted
-    /// through their owned file instead of reopening or weakening their sharing contract.
-    pub fn reserve_locked(
-        &mut self,
-        bytes: u64,
-        entries: usize,
-        directory: &Directory,
-        lock: &LockGuard,
-    ) -> io::Result<()> {
-        self.reserve_inner(bytes, entries, Some((directory, lock)))
-    }
-
-    fn reserve_inner(
-        &mut self,
-        bytes: u64,
-        entries: usize,
-        held: Option<(&Directory, &LockGuard)>,
-    ) -> io::Result<()> {
         self.validate_exclusion()?;
-        self.usage = self.observe(held)?;
+        self.usage = self.observe()?;
         self.validate_exclusion()?;
         if self
             .usage
@@ -188,9 +134,9 @@ impl StateWriteSession {
         Ok(())
     }
 
-    fn observe(&self, held: Option<(&Directory, &LockGuard)>) -> io::Result<StateUsage> {
+    fn observe(&self) -> io::Result<StateUsage> {
         let mut usage = StateUsage::default();
-        self.walk(&self.root, Layout::Root, held, &mut usage)?;
+        self.walk(&self.root, Layout::Root, &mut usage)?;
         Ok(usage)
     }
 
@@ -198,18 +144,11 @@ impl StateWriteSession {
         &self,
         directory: &Directory,
         layout: Layout,
-        held: Option<(&Directory, &LockGuard)>,
         usage: &mut StateUsage,
     ) -> io::Result<()> {
         // Recursion follows at most root/preview/generations, root/journals/id, or
-        // root/junk/subtrees. All cursors/handles and layout state have fixed depth.
-        let control = if matches!(layout, Layout::Root) {
-            Some(&self.lock)
-        } else if let Some((expected, lock)) = held {
-            directory.same_retained_directory(expected)?.then_some(lock)
-        } else {
-            None
-        };
+        // root/junk/subtrees, which earlier versions wrote. All cursors/handles and layout
+        // state have fixed depth.
         directory.entries_all(|name| {
             if usage.entries == STATE_ENTRY_CAP {
                 return Err(exhausted("state_entries", STATE_ENTRY_CAP as u64));
@@ -218,17 +157,15 @@ impl StateWriteSession {
             let name = name.ok_or_else(|| io::Error::other("unrepresentable state entry"))?;
             if let Some(child_layout) = layout.child(name) {
                 let child = directory.child(name)?;
-                self.walk(&child, child_layout, held, usage)?;
+                self.walk(&child, child_layout, usage)?;
                 if !directory.same_child(name, &child)? {
                     return Err(io::Error::other(
                         "state child binding changed during accounting",
                     ));
                 }
             } else {
-                let bytes = if name == ".lock"
-                    && let Some(control) = control
-                {
-                    directory.held_lock_bytes(control)?
+                let bytes = if name == ".lock" && matches!(layout, Layout::Root) {
+                    directory.held_lock_bytes(&self.lock)?
                 } else {
                     // Native accounting rejects directories, links, public/multi-link files,
                     // provider/volume/mount uncertainty. Never recurse arbitrary unknown trees.

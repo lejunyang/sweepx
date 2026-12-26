@@ -37,7 +37,6 @@ pub fn scan_large_files(
         scanner_options(),
         None,
         None,
-        None,
         Some(FileAnalysisObservation {
             options: FileAnalysisOptions::Large(options),
             cancel,
@@ -108,7 +107,6 @@ pub fn scan_file_analysis_completion_with_observer(
         scanner_options(),
         None,
         None,
-        None,
         Some(FileAnalysisObservation {
             options,
             cancel,
@@ -150,7 +148,6 @@ pub fn scan_file_analysis_with_observer(
     run_scan(
         request,
         scanner_options(),
-        None,
         None,
         None,
         Some(FileAnalysisObservation {
@@ -559,7 +556,6 @@ mod tests {
             ScannerOptions::default(),
             None,
             None,
-            None,
             Some(FileAnalysisObservation {
                 options: FileAnalysisOptions::Large(&options),
                 cancel: &cancel,
@@ -664,7 +660,6 @@ mod tests {
                 scanner,
                 None,
                 None,
-                None,
                 Some(FileAnalysisObservation {
                     options,
                     cancel: &CancellationToken::new(),
@@ -750,7 +745,6 @@ mod tests {
                 resource_limits: limits,
                 ..Default::default()
             },
-            None,
             None,
             None,
             Some(FileAnalysisObservation {

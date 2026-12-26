@@ -7,8 +7,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(target_os = "macos")]
-use sweepx_core::junk::cache as junk_cache;
 #[cfg(target_os = "linux")]
 use sweepx_core::junk::linux_temp;
 #[cfg(target_os = "linux")]
@@ -18,8 +16,6 @@ mod tcc_access;
 #[cfg(target_os = "linux")]
 mod temp_clean_command;
 use sweepx_core::junk::JunkService;
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::ProjectJunkRule as JunkRule;
 #[cfg(test)]
 use sweepx_core::junk::load_project_rules as load_project_junk_rules;
 mod browser_extension;
@@ -532,7 +528,7 @@ fn main() -> ProcessExitCode {
                 (_, true) => workspace_command::DUPLICATES,
                 _ => workspace_command::BROWSE,
             },
-            cache_state_root: junk_cache_root(cli.state_dir.as_deref()),
+            state_root: state_root(cli.state_dir.as_deref()),
         };
         return workspace_command::run(context, start, size_unit, sort);
     };
@@ -684,7 +680,7 @@ fn main() -> ProcessExitCode {
                         return ProcessExitCode::from(2);
                     }
                 };
-                let cache_state_root = junk_cache_root(cli.state_dir.as_deref());
+                let state_root = state_root(cli.state_dir.as_deref());
                 return junk_tui::run(
                     roots,
                     if deep {
@@ -697,7 +693,7 @@ fn main() -> ProcessExitCode {
                     context.locale(),
                     size_unit,
                     sort,
-                    cache_state_root,
+                    state_root,
                     quarantine_dir,
                 );
             }
@@ -737,12 +733,6 @@ fn main() -> ProcessExitCode {
             };
             discovery_progress.finish();
             timings.phase("discovery");
-            // Resolve the state directory for the per-root junk cache. A cache is best-effort: if
-            // no state directory is available the scan simply runs uncached rather than failing.
-            let cache_state_root = state_dir_from_explicit_or_default(cli.state_dir.as_deref())
-                .ok()
-                .flatten()
-                .filter(|root| root.join("junk-cache").as_os_str().len() <= 64 * 1024);
             return run_junk_scan(
                 &context,
                 format,
@@ -762,7 +752,6 @@ fn main() -> ProcessExitCode {
                     include: &include,
                     unit: size_unit,
                 }),
-                cache_state_root,
                 timings,
             );
         }
@@ -1121,48 +1110,10 @@ struct JunkCleanOptions<'a> {
 // rebuild contract. MangoDisk's broader inventory is research input, not license-compatible code
 // or automatic authority. Each future rule must carry its own source and safety review.
 
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::candidate::GitIgnoreEvidence;
 use sweepx_core::junk::candidate::JunkCandidate;
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::candidate::refresh_candidate_interpretation;
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::candidate::{assemble_platform_candidate, assemble_project_candidate};
 use sweepx_core::junk::git::{GitEvidenceLimits, GitEvidenceSession};
 
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::platform::PlatformJunkEvidence;
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::platform::PlatformJunkRule;
-#[cfg(all(test, target_os = "macos"))]
-use sweepx_core::junk::platform::load_platform_junk_rules;
 use sweepx_core::junk::platform::{PlatformJunkSetup, default_platform_junk_roots, user_home_dir};
-
-/// Converts an in-memory candidate into the cache record's owned form.
-#[cfg(all(test, target_os = "macos"))]
-fn junk_candidate_to_stored(candidate: &JunkCandidate) -> junk_cache::StoredJunkCandidate {
-    junk_cache::StoredJunkCandidate::from_candidate(candidate)
-}
-
-/// Converts a cache record back into an in-memory candidate.
-///
-/// Tool interpretation is rebuilt from this invocation. Git metadata is not retained in the
-/// root facts, so project candidates first revert to base confidence with an explicit blocker;
-/// the current Git session then independently refreshes them using validated traversal facts.
-#[cfg(all(test, target_os = "macos"))]
-fn stored_candidate_to_junk(
-    stored: junk_cache::StoredJunkCandidate,
-    project_rules: &[JunkRule],
-    platform_rules: &[PlatformJunkRule],
-    evidence: &PlatformJunkEvidence,
-) -> Option<JunkCandidate> {
-    refresh_candidate_interpretation(
-        stored.into_candidate(),
-        project_rules,
-        platform_rules,
-        evidence,
-    )
-}
 
 fn validate_junk_mutation_environment(
     clean_temp: bool,
@@ -1197,16 +1148,8 @@ fn run_junk_scan(
     platform: Option<PlatformJunkSetup>,
     clean: JunkCleanOptions<'_>,
     move_to_trash: Option<trash_command::BulkTrashRequest<'_>>,
-    // Explicit common state root; history and indexes use its shared quota before local locks.
-    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] cache_state_root: Option<
-        PathBuf,
-    >,
     mut timings: junk_timings::JunkTimings,
 ) -> ProcessExitCode {
-    #[cfg(target_os = "macos")]
-    let cache_dir = cache_state_root
-        .as_ref()
-        .map(|root| root.join("junk-cache"));
     if let Err(message) = validate_junk_mutation_environment(
         clean.enabled,
         move_to_trash.is_some(),
@@ -1299,11 +1242,8 @@ fn run_junk_scan(
     // Resolve every rule's tool caches and live root once, up front, so the walk-time classifier
     // and the later assembly both read from this snapshot instead of each spawning the tools.
     let classifier = project_service.with_platform(&platform_rules, &evidence);
-    #[cfg(target_os = "macos")]
-    let classification_context = classifier.classification_context_digest();
 
-    // Unix cache keys use canonical paths (including those reported by FSEvents). Windows
-    // canonicalization produces verbatim paths, outside the scanner's accepted native namespace;
+    // Windows canonicalization produces verbatim paths, outside the scanner's accepted native namespace;
     // preserve the requested spelling there and leave no-follow admission to the backend.
     let canonical_roots: Vec<PathBuf> = scan_roots
         .iter()
@@ -1312,33 +1252,20 @@ fn run_junk_scan(
 
     timings.phase("setup");
 
-    // Darwin's bounded bulk pages already observe current file type and length. Reading a
-    // persisted length index and draining advisory history adds work without removing I/O.
-    // Keep historical candidate publication for the TUI, but use current bulk facts here.
-    let miss_indexes: Vec<usize> = (0..canonical_roots.len()).collect();
-
-    let miss_roots: Vec<PathBuf> = miss_indexes
-        .iter()
-        .map(|index| canonical_roots[*index].clone())
-        .collect();
-
-    timings.cache_roots(
-        canonical_roots.len(),
-        canonical_roots.len() - miss_roots.len(),
-    );
+    // The cache phases and counts are stable fields of the timing output; every root is scanned.
+    timings.roots(canonical_roots.len());
     timings.phase("rootCacheValidation");
 
     // Retain stable diagnostic fields; neither phase reads a redundant file-length index.
     timings.phase("subtreeCacheValidation");
-    let classified = if miss_roots.is_empty() {
+    let classified = if canonical_roots.is_empty() {
         None
     } else {
         Some(scan_junk(
             &ScanRequest {
-                roots: miss_roots.clone(),
+                roots: canonical_roots.clone(),
             },
             &classifier,
-            None,
         ))
     };
     progress.finish();
@@ -1451,93 +1378,6 @@ fn run_junk_scan(
     timings.phase("projectFormats");
     git_session.refresh(&mut fresh_candidates);
     timings.phase("gitEvidence");
-
-    // Persist original observations for historical TUI presentation. Every root is freshly
-    // traversed on the next report; these rows never qualify a whole-root scan shortcut.
-    #[cfg(target_os = "macos")]
-    if cache_dir.is_some()
-        && let Some(scan) = &scan
-    {
-        let cancel = CancellationToken::new();
-        let grouped_candidates = classification_context.and_then(|_| {
-            match junk_cache::publication::CandidateCacheGroups::prepare(
-                &canonical_roots,
-                &fresh_candidates,
-                &scan.scan.summary.aggregates,
-                &cancel,
-            ) {
-                Ok(groups) => Some(groups),
-                Err(error) => {
-                    eprintln!("could not prepare junk cache: {error}");
-                    None
-                }
-            }
-        });
-        for index in &miss_indexes {
-            let root = &canonical_roots[*index];
-            // Unknown discovery scope or a context digest that exceeds its bound cannot justify
-            // candidate reuse, even with complete filesystem traversal. File facts are independent.
-            let Some(classification_context) = classification_context else {
-                continue;
-            };
-            // Incomplete scans (including denied roots) must be retried, never frozen as hits.
-            if !root
-                .to_str()
-                .is_some_and(|path| scan.covered_paths.get(path) == Some(&true))
-            {
-                continue;
-            }
-            let Some(groups) = &grouped_candidates else {
-                continue;
-            };
-            let Some(source) = scan
-                .observed_roots
-                .iter()
-                .find(|source| root.to_str() == Some(source.display_path.as_str()))
-            else {
-                continue;
-            };
-            match groups
-                .project_root(*index, &cancel)
-                .and_then(|stored| {
-                    junk_cache::StoredJunkRoot::capture_historical_with_rule_bytes(
-                        source,
-                        stored,
-                        Some(classification_context),
-                        sweepx_core::junk::PROJECT_RULES_JSON.as_bytes(),
-                        sweepx_core::junk::platform::PLATFORM_JUNK_RULES_JSON.as_bytes(),
-                    )
-                })
-                .and_then(|mut record| {
-                    if !scan
-                        .observed_roots
-                        .iter()
-                        .any(|source| record.matches_observed_root(source))
-                    {
-                        return Err(std::io::Error::other("cache root changed after traversal"));
-                    }
-                    record.bind_scope(&canonical_roots);
-                    junk_cache::write_in_state(
-                        cache_state_root.as_deref().expect("cache state scope"),
-                        &record,
-                    )
-                }) {
-                Ok(()) => {}
-                // A cache write failure never fails the report; the root simply rescans next run.
-                Err(error) => eprintln!(
-                    "could not update junk cache for {}: {error}",
-                    root.display()
-                ),
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some(root) = &cache_state_root
-        && let Err(error) = junk_cache::prune_in_state(root)
-    {
-        eprintln!("could not prune junk cache: {error}");
-    }
 
     timings.phase("cacheWrite");
     let mut candidates = fresh_candidates;
@@ -2109,11 +1949,8 @@ fn workspace_available(cli: &Cli) -> bool {
 }
 
 /// Where interactive junk results are remembered; unusable state only disables the memory.
-fn junk_cache_root(explicit: Option<&Path>) -> Option<PathBuf> {
-    state_dir_from_explicit_or_default(explicit)
-        .ok()
-        .flatten()
-        .filter(|root| root.join("junk-cache").as_os_str().len() <= 64 * 1024)
+fn state_root(explicit: Option<&Path>) -> Option<PathBuf> {
+    state_dir_from_explicit_or_default(explicit).ok().flatten()
 }
 
 fn validate_tui_environment(
@@ -2454,238 +2291,6 @@ mod tests {
                 matches!(index, 4 | 7) && byte == b'-'
                     || !matches!(index, 4 | 7) && byte.is_ascii_digit()
             })
-    }
-
-    #[cfg(target_os = "macos")]
-    fn observed_cache_root(root: &Path) -> sweepx_model::ScannedEntry {
-        sweepx_core::scan_for_tui(&ScanRequest {
-            roots: vec![root.to_path_buf()],
-        })
-        .unwrap()
-        .summary
-        .roots
-        .remove(0)
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cached_tool_activity_uses_current_evidence_without_replaying_old_claims() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        std::fs::create_dir(root.join("wheels")).unwrap();
-        let rule = load_platform_junk_rules()
-            .unwrap()
-            .into_iter()
-            .find(|rule| rule.root_kind == "pip_reported_cache")
-            .unwrap();
-        let entry = observed_cache_root(&root);
-        let current = PlatformJunkEvidence::precompute_with(
-            std::slice::from_ref(&rule),
-            |_| Some(root.clone()),
-            Vec::new(),
-        );
-        let mut prior =
-            assemble_platform_candidate(&rule, &entry, &BTreeMap::new(), &current).unwrap();
-        prior.activity = Some("stale".into());
-        prior.stale_formats = vec!["invented-old-format".into()];
-        prior.classification = Some("known_generated_ignored".into());
-        prior.confidence = Some("high".into());
-        let stored = junk_candidate_to_stored(&prior);
-        let json = serde_json::to_value(&stored).unwrap();
-        for field in [
-            "activity",
-            "stale_formats",
-            "git",
-            "classification",
-            "confidence",
-            "blockers",
-        ] {
-            assert!(
-                json.get(field).is_none(),
-                "transient claim persisted: {field}"
-            );
-        }
-        let rules = [rule];
-        let live = stored_candidate_to_junk(stored.clone(), &[], &rules, &current).unwrap();
-        assert_eq!(live.activity.as_deref(), Some("live"));
-        assert!(live.stale_formats.is_empty());
-        assert!(live.confidence.is_none());
-        let failed = PlatformJunkEvidence::default();
-        let unknown = stored_candidate_to_junk(stored, &[], &rules, &failed).unwrap();
-        assert_eq!(unknown.activity.as_deref(), Some("unknown"));
-        assert!(
-            unknown
-                .blockers
-                .iter()
-                .any(|value| value == "tool_evidence_not_revalidated")
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cached_project_facts_do_not_preserve_git_confidence() {
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
-        let entry = observed_cache_root(&root);
-        let rules = load_project_junk_rules().unwrap();
-        let mut prior = assemble_project_candidate(&rules[0], &entry, &BTreeMap::new()).unwrap();
-        prior.git = Some(GitIgnoreEvidence {
-            status: "ignored".into(),
-            repository_entry_id: prior.entry_id.to_string(),
-            check: "git.check-ignore.v1".into(),
-        });
-        prior.classification = Some("known_generated_ignored".into());
-        prior.confidence = Some("high".into());
-        let restored = stored_candidate_to_junk(
-            junk_candidate_to_stored(&prior),
-            &rules,
-            &[],
-            &PlatformJunkEvidence::default(),
-        )
-        .unwrap();
-        assert!(restored.git.is_none());
-        assert_eq!(restored.classification.as_deref(), Some("known_generated"));
-        assert_eq!(restored.confidence.as_deref(), Some("medium"));
-        assert_eq!(
-            restored.blockers,
-            [
-                "project_ownership_not_verified",
-                "project_activity_not_verified",
-                "git_evidence_not_revalidated"
-            ]
-        );
-        assert_eq!(restored.reclaimable, prior.reclaimable);
-        assert_eq!(restored.source_entry, prior.source_entry);
-    }
-
-    #[test]
-    #[cfg(target_os = "macos")]
-    fn validated_disk_candidate_hit_rebuilds_git_from_current_external_configuration() {
-        let owner = tempfile::tempdir().unwrap();
-        let base = owner.path().canonicalize().unwrap();
-        let root = base.join("project");
-        std::fs::create_dir_all(root.join("target")).unwrap();
-        std::fs::write(root.join("Cargo.toml"), b"[workspace]\nmembers=[]\n").unwrap();
-        std::fs::write(root.join("target/file"), b"payload").unwrap();
-        let run_git = |args: &[&std::ffi::OsStr]| {
-            let mut command = std::process::Command::new("git");
-            command.arg("-C").arg(&base).args(args);
-            let output =
-                sweepx_core::tools::ProbeRunner::new(Default::default(), CancellationToken::new())
-                    .run(&mut command)
-                    .unwrap();
-            assert!(output.status.success());
-        };
-        run_git(&[
-            std::ffi::OsStr::new("init"),
-            std::ffi::OsStr::new("--quiet"),
-        ]);
-        let excludes = base.join("external-excludes");
-        std::fs::write(&excludes, b"project/target/\n").unwrap();
-        run_git(&[
-            std::ffi::OsStr::new("config"),
-            std::ffi::OsStr::new("core.excludesFile"),
-            excludes.as_os_str(),
-        ]);
-        let service = JunkService::built_in().unwrap();
-        let evidence = PlatformJunkEvidence::default();
-        let classifier = service.with_platform(&[], &evidence);
-        let digest = classifier.classification_context_digest().unwrap();
-        let scan = scan_junk(
-            &ScanRequest {
-                roots: vec![root.clone()],
-            },
-            &classifier,
-            None,
-        )
-        .unwrap();
-        let aggregates = scan
-            .scan
-            .summary
-            .aggregates
-            .iter()
-            .map(|aggregate| (aggregate.directory_identity.as_str(), aggregate))
-            .collect();
-        let mut fresh = scan
-            .scan
-            .summary
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let decision = scan.decisions.get(&entry.identity.as_ref()?.entry_id)?;
-                service.interpret(decision, entry, &aggregates, &[], &evidence)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(fresh.len(), 1);
-        let mut git = GitEvidenceSession::new(Default::default(), CancellationToken::new());
-        git.capture_scan_facts(
-            &scan.scan.summary,
-            &scan.coverages,
-            &scan.directory_markers,
-            &mut fresh,
-        );
-        git.refresh(&mut fresh);
-        assert_eq!(fresh[0].confidence.as_deref(), Some("high"));
-        let record = junk_cache::StoredJunkRoot::capture(
-            &root,
-            fresh.iter().map(junk_candidate_to_stored).collect(),
-            42,
-            digest,
-        )
-        .unwrap();
-        let cache = base.join("private-cache");
-        junk_cache::write(&cache, &record).unwrap();
-        let restore = || {
-            let roots = vec![root.clone()];
-            // Test persistent facts independently of the retired whole-root current replay.
-            // This checks fresh Git interpretation, not freshness of the historical tree.
-            junk_cache::CacheReader::new(&cache)
-                .historical_roots(&roots)
-                .remove(0)
-                .expect("historical filesystem facts round trip")
-                .into_candidates()
-                .into_iter()
-                .map(|stored| {
-                    stored_candidate_to_junk(stored, service.project_rules(), &[], &evidence)
-                        .unwrap()
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut warm = restore();
-        assert!(warm[0].git.is_none(), "Git answers were not persisted");
-        GitEvidenceSession::new(Default::default(), CancellationToken::new()).refresh(&mut warm);
-        assert_eq!(warm[0].confidence.as_deref(), Some("high"));
-        assert_eq!(
-            warm[0].blockers,
-            [
-                "project_ownership_not_verified",
-                "project_activity_not_verified"
-            ]
-        );
-        std::fs::write(&excludes, b"").unwrap();
-        let mut changed = restore();
-        GitEvidenceSession::new(Default::default(), CancellationToken::new()).refresh(&mut changed);
-        assert_eq!(changed[0].confidence.as_deref(), Some("medium"));
-        assert!(changed[0].git.is_none());
-        assert_eq!(
-            changed[0].blockers,
-            [
-                "project_ownership_not_verified",
-                "project_activity_not_verified"
-            ]
-        );
-        assert_eq!(std::fs::read(root.join("target/file")).unwrap(), b"payload");
-        let names = std::fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect::<BTreeSet<_>>();
-        assert_eq!(
-            names,
-            ["Cargo.toml", "target"]
-                .into_iter()
-                .map(std::ffi::OsString::from)
-                .collect()
-        );
     }
 
     #[test]

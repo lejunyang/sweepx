@@ -5,7 +5,6 @@
 //! without joining on the UI thread: blocking OS calls remain cooperative, not interruptible.
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-mod cache;
 mod discovery;
 #[cfg(target_os = "linux")]
 mod linux_temp;
@@ -13,7 +12,6 @@ mod mailbox;
 mod presentation;
 #[cfg(windows)]
 mod temp_inventory;
-mod watch;
 
 use super::candidate::JunkCandidate;
 use super::git::{GitEvidenceLimits, GitEvidenceSession, native_path, native_root_path};
@@ -84,12 +82,8 @@ pub enum JunkSessionPhase {
     Discovery,
     /// Known locations have been scanned; optional tool answers may add locations.
     Supplementary,
-    /// Bounded historical preview reads.
-    Cache,
-    /// Best-effort publication of freshly observed filesystem facts.
-    CacheWrite,
     Traversal,
-    /// Current bounded content observations, including validated filesystem-cache rows.
+    /// Current bounded content observations.
     Formats,
     /// Native Linux temporary-object measurement and current-user reference observations.
     #[cfg(target_os = "linux")]
@@ -101,8 +95,6 @@ pub enum JunkSessionPhase {
 /// Status of a candidate observation within a revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JunkSessionCandidateState {
-    /// Historical cache preview; no current interpretation or mutation authority.
-    Historical,
     /// Base rule and final traversal statistics; current Git interpretation is still pending.
     Base,
     /// Interpretation finished for this revision; may include explicit unknown evidence/blockers.
@@ -309,10 +301,6 @@ pub enum JunkSessionEventKind {
     /// Supplementary tool configuration/inventory is unavailable; native file observations,
     /// current classification and independent cleanup validation remain usable.
     ToolQueryWarning(JunkSessionFailure),
-    /// Optional cache failure; fresh scan validity is unaffected.
-    CacheWarning(JunkSessionFailure),
-    /// Persistent notifications are unavailable; fresh scans and manual refresh remain usable.
-    WatchWarning(JunkSessionFailure),
     /// Final event for the revision, delivered after every queued reliable observation.
     Completed {
         outcome: JunkSessionOutcome,
@@ -382,22 +370,11 @@ pub struct JunkSessionRequest {
     /// Discover current platform context on the worker for each revision; false avoids tool probes.
     pub include_platform_rules: bool,
     /// Optional host/portable platform rule IDs for system discovery; empty selects all rules.
-    /// Narrowing discovery never makes historical rows current or relaxes clean guards.
+    /// Narrowing discovery never relaxes clean guards.
     pub platform_rule_ids: Vec<String>,
-    /// Optional private Linux/macOS/Windows history directory. Previews never become current
-    /// by replay; all cache I/O and fresh native observations stay on the worker.
-    pub cache_dir: Option<PathBuf>,
-    /// Explicit shared state scope for history writes. Must pair with `<root>/junk-cache`;
-    /// None retains the standalone cache API and its local limits.
-    pub cache_state_root: Option<PathBuf>,
-    /// Keep native notifications alive across revisions and refresh changed directory scopes.
-    /// Opt-in for API consumers. Interactive cleanup tracks changes without auto-refresh.
-    pub watch: bool,
-    /// Retain bounded native changes for explicitly requested incremental refresh, without
-    /// automatically replacing a result while the user reviews or selects it.
-    pub track_changes: bool,
-    /// Notification queue and native subscription bounds, independent of scan retention.
-    pub watch_limits: sweepx_platform::change_monitor::ChangeMonitorLimits,
+    /// Private state directory for the Windows Temp inventory's scratch file. Other platforms
+    /// write nothing.
+    pub state_root: Option<PathBuf>,
     /// Continue read-only traversal after candidate retention exhausts; omitted results stay
     /// explicitly partial and cannot authorize cleanup. Enabled by deep disk requests.
     pub continue_on_candidate_limit: bool,
@@ -413,12 +390,8 @@ impl JunkSessionRequest {
             project_rule_bytes: PROJECT_RULES_JSON.as_bytes().to_vec(),
             include_platform_rules: false,
             platform_rule_ids: Vec::new(),
-            cache_dir: None,
-            cache_state_root: None,
-            watch: false,
-            track_changes: false,
+            state_root: None,
             continue_on_candidate_limit: false,
-            watch_limits: sweepx_platform::change_monitor::ChangeMonitorLimits::default(),
             limits: JunkSessionLimits::default(),
         }
     }
@@ -453,12 +426,6 @@ impl JunkSessionRequest {
             ..Self::new(roots)
         }
     }
-
-    /// Selects history under the shared state quota without doing filesystem I/O on the UI.
-    pub fn set_state_cache(&mut self, root: PathBuf) {
-        self.cache_dir = Some(root.join("junk-cache"));
-        self.cache_state_root = Some(root);
-    }
 }
 
 /// Synchronous control/admission error; worker failures arrive as events.
@@ -488,7 +455,7 @@ pub struct JunkSession {
 }
 
 /// Holds scan admission while a separately authorized operation uses the completed view.
-/// Clones share one lease; native listeners keep collecting bounded changes for later refresh.
+/// Clones share one lease.
 #[derive(Clone)]
 pub struct JunkAutoRefreshPause {
     _lease: Arc<AutoRefreshLease>,
@@ -518,19 +485,16 @@ impl JunkSession {
             || request.limits.max_event_bytes < 4096
             || request.limits.max_candidates == 0
             || request.limits.max_candidate_bytes == 0
-            || request.cache_state_root.as_ref().is_some_and(|root| {
-                !root.is_absolute() || request.cache_dir.as_ref() != Some(&root.join("junk-cache"))
-            })
+            || request
+                .state_root
+                .as_ref()
+                .is_some_and(|root| !root.is_absolute())
         {
             return Err(JunkSessionControlError::InvalidRequest);
         }
         if request.roots.len() > MAX_ROOTS
             || request
-                .cache_dir
-                .as_ref()
-                .is_some_and(|path| path.as_os_str().len() > 64 * 1024)
-            || request
-                .cache_state_root
+                .state_root
                 .as_ref()
                 .is_some_and(|path| path.as_os_str().len() > 64 * 1024)
             || request.project_rule_bytes.capacity() > 32 * 1024
@@ -566,11 +530,6 @@ impl JunkSession {
                     current: BTreeMap::new(),
                     presentations: PresentationIndex::default(),
                     scan_roots: Vec::new(),
-                    monitor: None,
-                    watch_disabled: false,
-                    watch_warning: None,
-                    watch_roots: Vec::new(),
-                    watch_checked: std::time::Instant::now(),
                 };
                 let mut job = Job {
                     revision: JunkSessionRevision(1),
@@ -602,12 +561,11 @@ impl JunkSession {
                             writer.finish(JunkSessionOutcome::Failed, false, 0);
                         }
                     }
-                    let Some(next) = worker.next_job(&worker_shared) else {
+                    let Some(next) = worker_shared.next_job() else {
                         break;
                     };
                     job = next;
                 }
-                worker.stop_monitor();
             })?;
         Ok(Self { shared })
     }
@@ -632,7 +590,7 @@ impl JunkSession {
 
     /// Atomically refuses a pending/running revision or holds further scan admission. Drop the
     /// returned shared lease after Trash/quarantine and its result reconciliation finish. This
-    /// schedules no mutation, grants no authority, and never discards delivered filesystem changes.
+    /// schedules no mutation and grants no authority.
     pub fn suspend_auto_refresh(&self) -> Result<JunkAutoRefreshPause, JunkSessionControlError> {
         self.shared.suspend_auto_refresh()
     }
@@ -656,7 +614,7 @@ impl JunkSession {
         Ok(())
     }
 
-    /// Refreshes the entire scope, including historical previews without current bindings.
+    /// Refreshes the entire scope, including rows without current bindings.
     /// Full system refresh rediscovers current roots and includes independent temporary objects.
     /// Fresh complete observation is required before unseen old keys can be removed.
     pub fn refresh_all(&self) -> Result<JunkSessionRevision, JunkSessionControlError> {
@@ -666,7 +624,7 @@ impl JunkSession {
     /// Refreshes selected native subtrees, preserving their parent rule context.
     /// Unknown keys or changed native bindings fail asynchronously without erasing old rows.
     /// Only selected subtrees recurse; shallow native ancestors preserve marker/Git context.
-    /// Ancestor rows become historical until refreshed. Partial scopes publish no whole-root cache.
+    /// Ancestor rows become historical until refreshed.
     pub fn refresh_selected(
         &self,
         keys: &[JunkCandidateKey],
@@ -681,12 +639,6 @@ impl JunkSession {
                 .into_iter()
                 .collect(),
         )
-    }
-
-    /// Refresh delivered change scopes. Missing/gapped history, replaced roots, or an empty
-    /// delivered batch falls back to a full scan; silence never certifies an unchanged tree.
-    pub fn refresh_changed(&self) -> Result<JunkSessionRevision, JunkSessionControlError> {
-        self.shared.refresh_scope(Vec::new(), Some(Vec::new()))
     }
 
     /// Rechecks advisory locations inside the session's admitted scope, including disappeared
@@ -763,11 +715,6 @@ struct Worker {
     // Last full discovery scope. Selected refresh preserves original native directory contexts;
     // full system refresh rediscovers roots rather than retaining stale environment answers.
     scan_roots: Vec<PathBuf>,
-    monitor: Option<Arc<sweepx_platform::change_monitor::ChangeMonitor>>,
-    watch_disabled: bool,
-    watch_warning: Option<String>,
-    watch_roots: Vec<watch::WatchRoot>,
-    watch_checked: std::time::Instant,
 }
 
 impl Worker {
@@ -780,33 +727,7 @@ impl Worker {
         }
         hash.finalize().into()
     }
-    fn history_scope(&self) -> String {
-        let mut hash = Sha256::new();
-        hash.update(b"sweepx-junk-session-history/v1");
-        hash.update([
-            u8::from(self.request.system),
-            u8::from(self.request.include_platform_rules),
-        ]);
-        hash.update(&self.request.project_rule_bytes);
-        let mut ids = self.request.platform_rule_ids.clone();
-        ids.sort();
-        ids.dedup();
-        for id in ids {
-            hash.update((id.len() as u64).to_le_bytes());
-            hash.update(id.as_bytes());
-        }
-        format!("{:x}", hash.finalize())
-    }
     fn run(&mut self, job: &Job, writer: &mut Writer) -> Result<(), JunkSessionFailure> {
-        if job.paths.as_ref().is_some_and(Vec::is_empty) {
-            let next = Job {
-                revision: job.revision,
-                selected: None,
-                paths: self.changed_scope(&job.cancel),
-                cancel: job.cancel.clone(),
-            };
-            return self.run(&next, writer);
-        }
         let system = self.request.system;
         let selected = job.selected.is_some();
         let rule_ids = self.discovery_rule_ids(job)?;
@@ -887,25 +808,6 @@ impl Worker {
         if !self.request.system {
             self.scan_roots = self.request.roots.clone();
         }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        let mut cache = if let Some(directory) = self.request.cache_dir.clone() {
-            writer.phase(JunkSessionPhase::Cache)?;
-            let mut reader = super::cache::CacheReader::with_rule_bytes(
-                &directory,
-                &self.request.project_rule_bytes,
-                super::platform::PLATFORM_JUNK_RULES_JSON.as_bytes(),
-            );
-            if job.revision.0 == 1 && !writer.supplementary_pass {
-                if self.request.system {
-                    self.restore_regular_history(&mut reader, &service, rules_digest, job, writer)?;
-                } else {
-                    self.restore_history(&mut reader, &service, rules_digest, job, writer)?;
-                }
-            }
-            Some((directory, reader))
-        } else {
-            None
-        };
         if job.cancel.is_cancelled() {
             writer.finish(JunkSessionOutcome::Cancelled, false, 0);
             return Ok(());
@@ -942,15 +844,6 @@ impl Worker {
                     "no supported platform junk root is available",
                 ));
             }
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        if self.request.system
-            && job.revision.0 == 1
-            && self.presentations.is_empty()
-            && let Some((_, reader)) = &mut cache
-        {
-            writer.phase(JunkSessionPhase::Cache)?;
-            self.restore_history(reader, &service, rules_digest, job, writer)?;
         }
         let selected = job
             .selected
@@ -990,7 +883,6 @@ impl Worker {
             })
             .transpose()?
             .or_else(|| job.paths.clone());
-        self.prepare_monitor(job, writer)?;
         if let Some(paths) = &paths {
             for (key, row) in &self.current {
                 if row.observed_native_path().is_some_and(|parent| {
@@ -1037,9 +929,6 @@ impl Worker {
             .map(ScanRoot::new)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| JunkSessionFailure::new("root_invalid", error.to_string()))?;
-        // Current native observations supply lengths without reading another file index.
-        // Historical candidate rows stay in the reader for bounded selected-preview merges.
-        let reuse = None;
         writer.phase(JunkSessionPhase::Traversal)?;
         let mut pending = Rows::new();
         let old_bytes = self
@@ -1061,7 +950,7 @@ impl Worker {
             #[cfg(windows)]
             temp: temp_inventory::Capture::new(
                 platform.clone(),
-                self.request.cache_state_root.clone(),
+                self.request.state_root.clone(),
                 paths.clone(),
             ),
             service: &service,
@@ -1078,7 +967,7 @@ impl Worker {
             rules_digest,
             observed: 0,
         };
-        let mut scanner = Scanner::new(
+        let scanner = Scanner::new(
             HostPlatformScanner::new(),
             ScannerOptions {
                 scan_id: ScanId::new(if supplementary_pass {
@@ -1090,34 +979,20 @@ impl Worker {
                 // Candidate sessions never display the scanner's volume-wide preview.
                 accelerated_preview: false,
                 retain_directory_index: false,
-                retain_file_index:
-                    !sweepx_platform::PlatformScanner::supports_file_length_observation(
-                        &HostPlatformScanner::new(),
-                    ),
                 ..ScannerOptions::default()
             },
         );
-        if let Some(monitor) = &self.monitor {
-            scanner = scanner.with_change_monitor(Arc::clone(monitor));
-        }
         let classifier = service.with_platform(&platform.rules, &platform.evidence);
         let scanned = if let Some(paths) = &paths {
             scanner.scan_classified_subtrees_with_observer(
                 &roots,
                 &job.cancel,
                 &classifier,
-                reuse,
                 paths,
                 &mut observer,
             )
         } else {
-            scanner.scan_classified_with_observer(
-                &roots,
-                &job.cancel,
-                &classifier,
-                reuse,
-                &mut observer,
-            )
+            scanner.scan_classified_with_observer(&roots, &job.cancel, &classifier, &mut observer)
         }
         .map_err(|error| JunkSessionFailure::new("scan_failed", error.to_string()))?;
         #[cfg(windows)]
@@ -1251,25 +1126,6 @@ impl Worker {
         }
         if let Some(rows) = &selected {
             validate_selected(rows, &job.cancel, self.request.limits.scan)?;
-        }
-        if job.cancel.is_cancelled() {
-            writer.finish(JunkSessionOutcome::Cancelled, false, pending.len());
-            return Ok(());
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        if let Some((directory, reader)) = &mut cache {
-            writer.phase(JunkSessionPhase::CacheWrite)?;
-            self.store_history(
-                directory,
-                reader,
-                &scanned,
-                &pending,
-                &service,
-                &platform,
-                job,
-                partial || writer.error_count > 0,
-                writer,
-            )?;
         }
         if job.cancel.is_cancelled() {
             writer.finish(JunkSessionOutcome::Cancelled, false, pending.len());
@@ -1469,7 +1325,7 @@ impl ClassifiedScanObserver for Observer<'_> {
             );
             if self.continue_on_candidate_limit {
                 // Keep already admitted evidence bounded. Missing candidates are not zero and
-                // cannot become a successful replacement or a reusable complete cache scope.
+                // cannot become a successful replacement.
                 self.candidate_limit_reached = true;
                 self.writer.coverage_incomplete = true;
                 self.writer.failure(failure);

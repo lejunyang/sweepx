@@ -8,9 +8,7 @@
 //!
 //! FSEvents is a notification daemon delivered on a `CFRunLoop`, so a one-shot historical query
 //! means creating a stream, briefly spinning a run loop to drain it, and tearing everything down.
-//! That query releases its pointers before returning. The separate live listener owns a stream
-//! on its run-loop thread across revisions and tears it down before that thread exits. Failures
-//! request fresh scanning in the caller. Completeness here describes the delivered historical
+//! That query releases its pointers before returning. Failures request fresh scanning in the caller. Completeness here describes the delivered historical
 //! batch, not an atomic observation barrier or a guarantee that the tree is unchanged now.
 
 #![cfg(target_os = "macos")]
@@ -18,196 +16,6 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-/// Starts one live stream on its owning run-loop thread. The cursor is captured before startup
-/// and traversal. A successful handshake proves installation, not an unchanged-tree barrier.
-pub(crate) fn start_live(
-    roots: &[std::path::PathBuf],
-    queue: std::sync::Arc<crate::change_monitor::ChangeQueue>,
-    stop: crate::CancellationToken,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
-    validate_query_roots(&roots.iter().map(|p| p.as_path()).collect::<Vec<_>>())?;
-    let roots = roots.to_vec();
-    let since = current_event_id();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-    let startup_stop = stop.clone();
-    let thread = std::thread::Builder::new()
-        .name("sweepx-fsevents-live".into())
-        .spawn(move || {
-            let _exit =
-                crate::change_monitor::ListenerExit(std::sync::Arc::clone(&queue), stop.clone());
-            let result = run_live(&roots, since, &queue, &stop, ready_tx);
-            if let Err(error) = result {
-                queue.fail(error);
-            }
-        })?;
-    match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok(thread),
-        Ok(Err(detail)) => {
-            startup_stop.cancel();
-            let _ = thread.join();
-            Err(std::io::Error::other(detail))
-        }
-        Err(error) => {
-            startup_stop.cancel();
-            Err(std::io::Error::other(format!(
-                "FSEvents startup handshake: {error}"
-            )))
-        }
-    }
-}
-
-fn run_live(
-    roots: &[std::path::PathBuf],
-    since: EventId,
-    queue: &crate::change_monitor::ChangeQueue,
-    stop: &crate::CancellationToken,
-    ready: std::sync::mpsc::SyncSender<Result<(), String>>,
-) -> std::io::Result<()> {
-    let _lease = match crate::native_handles::HandleLease::acquire_io() {
-        Ok(lease) => lease,
-        Err(error) => {
-            let _ = ready.send(Err(error.to_string()));
-            return Err(error);
-        }
-    };
-    let mut strings = Vec::with_capacity(roots.len());
-    for root in roots {
-        let bytes = root.as_os_str().as_encoded_bytes();
-        // SAFETY: validated UTF-8 roots and initialized slices; CF owns its copied strings.
-        let string = unsafe {
-            CFStringCreateWithBytes(
-                kCFAllocatorDefault,
-                bytes.as_ptr(),
-                bytes.len() as CFIndex,
-                CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        if string.is_null() {
-            release_strings(&strings);
-            let _ = ready.send(Err("FSEvents path allocation failed".into()));
-            return Err(std::io::Error::other("FSEvents path allocation failed"));
-        }
-        strings.push(string);
-    }
-    let array = unsafe {
-        CFArrayCreate(
-            kCFAllocatorDefault,
-            strings.as_ptr(),
-            strings.len() as CFIndex,
-            &kCFTypeArrayCallBacks,
-        )
-    };
-    if array.is_null() {
-        release_strings(&strings);
-        let _ = ready.send(Err("FSEvents root array allocation failed".into()));
-        return Err(std::io::Error::other(
-            "FSEvents root array allocation failed",
-        ));
-    }
-    let mut context = FSEventStreamContext {
-        version: 0,
-        info: (queue as *const crate::change_monitor::ChangeQueue)
-            .cast_mut()
-            .cast(),
-        retain: None,
-        release: None,
-        copy_description: None,
-    };
-    // WatchRoot reports ancestor/root renames as gaps. No IgnoreSelf: our own modifications and
-    // delayed setup events must be retained. The stream survives all scan revisions in the session.
-    let stream = unsafe {
-        FSEventStreamCreate(
-            kCFAllocatorDefault,
-            live_callback,
-            &mut context,
-            array,
-            since,
-            0.1,
-            CREATE_FLAG_NO_DEFER | CREATE_FLAG_FILE_EVENTS | 0x4,
-        )
-    };
-    unsafe {
-        CFRelease(array);
-    }
-    release_strings(&strings);
-    if stream.is_null() {
-        let _ = ready.send(Err("FSEventStreamCreate returned null".into()));
-        return Err(std::io::Error::other("FSEventStreamCreate returned null"));
-    }
-    // SAFETY: native pointers stay on this thread; queue outlives invalidation and release.
-    unsafe {
-        FSEventStreamScheduleWithRunLoop(stream, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
-    }
-    if unsafe { FSEventStreamStart(stream) } == 0 {
-        unsafe {
-            FSEventStreamInvalidate(stream);
-            FSEventStreamRelease(stream);
-        }
-        let _ = ready.send(Err("FSEventStreamStart failed".into()));
-        return Err(std::io::Error::other("FSEventStreamStart failed"));
-    }
-    let _ = ready.send(Ok(()));
-    while !stop.is_cancelled() {
-        unsafe {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, 1);
-        }
-    }
-    // Native callback ownership ends before returning and dropping its shared queue.
-    unsafe {
-        FSEventStreamStop(stream);
-        FSEventStreamInvalidate(stream);
-        FSEventStreamRelease(stream);
-    }
-    Ok(())
-}
-
-extern "C" fn live_callback(
-    _stream: ConstFSEventStreamRef,
-    info: *mut c_void,
-    count: usize,
-    event_paths: *mut c_void,
-    flags: *const u32,
-    ids: *const u64,
-) {
-    if info.is_null() {
-        return;
-    }
-    // SAFETY: run_live's borrowed queue stays alive until stream teardown on this same thread.
-    let queue = unsafe { &*info.cast::<crate::change_monitor::ChangeQueue>() };
-    if event_paths.is_null() || flags.is_null() || ids.is_null() {
-        queue.gap();
-        return;
-    }
-    let paths = event_paths as *const *const c_char;
-    for index in 0..count {
-        let (path, flags) = unsafe { (*paths.add(index), *flags.add(index)) };
-        if flags
-            & (FLAG_MUST_SCAN_SUBDIRS
-                | FLAG_USER_DROPPED
-                | FLAG_KERNEL_DROPPED
-                | FLAG_IDS_WRAPPED
-                | FLAG_ROOT_CHANGED
-                | FLAG_MOUNT
-                | FLAG_UNMOUNT)
-            != 0
-        {
-            queue.gap();
-        } else if flags & FLAG_HISTORY_DONE != 0 {
-            // HistoryDone is not a freshness barrier; keep the stream running for live delivery.
-        } else if path.is_null() {
-            queue.gap();
-        } else {
-            // SAFETY: FSEvents owns this terminated string during the callback. Non-UTF-8 paths
-            // cannot be represented by this framework contract and therefore force a full scan.
-            match unsafe { CStr::from_ptr(path) }.to_str() {
-                Ok(path) => queue.changed_path(Path::new(path)),
-                Err(_) => queue.gap(),
-            }
-        }
-    }
-}
 
 /// FSEvents event identifier; per volume, monotonic, `u64`.
 pub type EventId = u64;
@@ -248,16 +56,10 @@ const FLAG_ROOT_CHANGED: u32 = 0x0000_0020;
 /// `kFSEventStreamCreateFlagNoDefer`: deliver the historical batch promptly rather than waiting
 /// out the latency to coalesce. We want a one-shot drain, not a live stream.
 const CREATE_FLAG_NO_DEFER: u32 = 0x0000_0002;
-/// `kFSEventStreamCreateFlagFileEvents`: report the exact file for every change instead of only
-/// the containing directory. This is the input for file-level cache reuse: a change to one file
-/// then invalidates just that file, not its whole parent directory.
-const CREATE_FLAG_FILE_EVENTS: u32 = 0x0000_0010;
 
 // Application-owned retention limits, independent of the framework's internal allocations.
 const MAX_QUERY_ROOTS: usize = 256;
 const MAX_QUERY_PATH_BYTES: usize = 1024 * 1024;
-const MAX_HISTORY_EVENTS: usize = 65_536;
-const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_DIRECTORY_EVENTS: usize = 262_144;
 const MAX_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
 
@@ -273,24 +75,6 @@ pub fn current_event_id() -> EventId {
     unsafe { FSEventsGetCurrentEventId() }
 }
 
-/// Drains every event under `roots` with an id strictly greater than `since`, bounded by
-/// `timeout`.
-///
-/// The drain is honest about coverage. Any must-scan/dropped/root-changed event sets
-/// [`ChangeLog::must_rescan`]; a clean drain yields the delivered historical event list.
-/// Recently completed writes can arrive later; this is not a current-tree freshness oracle. A
-/// timeout leaves the result unusable (treated by callers as a rescan) rather than partially read.
-/// Query inputs are limited to 256 absolute UTF-8 roots and 1 MiB of path bytes. Owned history
-/// is limited to 65,536 events and a 16 MiB estimate including path and Vec capacities. Exhaustion
-/// clears retained history and requests a fresh scan; these bounds are not a process RSS limit.
-pub fn events_since(
-    roots: &[&Path],
-    since: EventId,
-    timeout: Duration,
-) -> std::io::Result<ChangeLog> {
-    drain(roots, since, timeout, Detail::Files)
-}
-
 /// Directories under `root` in which something changed after `since`, for display sizes only.
 ///
 /// Reporting directories instead of single files lets the service combine records, so a history
@@ -301,7 +85,7 @@ pub(crate) fn changed_directories(
     since: EventId,
     timeout: Duration,
 ) -> Option<Vec<String>> {
-    let log = drain(&[root], since, timeout, Detail::Directories).ok()?;
+    let log = drain(&[root], since, timeout).ok()?;
     (!log.must_rescan).then(|| log.events.into_iter().map(|event| event.path).collect())
 }
 
@@ -321,18 +105,14 @@ pub(crate) fn history_id(path: &Path) -> Option<u128> {
     Some(u128::from_le_bytes(bytes.0))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Detail {
-    Files,
-    Directories,
-}
-
-fn drain(
-    roots: &[&Path],
-    since: EventId,
-    timeout: Duration,
-    detail: Detail,
-) -> std::io::Result<ChangeLog> {
+/// Drains every event under `roots` with an id strictly greater than `since`, bounded by
+/// `timeout`.
+///
+/// Any must-scan/dropped/root-changed event sets [`ChangeLog::must_rescan`]. Recently completed
+/// writes can arrive later; this is not a current-tree freshness oracle. A timeout is an error
+/// rather than a partial answer. Roots, path bytes, events and their storage are bounded, and
+/// exhaustion clears the retained history and requests a rescan.
+fn drain(roots: &[&Path], since: EventId, timeout: Duration) -> std::io::Result<ChangeLog> {
     if roots.is_empty() {
         return Ok(ChangeLog {
             events: Vec::new(),
@@ -387,10 +167,7 @@ fn drain(
 
     // State shared with the C callback; the run loop runs on this thread, and the stream is fully
     // invalidated before `collector` is dropped, so the raw pointer never outlives the data.
-    let mut collector = match detail {
-        Detail::Files => Collector::new(MAX_HISTORY_EVENTS, MAX_HISTORY_BYTES),
-        Detail::Directories => Collector::new(MAX_DIRECTORY_EVENTS, MAX_DIRECTORY_BYTES),
-    };
+    let mut collector = Collector::new(MAX_DIRECTORY_EVENTS, MAX_DIRECTORY_BYTES);
 
     let mut context = FSEventStreamContext {
         version: 0,
@@ -408,12 +185,9 @@ fn drain(
             &mut context,
             paths_array,
             since,
-            // Latency 0 plus NoDefer and FileEvents: drain exact-file historical events at once.
+            // Latency 0 plus NoDefer: drain historical events at once.
             0.0,
-            match detail {
-                Detail::Files => CREATE_FLAG_NO_DEFER | CREATE_FLAG_FILE_EVENTS,
-                Detail::Directories => CREATE_FLAG_NO_DEFER,
-            },
+            CREATE_FLAG_NO_DEFER,
         )
     };
     if stream.is_null() {
@@ -453,7 +227,7 @@ fn drain(
         let _result = unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, slice, 1) };
     }
 
-    if detail == Detail::Directories && collector.history_done {
+    if collector.history_done {
         // SAFETY: the stream is started, and its callback runs on this thread before the return.
         unsafe { FSEventStreamFlushSync(stream) };
     }
@@ -765,7 +539,7 @@ mod tests {
     #[test]
     fn zero_deadline_refuses_history_even_when_the_stream_started() {
         let root = fs::canonicalize(std::env::temp_dir()).unwrap();
-        let error = events_since(&[root.as_path()], current_event_id(), Duration::ZERO)
+        let error = drain(&[root.as_path()], current_event_id(), Duration::ZERO)
             .expect_err("no time to establish HistoryDone; never accept partial history");
         assert!(error.to_string().contains("timed out"), "{error}");
     }
@@ -808,19 +582,18 @@ mod tests {
     }
 
     #[test]
-    fn fixture_change_is_observed_after_bounded_delivery_wait() {
+    fn fixture_change_reports_its_directory_after_bounded_delivery_wait() {
         let fixture = tempfile::tempdir().expect("isolated fixture");
         // Unix temporary ancestors may be symlinked; FSEvents reports the resolved spelling.
         let root = fs::canonicalize(fixture.path()).expect("canonical fixture root");
         let file = root.join("new.txt");
-        let expected_path = file.to_str().expect("controlled UTF-8 fixture");
+        let expected_path = root.to_str().expect("controlled UTF-8 fixture");
         let baseline = current_event_id();
         fs::write(&file, b"fixture mutation").expect("write fixture");
         assert_eq!(fs::read(&file).unwrap(), b"fixture mutation");
 
         // HistoryDone only closes the currently delivered historical batch. Wait explicitly
-        // for this known fixture's FileEvents record, retaining the pre-mutation cursor on
-        // every query. A delayed setup event cannot stand in for the exact created filename.
+        // for this known fixture's record, retaining the pre-mutation cursor on every query.
         // This synchronization lives only in the test, never in cache hit decisions.
         let deadline = Instant::now() + Duration::from_secs(5);
         let observed = loop {
@@ -829,8 +602,7 @@ mod tests {
                 !remaining.is_zero(),
                 "fixture write was not delivered within 5 seconds"
             );
-            let batch =
-                events_since(&[root.as_path()], baseline, remaining).expect("drain history");
+            let batch = drain(&[root.as_path()], baseline, remaining).expect("drain history");
             assert!(
                 !batch.must_rescan,
                 "ordinary fixture write has no history gap"
@@ -838,7 +610,7 @@ mod tests {
             if let Some(event) = batch
                 .events
                 .iter()
-                .find(|event| event.path == expected_path)
+                .find(|event| event.path.trim_end_matches('/') == expected_path)
             {
                 assert!(
                     event.id > baseline,
@@ -853,7 +625,7 @@ mod tests {
 
         // Subsequent batches must be beyond the observed mutation. They may legitimately
         // contain delayed notifications; an empty answer would not prove current quiescence.
-        let later = events_since(&[root.as_path()], observed, Duration::from_secs(5))
+        let later = drain(&[root.as_path()], observed, Duration::from_secs(5))
             .expect("history beyond observed mutation");
         assert!(!later.must_rescan);
         assert!(later.events.iter().all(|event| event.id > observed));
@@ -965,14 +737,14 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let too_many = vec![Path::new("/root"); 257];
         assert!(
-            events_since(&too_many, 1, Duration::from_secs(1))
+            drain(&too_many, 1, Duration::from_secs(1))
                 .unwrap_err()
                 .to_string()
                 .contains("root count")
         );
         let long = format!("/{}", "x".repeat(600_000));
         assert!(
-            events_since(
+            drain(
                 &[Path::new(&long), Path::new(&long)],
                 1,
                 Duration::from_secs(1)
@@ -990,7 +762,7 @@ mod tests {
             assert!(validate_query_roots(&[path]).is_err());
         }
         assert!(
-            events_since(&[Path::new("/root")], 1, Duration::MAX)
+            drain(&[Path::new("/root")], 1, Duration::MAX)
                 .unwrap_err()
                 .to_string()
                 .contains("overflow")

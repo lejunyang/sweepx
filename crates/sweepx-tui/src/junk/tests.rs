@@ -1418,7 +1418,7 @@ fn renderer_preserves_lower_bounds_unknowns_and_locale() {
     assert!(!rendered.contains("逻辑"), "{rendered:?}");
     assert!(rendered.contains("未报告"));
     assert!(rendered.contains(">= 17"));
-    assert!(rendered.contains("历史/不完整"));
+    assert!(rendered.contains("需重新检查"));
     assert!(!model.eligible("partial"));
     assert!(!rendered.contains("可回收"));
 }

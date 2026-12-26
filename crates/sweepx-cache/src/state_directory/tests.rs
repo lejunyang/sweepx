@@ -83,9 +83,6 @@ fn all_shipped_namespaces_and_unknown_files_match_ordinary_walk() {
     assert_eq!(session.usage(), expected);
     session.reserve(1, 1).unwrap();
     assert_eq!(session.usage(), expected);
-    let lock = junk.lock().unwrap();
-    session.reserve_locked(1, 1, &junk, &lock).unwrap();
-    assert_eq!(session.usage(), ordinary(&path));
 }
 
 #[test]
@@ -114,25 +111,6 @@ fn sparse_lengths_reject_growth_without_deleting_unknown_or_integrity_files() {
         .unwrap();
     assert_eq!(&marker, b"old");
     assert!(!path.join("operations").exists());
-}
-
-#[test]
-fn disposable_publication_preserves_terminal_record_headroom() {
-    let (_temp, path, root) = fixture();
-    file(&root, "protected-record", b"keep");
-    fs::OpenOptions::new()
-        .write(true)
-        .open(path.join("protected-record"))
-        .unwrap()
-        .set_len(503_316_479)
-        .unwrap();
-    let mut session = StateWriteSession::capture(&root).unwrap();
-    session.reserve_disposable(1, 1).unwrap();
-    let error = session.reserve_disposable(2, 1).unwrap_err();
-    assert_eq!(resource_limit(&error).unwrap().resource, "state_bytes");
-    // Required records may use the preserved 32 MiB within the same 512 MiB total.
-    session.reserve(33_554_433, 1).unwrap();
-    assert_eq!(ordinary(&path).bytes, 503_316_479);
 }
 
 #[test]
@@ -193,23 +171,6 @@ fn bounded_global_entry_inventory_refuses_one_more_name() {
     let error = session.reserve(0, 1).unwrap_err();
     let quota = resource_limit(&error).unwrap();
     assert_eq!((quota.resource, quota.limit), ("state_entries", 4090));
-    assert_eq!(ordinary(&path), expected);
-}
-
-#[test]
-fn disposable_entry_admission_preserves_space_for_terminal_namespace() {
-    let (_temp, path, root) = fixture();
-    for index in 0..4080 {
-        root.publish(&format!("empty-{index}"), |_| Ok(())).unwrap();
-    }
-    let mut session = StateWriteSession::capture(&root).unwrap();
-    let expected = ordinary(&path);
-    assert_eq!(expected.entries, 4081);
-    session.reserve_disposable(0, 1).unwrap();
-    let error = session.reserve_disposable(0, 2).unwrap_err();
-    assert_eq!(resource_limit(&error).unwrap().resource, "state_entries");
-    // A required operation can still admit its complete seven-name bootstrap.
-    session.reserve(0, 7).unwrap();
     assert_eq!(ordinary(&path), expected);
 }
 

@@ -442,7 +442,6 @@ fn temporary_reports_keep_logical_bytes_and_refuse_generic_trash_then_refresh_al
             native_key,
             revision: provider.revision,
             current: true,
-            preview: false,
             row,
         })),
         Some(JunkEvent::Candidate { .. })
@@ -866,7 +865,7 @@ fn cancelled_closed_base_rechecks_its_native_scope_before_becoming_current() {
             ..
         })
     ));
-    assert!(!provider.rows[&key].current && !provider.rows[&key].preview);
+    assert!(!provider.rows[&key].current);
     assert!(provider.trash(std::slice::from_ref(&key)).is_err());
     provider.refresh(std::slice::from_ref(&key)).unwrap();
     let events = complete(&mut provider);
@@ -996,10 +995,6 @@ fn local_refresh_keeps_ancestor_bindings_but_requires_refresh_before_trash() {
         )
     );
     assert!(provider.historical.contains(&ancestor_key));
-    assert!(
-        !provider.rows[&ancestor_key].preview,
-        "retained bindings differ from unvalidated cache previews"
-    );
     assert!(provider.trash(std::slice::from_ref(&ancestor_key)).is_err());
     provider
         .refresh(std::slice::from_ref(&ancestor_key))

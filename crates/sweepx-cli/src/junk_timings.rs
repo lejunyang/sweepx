@@ -9,7 +9,6 @@ pub(crate) struct JunkTimings {
     checkpoint: Instant,
     phases: Vec<(&'static str, u128)>,
     roots: usize,
-    root_hits: usize,
     candidates: usize,
     complete: bool,
 }
@@ -23,7 +22,6 @@ impl JunkTimings {
             checkpoint: started,
             phases: Vec::new(),
             roots: 0,
-            root_hits: 0,
             candidates: 0,
             complete: false,
         }
@@ -38,9 +36,8 @@ impl JunkTimings {
         }
     }
 
-    pub(crate) fn cache_roots(&mut self, roots: usize, hits: usize) {
+    pub(crate) fn roots(&mut self, roots: usize) {
         self.roots = roots;
-        self.root_hits = hits;
     }
 
     pub(crate) fn finish(&mut self, candidates: usize) {
@@ -70,8 +67,8 @@ impl Drop for JunkTimings {
                 "totalNs": self.started.elapsed().as_nanos(),
                 "phasesNs": phases,
                 "rootCount": self.roots,
-                "rootCacheHits": self.root_hits,
-                "rootCacheMisses": self.roots.saturating_sub(self.root_hits),
+                "rootCacheHits": 0,
+                "rootCacheMisses": self.roots,
                 "candidateCount": self.candidates,
             })
         );
