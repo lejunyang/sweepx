@@ -3486,6 +3486,53 @@ pub trait BrowserEventSource {
     fn cleaned_elsewhere(&mut self) -> bool {
         false
     }
+
+    /// Next step of a cleanup that the frame runs over several pages. The view answers it in the
+    /// state it reports afterwards.
+    fn batch_step(&mut self) -> Option<BatchStep> {
+        None
+    }
+}
+
+/// One step of cleaning what several pages have selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchStep {
+    /// Open the page's ordinary confirmation for its selection and describe it. Paths in `gone`,
+    /// and everything below them, are cleaned by another page first.
+    Open { gone: Vec<String> },
+    /// Confirm exactly what the last answer described, if it is still open.
+    Confirm,
+    /// Leave the confirmation without cleaning anything.
+    Dismiss,
+}
+
+/// Number and size of selected items.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Selection {
+    pub items: usize,
+    pub bytes: u128,
+    /// The size of at least one item is unknown.
+    pub partial_size: bool,
+}
+
+/// One page's share of a cleanup over several pages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchPart {
+    pub selection: Selection,
+    /// Everything the page's own confirmation would name, ready to show.
+    pub text: String,
+    /// Paths that will be gone afterwards. For comparison only, never authority.
+    pub targets: Vec<String>,
+}
+
+/// A view's answer to the steps it received.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchAnswer {
+    /// Steps handled so far. A new view starts again at zero.
+    pub answered: u64,
+    pub part: Option<Arc<BatchPart>>,
+    /// Why nothing can be cleaned on this page now.
+    pub refusal: Option<String>,
 }
 
 /// What a view currently does, as far as a surrounding frame needs to know.
@@ -3499,6 +3546,12 @@ pub struct PageState {
     pub cleaning: bool,
     /// Items this view has cleaned so far. A new view starts again at zero.
     pub cleaned: u64,
+    /// Items this view could not clean so far, counted like `cleaned`.
+    pub failed: u64,
+    /// What the user selected here for cleaning.
+    pub selection: Selection,
+    /// Answer to the latest [`BatchStep`].
+    pub batch: BatchAnswer,
     /// Short result for the page bar, for example the total size found.
     pub summary: String,
 }

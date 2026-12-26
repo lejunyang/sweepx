@@ -6,6 +6,7 @@
 //! and its background work goes on. The frame owns the real terminal, the page bar and shutdown.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -22,10 +23,16 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use sweepx_i18n::Locale;
+use sweepx_model::HumanSizeUnit;
 use unicode_width::UnicodeWidthStr;
 
 use crate::live::sanitize_terminal_text;
-use crate::{BrowserError, BrowserEventSource, PageState, TerminalGuard, TerminationFlag};
+use crate::{
+    BatchStep, BrowserError, BrowserEventSource, PageState, TerminalGuard, TerminationFlag,
+};
+
+mod together;
+use together::{CLEAN_TOGETHER, Together};
 
 /// Digits select pages, so a workspace never holds more than nine.
 pub const MAX_WORKSPACE_PAGES: usize = 9;
@@ -122,6 +129,8 @@ struct Surface {
 struct PageShared {
     surface: Mutex<Surface>,
     visible: AtomicBool,
+    /// Steps of a cleanup over several pages that this page has not taken yet.
+    batch: Mutex<VecDeque<BatchStep>>,
 }
 
 impl PageShared {
@@ -142,6 +151,8 @@ enum PageMessage {
     KeyTaken,
     /// The pending key selects another page.
     Switch(usize),
+    /// The pending key asks to clean what all pages have selected.
+    CleanTogether,
     Painted,
     Ended(Result<PageExit, String>),
 }
@@ -239,6 +250,10 @@ impl BrowserEventSource for PageEvents {
             self.outbox.send(PageMessage::Switch(target));
             return Ok(None);
         }
+        if key.code == KeyCode::Char(CLEAN_TOGETHER) && !self.typing {
+            self.outbox.send(PageMessage::CleanTogether);
+            return Ok(None);
+        }
         self.outbox.send(PageMessage::KeyTaken);
         Ok(Some(event))
     }
@@ -274,6 +289,10 @@ impl BrowserEventSource for PageEvents {
         }
         self.known_cleanups = cleanups.items;
         true
+    }
+
+    fn batch_step(&mut self) -> Option<BatchStep> {
+        lock(&self.shared.batch).pop_front()
     }
 }
 
@@ -406,10 +425,15 @@ struct Workspace {
     exit: Option<PageExit>,
     notes: Vec<String>,
     cleanups: Arc<Mutex<Cleanups>>,
+    together: Together,
 }
 
 impl Workspace {
-    fn new(locale: Locale, pages: Vec<WorkspacePage>) -> Result<Self, BrowserError> {
+    fn new(
+        locale: Locale,
+        unit: HumanSizeUnit,
+        pages: Vec<WorkspacePage>,
+    ) -> Result<Self, BrowserError> {
         if pages.is_empty() || pages.len() > MAX_WORKSPACE_PAGES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -439,7 +463,22 @@ impl Workspace {
             exit: None,
             notes: Vec::new(),
             cleanups: Arc::default(),
+            together: Together::new(locale, unit),
         })
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.together.notice(&self.slots, self.active)
+    }
+
+    /// Room of a page below the page bar and, while there is one, the notice line.
+    fn page_area(&self, terminal: Size) -> Size {
+        Size {
+            width: terminal.width,
+            height: terminal
+                .height
+                .saturating_sub(1 + u16::from(self.notice().is_some())),
+        }
     }
 
     fn text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
@@ -461,6 +500,7 @@ impl Workspace {
                 ..Surface::default()
             }),
             visible: AtomicBool::new(index == self.active),
+            batch: Mutex::default(),
         });
         let (input, receiver) = channel();
         let outbox = Outbox {
@@ -559,6 +599,13 @@ impl Workspace {
             self.quit_warning = true;
             return;
         }
+        // Between two pages of a cleanup over several of them none is cleaning.
+        if exit.code < 128 && !self.quit_warning && self.together.is_cleaning() {
+            self.notes.extend(exit.notes);
+            self.open(page);
+            self.quit_warning = true;
+            return;
+        }
         self.exit = Some(exit);
     }
 
@@ -578,6 +625,10 @@ impl Workspace {
                 if page == self.active && target != self.active {
                     self.open(target);
                 }
+            }
+            PageMessage::CleanTogether => {
+                self.waiting = Waiting::Nothing;
+                self.together.open(&self.slots);
             }
             PageMessage::Painted => {
                 if page == self.active && matches!(self.waiting, Waiting::Repaint(_)) {
@@ -626,6 +677,13 @@ impl Workspace {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if self.together.is_open() && is_interrupt(&key) {
+            self.exit = Some(interrupted());
+            return;
+        }
+        if self.together.key(&key, &self.slots) {
+            return;
+        }
         let Some(running) = &self.slots[self.active].running else {
             if is_interrupt(&key) {
                 self.exit = Some(interrupted());
@@ -666,9 +724,25 @@ impl Workspace {
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
-        let [bar, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
+        let area = frame.area();
+        let page = self.page_area(area.as_size()).height;
+        let [bar, notice, body] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(page),
+        ])
+        .areas(area);
         self.render_bar(frame, bar);
+        if let Some(text) = self.notice() {
+            frame.render_widget(
+                Paragraph::new(text).style(Style::default().add_modifier(Modifier::BOLD)),
+                notice,
+            );
+        }
+        if self.together.is_open() {
+            self.together.render(frame, body, &self.slots);
+            return;
+        }
         let slot = &self.slots[self.active];
         if let Some(failure) = &slot.failure {
             frame.render_widget(
@@ -770,13 +844,6 @@ fn panic_text(panic: &(dyn Any + Send)) -> String {
     format!("internal error: {detail}")
 }
 
-fn page_area(size: Size) -> Size {
-    Size {
-        width: size.width,
-        height: size.height.saturating_sub(1),
-    }
-}
-
 /// Runs the workspace on an injected terminal until the user quits or a signal arrives.
 ///
 /// Pages are told to stop before this returns, but not waited for: [`run_workspace`] restores the
@@ -787,7 +854,7 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
     events: &mut E,
     termination: &T,
 ) -> Result<u8, BrowserError> {
-    workspace.resize(page_area(terminal.size()?));
+    workspace.resize(workspace.page_area(terminal.size()?));
     workspace.open(workspace.active);
     for index in 0..workspace.slots.len() {
         if index != workspace.active && workspace.slots[index].page.background {
@@ -805,7 +872,8 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
             workspace.notes.extend(exit.notes);
             return Ok(exit.code);
         }
-        workspace.resize(page_area(terminal.size()?));
+        workspace.together.update(&workspace.slots);
+        workspace.resize(workspace.page_area(terminal.size()?));
         // Keys are handed over one at a time. A key typed ahead after a page switch must reach
         // the newly opened page, never the one that was still on screen when it was typed.
         let wait = match workspace.waiting {
@@ -855,13 +923,15 @@ fn poll<E: BrowserEventSource, T: TerminationFlag>(
 /// Opens the pages on the current terminal and returns the process exit code.
 ///
 /// The first page is shown at once. Pages marked [`WorkspacePage::in_background`] start with it,
-/// the others when first opened. Number keys, Tab and Shift-Tab switch pages.
+/// the others when first opened. Number keys, Tab and Shift-Tab switch pages, and `C` cleans what
+/// all of them have selected.
 pub fn run_workspace(
     locale: Locale,
+    unit: HumanSizeUnit,
     pages: Vec<WorkspacePage>,
     first: usize,
 ) -> Result<u8, BrowserError> {
-    let mut workspace = Workspace::new(locale, pages)?;
+    let mut workspace = Workspace::new(locale, unit, pages)?;
     workspace.active = first.min(workspace.slots.len() - 1);
     let result = (|| {
         #[cfg(unix)]

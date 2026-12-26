@@ -36,13 +36,14 @@ pub use workspace::{
 };
 
 pub use live::{
-    BrowserAction, BrowserControl, BrowserError, BrowserEventSource, BrowserExit, BrowserKeyMapper,
-    BrowserLoadLimits, BrowserModel, BrowserModelError, BrowserReducer, BrowserResourceLimitKind,
-    BrowserRow, CrosstermEventSource, DETAIL_RESCAN_QUERY_DEADLINE, DefaultBrowserKeyMapper,
-    DetailRescanBinding, DetailRescanBrowserReducer, DetailRescanFailure, DetailRescanProgress,
-    DetailRescanProvider, DetailRescanReason, DetailRescanRequest, DetailRescanResult,
-    DetailRescanState, LiveDirectorySize, MAX_DETAIL_RESCAN_WORKERS, NeverTerminate, PageState,
-    ReadOnlyBrowserReducer, RefreshedDetail, TerminalGuard, TerminationFlag,
+    BatchAnswer, BatchPart, BatchStep, BrowserAction, BrowserControl, BrowserError,
+    BrowserEventSource, BrowserExit, BrowserKeyMapper, BrowserLoadLimits, BrowserModel,
+    BrowserModelError, BrowserReducer, BrowserResourceLimitKind, BrowserRow, CrosstermEventSource,
+    DETAIL_RESCAN_QUERY_DEADLINE, DefaultBrowserKeyMapper, DetailRescanBinding,
+    DetailRescanBrowserReducer, DetailRescanFailure, DetailRescanProgress, DetailRescanProvider,
+    DetailRescanReason, DetailRescanRequest, DetailRescanResult, DetailRescanState,
+    LiveDirectorySize, MAX_DETAIL_RESCAN_WORKERS, NeverTerminate, PageState,
+    ReadOnlyBrowserReducer, RefreshedDetail, Selection, TerminalGuard, TerminationFlag,
     UnavailableDetailRescanProvider, render_live_browser, run_browser_loop, run_browser_loop_until,
     run_live_browser, run_live_browser_with_detail_rescan,
 };

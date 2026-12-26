@@ -224,6 +224,15 @@ impl FilesView {
         self.editing.is_some()
     }
 
+    /// Files of the open confirmation.
+    pub(super) fn confirming(&self) -> Option<&[String]> {
+        self.confirm.as_ref().map(|confirm| confirm.keys.as_slice())
+    }
+
+    pub(super) fn leave_confirmation(&mut self) {
+        self.confirm = None;
+    }
+
     fn days(&self, row: &ViewRow) -> Option<u64> {
         let changed = row.row.modified()?;
         Some(
@@ -439,10 +448,17 @@ impl JunkModel {
 
     /// Opens the confirmation, or says why these files cannot be cleaned now.
     fn confirm_files(&mut self) {
+        self.confirm_files_without(&[]);
+    }
+
+    /// Like the ordinary confirmation, leaving out files inside `gone`: those go with what
+    /// another page cleans first. A copy in there cannot be the one that stays either.
+    fn confirm_files_without(&mut self, gone: &[String]) {
         if !self.trash_pending.is_empty() {
             return;
         }
         let mut keys = self.chosen();
+        keys.retain(|key| !self.is_gone(key, gone));
         if keys.is_empty() {
             return;
         }
@@ -463,7 +479,7 @@ impl JunkModel {
                 }
                 let copies: Vec<_> = self
                     .copies(key)
-                    .filter(|copy| !keys.contains(copy))
+                    .filter(|copy| !keys.contains(copy) && !self.is_gone(copy, gone))
                     .collect();
                 let stays = copies
                     .iter()
@@ -677,6 +693,44 @@ impl JunkModel {
         self.dirty = true;
     }
 
+    fn is_gone(&self, key: &str, gone: &[String]) -> bool {
+        !gone.is_empty()
+            && self
+                .rows
+                .get(key)
+                .is_some_and(|row| batch::covered(row.row.path(), gone))
+    }
+
+    /// Opens the confirmation for a cleanup of several pages and describes it.
+    pub(super) fn open_files_batch(&mut self, gone: &[String]) -> Option<crate::BatchPart> {
+        if self.marked.iter().all(|key| self.is_gone(key, gone)) {
+            return Some(crate::BatchPart {
+                text: self
+                    .text(
+                        "勾选的都在上面要清理的位置里，会一起清掉。",
+                        "Everything selected is inside what is cleaned above and goes with it.",
+                    )
+                    .into(),
+                ..Default::default()
+            });
+        }
+        self.confirm_files_without(gone);
+        let confirm = self.files.as_ref()?.confirm.as_ref()?;
+        Some(crate::BatchPart {
+            selection: crate::Selection {
+                items: confirm.keys.len(),
+                bytes: self.total_of(confirm.keys.iter()),
+                partial_size: false,
+            },
+            text: self.confirm_list(confirm),
+            targets: confirm
+                .keys
+                .iter()
+                .map(|key| self.rows[key].row.path().to_owned())
+                .collect(),
+        })
+    }
+
     fn submit_files<P: JunkProvider + ?Sized>(&mut self, confirm: Confirm, provider: &mut P) {
         // A result that arrived while the question was open may have changed a row.
         if self.busy || !confirm.keys.iter().all(|key| self.eligible(key)) {
@@ -693,7 +747,7 @@ impl JunkModel {
         }
     }
 
-    fn total_of<'a>(&self, keys: impl Iterator<Item = &'a String>) -> u128 {
+    pub(super) fn total_of<'a>(&self, keys: impl Iterator<Item = &'a String>) -> u128 {
         keys.filter_map(|key| self.rows.get(key))
             .filter_map(known_bytes)
             .fold(0, u128::saturating_add)
@@ -849,6 +903,19 @@ impl JunkModel {
             Locale::ZhCn => format!(" 移到回收站：{} 个文件，{size} ", confirm.keys.len()),
             Locale::EnUs => format!(" Move to Trash: {} files, {size} ", confirm.keys.len()),
         };
+        let text = self
+            .text(
+                "空间要等清空回收站后才会腾出来。",
+                "Space is freed only after the Trash is emptied.",
+            )
+            .to_owned()
+            + "\n\n"
+            + &self.confirm_list(confirm);
+        (title, text)
+    }
+
+    /// Each file with its size and, for duplicates, the copy that stays.
+    fn confirm_list(&self, confirm: &Confirm) -> String {
         let clean = crate::live::sanitize_terminal_text;
         let line = |key: &String| {
             let row = &self.rows[key];
@@ -858,13 +925,7 @@ impl JunkModel {
                 clean(row.row.path())
             )
         };
-        let mut text = self
-            .text(
-                "空间要等清空回收站后才会腾出来。",
-                "Space is freed only after the Trash is emptied.",
-            )
-            .to_owned()
-            + "\n\n";
+        let mut text = String::new();
         if confirm.kept.is_empty() {
             confirm
                 .keys
@@ -885,7 +946,7 @@ impl JunkModel {
                 clean(self.rows[kept].row.path())
             ));
         }
-        (title, text)
+        text
     }
 }
 
@@ -1538,6 +1599,58 @@ mod tests {
         model.reorder();
         assert!(model.order.is_empty());
         assert!(screen(&model).contains("没有重复文件了"));
+    }
+
+    #[test]
+    fn a_cleanup_over_several_pages_leaves_out_what_another_page_takes() {
+        let files = [
+            ("/junk/a", "one", 300, Some(1)),
+            ("/keep/a", "one", 300, Some(900)),
+            ("/x/a", "one", 300, Some(5)),
+            ("/junk/b", "two", 200, Some(1)),
+            ("/y/b", "two", 200, Some(9)),
+        ];
+        let mut model = model(ResultPresentation::Duplicates, &files);
+        let mut provider = Recorder::default();
+        finish(&mut model, JunkOutcome::Complete);
+        for key in ["/keep/a", "/x/a", "/junk/b"] {
+            model.mark_file(key);
+        }
+        assert_eq!(model.selection().items, 3);
+        // The only copy not selected lies in a directory that is cleaned first.
+        let gone = vec!["/junk".to_owned()];
+        let open = |gone: &[String]| crate::BatchStep::Open { gone: gone.into() };
+        model.batch_step(open(&gone), &mut provider);
+        let answer = model.batch.answer();
+        assert_eq!((answer.answered, answer.part.is_none()), (1, true));
+        assert!(answer.refusal.unwrap().contains("每组至少留一份"));
+        model.batch_step(crate::BatchStep::Confirm, &mut provider);
+        assert!(provider.trashed.is_empty());
+
+        model.mark_file("/keep/a");
+        model.batch_step(open(&gone), &mut provider);
+        let part = model.batch.answer().part.unwrap();
+        assert_eq!(part.targets, ["/x/a"]);
+        assert!(part.text.contains("保留  /keep/a"), "{}", part.text);
+        // Any key pressed on the page itself takes the question back.
+        model.batch.abandon();
+        model.batch_step(crate::BatchStep::Confirm, &mut provider);
+        assert!(provider.trashed.is_empty());
+
+        model.batch_step(open(&gone), &mut provider);
+        model.batch_step(crate::BatchStep::Confirm, &mut provider);
+        assert_eq!(
+            provider.trashed,
+            [(vec!["/x/a".to_owned()], vec!["/keep/a".to_owned()])]
+        );
+        // Everything left is inside the directory that goes anyway.
+        model.trash_pending.clear();
+        model.batch_step(open(&gone), &mut provider);
+        let part = model.batch.answer().part.unwrap();
+        assert_eq!(part.selection.items, 0);
+        assert!(part.text.contains("一起清掉"));
+        model.batch_step(crate::BatchStep::Dismiss, &mut provider);
+        assert!(model.files.as_ref().unwrap().confirm.is_none());
     }
 
     #[test]
