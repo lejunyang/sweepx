@@ -277,7 +277,10 @@ impl BrowserEventSource for PageEvents {
     }
 
     fn cleaned_elsewhere(&mut self) -> bool {
-        if !self.shared.visible.load(Ordering::Acquire) {
+        // A hidden page can wait until it is opened, but its selection is offered on every page.
+        if !self.shared.visible.load(Ordering::Acquire)
+            && self.shared.surface().state.selection.items == 0
+        {
             return false;
         }
         let cleanups = lock(&self.cleanups);
