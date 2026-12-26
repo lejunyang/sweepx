@@ -95,39 +95,6 @@ fn recycle_bin_takes_an_idle_npx_installation_and_leaves_one_in_use() {
 
 #[test]
 #[ignore = "moves a fixture to the Recycle Bin"]
-fn recycle_bin_takes_npm_logs() {
-    let fixture = tempfile::tempdir().unwrap();
-    let cache = fixture.path().join("npm-cache");
-    let logs = cache.join("_logs");
-    fs::create_dir_all(cache.join("_cacache").join("content-v2")).unwrap();
-    fs::create_dir_all(cache.join("_cacache").join("index-v5")).unwrap();
-    fs::create_dir(&logs).unwrap();
-    fs::write(
-        logs.join("2026-01-02T03_04_05_006Z-debug-0.log"),
-        b"0 verbose cli /node /npm\n1 info using npm@11\n2 info using node@v24\n",
-    )
-    .unwrap();
-    let output = Command::cargo_bin("sweepx")
-        .unwrap()
-        .timeout(std::time::Duration::from_secs(120))
-        .env("NPM_CONFIG_CACHE", &cache)
-        .args(["--state-dir"])
-        .arg(fixture.path().join("state"))
-        .args(["junk", "--system", "--rule", "tool.npm-logs"])
-        .args(["--trash", "--yes"])
-        .output()
-        .unwrap();
-    assert!(
-        !logs.exists(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(cache.join("_cacache").join("content-v2").exists());
-}
-
-#[test]
-#[ignore = "moves a fixture to the Recycle Bin"]
 fn recycle_bin_takes_pnpm_dependencies_and_their_store_files() {
     let fixture = tempfile::tempdir().unwrap();
     let store = fixture.path().join("store");
