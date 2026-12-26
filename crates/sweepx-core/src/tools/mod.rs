@@ -4,6 +4,8 @@
 //! threads to outlive cancellation when a descendant inherits the write end. Stderr is discarded
 //! because these probes consume a single machine-readable answer, not diagnostic transcripts.
 
+/// Hint before cleaning: which owning applications are running.
+pub mod running_apps;
 /// Current process and open-file references to explicit cache scopes.
 pub mod scoped_activity;
 

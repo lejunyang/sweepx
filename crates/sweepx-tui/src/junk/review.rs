@@ -18,6 +18,8 @@ pub struct JunkTrashReview {
     pub bytes: ByteValue,
     /// True when some descendants were not observed; whole-directory selection includes them.
     pub incomplete: bool,
+    /// Names of running applications that own a selected directory. A hint, not a check.
+    pub running: Vec<String>,
 }
 
 pub(super) struct ReviewView {
@@ -302,6 +304,48 @@ fn preview_fits(preview: &JunkTrashReview, count: usize) -> bool {
             <= 1024 * 1024
 }
 
+/// What to make sure of before confirming.
+fn caution(model: &JunkModel, preview: &JunkTrashReview) -> String {
+    let unread = match (preview.incomplete, preview.permanent) {
+        (false, _) => "",
+        (true, false) => model.text(
+            "有些内容没读到，实际会比显示的大。",
+            "Some contents could not be read, so the real size is larger. ",
+        ),
+        (true, true) => model.text(
+            "部分内容未读完；大小不是完整总量。",
+            "Some contents were not read; size is incomplete. ",
+        ),
+    };
+    let programs = if preview.running.is_empty() {
+        model
+            .text(
+                "先确认没有程序在用这些目录。",
+                "First make sure no program is using these directories.",
+            )
+            .to_owned()
+    } else if model.locale == Locale::ZhCn {
+        format!(
+            "正在运行：{}。先退出再清理，否则可能失败或清不干净。",
+            preview.running.join("、")
+        )
+    } else {
+        format!(
+            "Running now: {}. Quit first, or the cleanup may fail or stay partial.",
+            preview.running.join(", ")
+        )
+    };
+    let permanent = if preview.permanent {
+        model.text(
+            "整个目录都不再需要时才确认。逻辑大小不代表实际释放空间。",
+            " Confirm only if the entire directory is no longer needed. Logical size is not space freed.",
+        )
+    } else {
+        ""
+    };
+    format!("{unread}{programs}{permanent}")
+}
+
 pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let view = model.review.as_ref().unwrap();
     let preview = &view.preview;
@@ -331,20 +375,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         } else {
             model.text("目录里的所有东西都会移走，包括你自己放进去的文件。空间要等清空回收站后才会腾出来。", "Everything inside will move to Trash, including files you put there yourself. Space is freed only after the Trash is emptied.")
         },
-        if !preview.permanent {
-            if preview.incomplete {
-                model.text("有些内容没读到，实际会比显示的大。先确认没有程序在用这些目录。", "Some contents could not be read, so the real size is larger. First make sure no program is using these directories.")
-            } else {
-                model.text(
-                    "先确认没有程序在用这些目录。",
-                    "First make sure no program is using these directories.",
-                )
-            }
-        } else if preview.incomplete {
-            model.text("部分内容未读完；大小不是完整总量。确认相关任务已停止，且整个目录无需保留。", "Some contents were not read; size is incomplete. Confirm related tasks are stopped and the entire directory is no longer needed.")
-        } else {
-            model.text("确认相关任务已停止，且整个目录无需保留。逻辑大小不代表实际释放空间。", "Confirm related tasks are stopped and the entire directory is no longer needed. Logical size is not space freed.")
-        },
+        caution(model, preview),
         if preview.permanent {
             format!(
                 "{}: [{}]",
@@ -495,6 +526,7 @@ mod tests {
                     reason: ReasonCode::IncompleteStreamCoverage,
                 },
                 incomplete: true,
+                running: Vec::new(),
             })
         }
         fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {

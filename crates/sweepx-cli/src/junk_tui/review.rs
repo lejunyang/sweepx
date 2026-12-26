@@ -10,6 +10,21 @@ pub(super) struct PendingReview {
     permanent: bool,
 }
 
+/// Names the running applications whose own caches are selected, to be quit first.
+fn running_owners(rows: &[Arc<Row>]) -> Vec<String> {
+    let owners = rows
+        .iter()
+        .map(|row| sweepx_core::junk::organization::organize(&row.row.candidate))
+        .filter(|owner| owner.named_application)
+        .map(|owner| owner.owner_label)
+        .collect::<BTreeSet<_>>();
+    let owners = owners.iter().map(String::as_str).collect::<Vec<_>>();
+    sweepx_core::tools::running_apps::running(&owners)
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
 impl Provider {
     pub(super) fn prepare_review(&mut self, key: &str) -> Result<JunkTrashReview, String> {
         self.prepare_reviews(&[key.to_owned()])
@@ -140,6 +155,7 @@ impl Provider {
                 }
             },
             incomplete,
+            running: running_owners(&rows),
         };
         self.review_preview = Some(PendingReview {
             operation,

@@ -1350,6 +1350,7 @@ mod tests {
                     .collect(),
                 bytes: known(20),
                 incomplete: true,
+                running: Vec::new(),
             })
         }
         fn confirm_reviewed_trash(&mut self, operation: u64) -> Result<(), String> {
