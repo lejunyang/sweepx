@@ -7,11 +7,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, path::Path, time::Instant};
 use sweepx_core::{
-    CoreContext, DuplicateGroup, DuplicateOptions, FileAnalysisOptions, FileAnalysisSink,
-    LargeFileOptions, LargeFileReport, MemorySnapshotStore, ScanRequest,
-    scan_file_analysis_completion_with_observer, scan_file_analysis_with_observer,
+    DuplicateGroup, DuplicateOptions, FileAnalysisOptions, FileAnalysisSink, LargeFileOptions,
+    LargeFileReport, ScanRequest, scan_file_analysis_completion_with_observer,
+    scan_file_analysis_with_observer,
 };
-use sweepx_i18n::{Locale, LocaleResolution, LocaleSource};
 use sweepx_model::{EvidenceValue, ScannedEntry};
 use sweepx_platform::CancellationToken;
 use sweepx_protocol::OutputStatus;
@@ -126,29 +125,23 @@ fn main() {
         "duplicates" => FileAnalysisOptions::Duplicates(&duplicates),
         _ => panic!("unknown analysis"),
     };
-    let context = CoreContext::new(LocaleResolution::new(Locale::EnUs, LocaleSource::Explicit));
     let request = ScanRequest {
         roots: vec![root.into()],
-        state_dir: None,
     };
     let cancel = CancellationToken::new();
     let mut sink = Sink::default();
     let started = Instant::now();
     let status = match mode {
         "legacy" => {
-            scan_file_analysis_with_observer::<MemorySnapshotStore>(
-                &context, &request, None, options, &cancel, &mut sink,
-            )
-            .expect("legacy scan")
-            .output
-            .status
+            scan_file_analysis_with_observer(&request, options, &cancel, &mut sink)
+                .expect("legacy scan")
+                .output
+                .status
         }
         "completion" => {
-            scan_file_analysis_completion_with_observer::<MemorySnapshotStore>(
-                &context, &request, None, options, &cancel, &mut sink,
-            )
-            .expect("completion scan")
-            .status
+            scan_file_analysis_completion_with_observer(&request, options, &cancel, &mut sink)
+                .expect("completion scan")
+                .status
         }
         _ => panic!("unknown mode"),
     };

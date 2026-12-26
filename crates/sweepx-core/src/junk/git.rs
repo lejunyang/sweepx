@@ -1025,17 +1025,10 @@ mod tests {
 
     fn scan_with_limits(root: &Path, limits: GitEvidenceLimits) -> Vec<JunkCandidate> {
         let service = JunkService::built_in().unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
-        let scan = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-            &context,
+        let scan = crate::scan_junk(
             &crate::ScanRequest {
                 roots: vec![root.to_path_buf()],
-                state_dir: None,
             },
-            None,
             &service,
             None,
         )

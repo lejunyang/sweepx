@@ -43,26 +43,17 @@ use tui_adapter::tui_detail_rescan_provider;
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use sweepx_core::{CacheStatusRequest, cache_status, cache_status_state_error};
 use sweepx_core::{
-    CancelRequest, CancellationToken, CleanerCargoDetectInvocation, CleanerCargoDetectRequest,
-    CleanerShowRequest, CoreContext, ExplainRequest, OutputFormat, SCAN_NDJSON_UNAVAILABLE_MESSAGE,
-    ScanRequest, StateError, StatusRequest, cache_status_usage_error, cancel_with_store,
-    capabilities, cleaner_cargo_detect_with_invocation_and_cancel, cleaner_list, cleaner_show,
-    core_error_exit_code, durable_store, explain_from_scan_json, parse_locale_override,
-    scan_for_output_with_store, scan_for_tui_with_store, scan_junk_with_store,
-    scan_ndjson_supported, serialize_json, state_dir_from_explicit_or_default, status_with_store,
-    usage_error_output, validate_absolute_root,
+    CancellationToken, CoreContext, OutputFormat, SCAN_NDJSON_UNAVAILABLE_MESSAGE, ScanRequest,
+    core_error_exit_code, parse_locale_override, scan_for_output, scan_for_tui, scan_junk,
+    state_dir_from_explicit_or_default, validate_absolute_root,
 };
-#[cfg(target_os = "linux")]
-use sweepx_core::{StatusReplayRequest, replay_completed_status};
 use sweepx_i18n::detect_locale;
 use sweepx_model::{ByteValue, EvidenceValue, HumanSizeUnit, ScanSort};
 use sweepx_platform::{
     ElevatedRelaunch, ElevationPolicy, PrivilegeProvider, StartupPrivilegeDecision,
     decide_startup_privilege,
 };
-use sweepx_protocol::OutputEnvelope;
 use sweepx_tui::{BrowserExit, BrowserModel, run_live_browser_with_detail_rescan};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -135,7 +126,7 @@ struct Cli {
     format: FormatArg,
     #[arg(long, global = true)]
     locale: Option<String>,
-    /// Absolute private state directory. Status/cancel never create missing state or repair permissions.
+    /// Absolute private directory where SweepX keeps its own records.
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     /// Unit used by human-readable byte columns. JSON always keeps exact bytes.
@@ -228,41 +219,12 @@ enum Commands {
         /// Retain the largest K file paths; ties follow native observation order.
         #[arg(long, requires = "large_files", default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=10000))]
         top_files: u32,
-        #[arg(long)]
+        /// Accepted for existing scripts: a scan keeps no record of itself any more.
+        #[arg(long, hide = true)]
         no_state: bool,
         /// Root paths; accepts absolute paths, paths relative to the current directory, and `~`.
         #[arg(value_name = "ROOT")]
         roots: Vec<OsString>,
-    },
-    #[command(hide = true)]
-    Explain {
-        #[arg(long, value_name = "ABSOLUTE_FILE")]
-        scan_json: PathBuf,
-        #[arg(long)]
-        candidate_id: Option<String>,
-        #[arg(long, default_value_t = sweepx_core::DEFAULT_ANALYSIS_INPUT_BYTES)]
-        max_input_bytes: usize,
-    },
-    /// Read existing operation state; missing state stays missing.
-    #[command(hide = true)]
-    Status {
-        #[arg(long)]
-        operation_id: String,
-        #[arg(long)]
-        watch: bool,
-        #[arg(long)]
-        after: Option<String>,
-    },
-    /// Report cancellation disposition; live cancellation remains disabled.
-    #[command(hide = true)]
-    Cancel {
-        #[arg(long)]
-        operation_id: String,
-    },
-    #[command(hide = true)]
-    Cleaner {
-        #[command(subcommand)]
-        command: CleanerCommands,
     },
     /// List known junk, or move it to Trash with --trash.
     ///
@@ -352,11 +314,6 @@ enum Commands {
         quarantine_dir: Option<PathBuf>,
         #[arg(value_name = "ROOT")]
         roots: Vec<OsString>,
-    },
-    #[command(hide = true)]
-    Cache {
-        #[command(subcommand)]
-        command: CacheCommands,
     },
     /// Inspect Chrome foundation-model versions, Trash closed-browser payloads, or export a policy.
     #[command(hide = true)]
@@ -454,25 +411,6 @@ enum Commands {
         #[arg(required = true, value_name = "ABSOLUTE_FILE_OR_DIRECTORY")]
         path: OsString,
     },
-    #[command(hide = true)]
-    Capabilities,
-}
-
-#[derive(Debug, Subcommand)]
-enum CleanerCommands {
-    List,
-    Show {
-        cleaner_ref: String,
-    },
-    CargoDetect {
-        #[arg(required = true, value_name = "ABSOLUTE_ROOT")]
-        roots: Vec<OsString>,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-enum CacheCommands {
-    Status,
 }
 
 fn main() -> ProcessExitCode {
@@ -488,7 +426,21 @@ fn main() -> ProcessExitCode {
         .and_then(|matches| Cli::from_arg_matches(&matches))
     {
         Ok(cli) => cli,
-        Err(error) => error.exit(),
+        Err(error) => {
+            // An old command with its own options stops here, before it is taken for a folder.
+            let removed = std::env::args_os().skip(1).find_map(|word| {
+                let word = word.to_str()?;
+                if Cli::command().find_subcommand(word).is_some() {
+                    return Some(None);
+                }
+                help::removed_command(word, help_locale).map(Some)
+            });
+            if let Some(message) = removed.flatten() {
+                eprintln!("{message}");
+                return ProcessExitCode::from(2);
+            }
+            error.exit()
+        }
     };
     if cli.command.is_some() && (cli.large || cli.duplicates) {
         // Only the screen takes these. `scan` has its own spelling for each of them.
@@ -595,26 +547,9 @@ fn main() -> ProcessExitCode {
             duplicate_deadline_ms,
             min_file_bytes,
             top_files,
-            no_state,
+            no_state: _,
             roots,
         } => {
-            if no_state && cli.state_dir.is_some() {
-                let message = "--no-state cannot be combined with --state-dir";
-                if format == OutputFormat::Human {
-                    eprintln!("{message}");
-                } else {
-                    let output = usage_error_output("cli.conflicting_state_options", message);
-                    if format == OutputFormat::Ndjson {
-                        println!(
-                            "{}",
-                            serde_json::to_string(&output).expect("output serializable")
-                        );
-                    } else {
-                        println!("{}", serialize_json(&output));
-                    }
-                }
-                return ProcessExitCode::from(2);
-            }
             if tui
                 && let Err(message) = validate_tui_environment(
                     format,
@@ -625,15 +560,10 @@ fn main() -> ProcessExitCode {
                 eprintln!("{message}");
                 return ProcessExitCode::from(2);
             }
-            if format == OutputFormat::Ndjson && !scan_ndjson_supported() {
+            if format == OutputFormat::Ndjson {
                 eprintln!("{SCAN_NDJSON_UNAVAILABLE_MESSAGE}");
                 return ProcessExitCode::from(3);
             }
-            let (state_dir, store) =
-                match resolve_state_store(cli.state_dir.as_deref(), no_state, true) {
-                    Ok(value) => value,
-                    Err(code) => return code,
-                };
             let roots = match normalize_scan_roots(&roots) {
                 Ok(roots) => roots,
                 Err(error) => {
@@ -659,7 +589,7 @@ fn main() -> ProcessExitCode {
                         ..Default::default()
                     })
                 };
-                return file_tui::run(context, roots, state_dir, store, options, size_unit, sort);
+                return file_tui::run(context, roots, options, size_unit, sort);
             }
             let progress = ScanProgress::start(
                 context.locale(),
@@ -668,14 +598,7 @@ fn main() -> ProcessExitCode {
                 format == OutputFormat::Human,
             );
             if tui {
-                let scan = scan_for_tui_with_store(
-                    &context,
-                    &ScanRequest {
-                        roots,
-                        state_dir: state_dir.clone(),
-                    },
-                    store.as_ref(),
-                );
+                let scan = scan_for_tui(&ScanRequest { roots });
                 progress.finish();
                 return finish_tui_scan(&context, scan, size_unit, sort);
             }
@@ -701,165 +624,10 @@ fn main() -> ProcessExitCode {
             } else {
                 None
             };
-            let scan = scan_for_output_with_store(
-                &context,
-                &ScanRequest { roots, state_dir },
-                store.as_ref(),
-                analysis,
-                &CancellationToken::new(),
-            );
+            let scan = scan_for_output(&ScanRequest { roots }, analysis, &CancellationToken::new());
             progress.finish();
-            scan.map(RenderedResult::Scan)
+            scan
         }
-        Commands::Explain {
-            scan_json,
-            candidate_id,
-            max_input_bytes,
-        } => explain_from_scan_json(
-            &context,
-            &ExplainRequest {
-                scan_json_path: scan_json,
-                candidate_id,
-                max_input_bytes,
-            },
-        )
-        .map(RenderedResult::Explanation),
-        Commands::Status {
-            operation_id,
-            watch,
-            after,
-        } => {
-            if after.is_some() && !watch {
-                let message = "--after requires --watch";
-                eprintln!("{message}");
-                return ProcessExitCode::from(2);
-            }
-            if watch && format != OutputFormat::Ndjson {
-                let message = "--watch requires --format ndjson";
-                eprintln!("{message}");
-                return ProcessExitCode::from(2);
-            }
-            if watch {
-                #[cfg(not(target_os = "linux"))]
-                {
-                    eprintln!("completed journal replay is unsupported on this platform");
-                    return ProcessExitCode::from(3);
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    let state_dir =
-                        match state_dir_from_explicit_or_default(cli.state_dir.as_deref()) {
-                            Ok(value) => value,
-                            Err(error) => {
-                                eprintln!("{error}");
-                                return ProcessExitCode::from(state_error_exit_code(&error));
-                            }
-                        };
-                    let request = StatusReplayRequest {
-                        operation_id,
-                        state_dir,
-                        after,
-                    };
-                    let result = replay_completed_status(&context, &request);
-                    match result {
-                        Ok(result) => {
-                            let exit_code = replay_exit_code(&result);
-                            if let Err(error) = print_output(
-                                &context,
-                                format,
-                                size_unit,
-                                sort,
-                                &RenderedResult::Replay(result),
-                            ) {
-                                eprintln!("{error}");
-                                return ProcessExitCode::from(8);
-                            }
-                            return ProcessExitCode::from(exit_code);
-                        }
-                        Err(error) => {
-                            eprintln!("{error}");
-                            return ProcessExitCode::from(replay_error_exit_code(&error));
-                        }
-                    }
-                }
-            }
-            let (state_dir, store) =
-                match resolve_state_store(cli.state_dir.as_deref(), false, false) {
-                    Ok(value) => value,
-                    Err(code) => return code,
-                };
-            match store.as_ref() {
-                Some(store) => status_with_store(
-                    &context,
-                    &StatusRequest {
-                        operation_id,
-                        state_dir: state_dir.clone(),
-                    },
-                    Some(store),
-                )
-                .map(RenderedResult::Snapshot),
-                None => status_with_store(
-                    &context,
-                    &StatusRequest {
-                        operation_id,
-                        state_dir: None,
-                    },
-                    Option::<&sweepx_core::MemorySnapshotStore>::None,
-                )
-                .map(RenderedResult::Snapshot),
-            }
-        }
-        Commands::Cancel { operation_id } => {
-            let (state_dir, store) =
-                match resolve_state_store(cli.state_dir.as_deref(), false, false) {
-                    Ok(value) => value,
-                    Err(code) => return code,
-                };
-            match store.as_ref() {
-                Some(store) => cancel_with_store(
-                    &context,
-                    &CancelRequest {
-                        operation_id,
-                        state_dir: state_dir.clone(),
-                    },
-                    Some(store),
-                )
-                .map(RenderedResult::Snapshot),
-                None => cancel_with_store(
-                    &context,
-                    &CancelRequest {
-                        operation_id,
-                        state_dir: None,
-                    },
-                    Option::<&sweepx_core::MemorySnapshotStore>::None,
-                )
-                .map(RenderedResult::Snapshot),
-            }
-        }
-        Commands::Cleaner { command } => match command {
-            CleanerCommands::List => cleaner_list(&context).map(RenderedResult::Cleaner),
-            CleanerCommands::Show { cleaner_ref } => {
-                cleaner_show(&context, &CleanerShowRequest { cleaner_ref })
-                    .map(RenderedResult::Cleaner)
-            }
-            CleanerCommands::CargoDetect { roots } => {
-                let roots = match normalize_roots(&roots) {
-                    Ok(roots) => roots,
-                    Err(error) => {
-                        eprintln!("{error}");
-                        return ProcessExitCode::from(2);
-                    }
-                };
-                let cancel = CancellationToken::new();
-                cleaner_cargo_detect_with_invocation_and_cancel(
-                    &context,
-                    &CleanerCargoDetectRequest::new(roots),
-                    &CleanerCargoDetectInvocation::without_cargo_cli_overrides(),
-                    &cancel,
-                )
-                .map(RenderedResult::Cleaner)
-            }
-        },
         Commands::Junk {
             tui,
             timings,
@@ -1066,44 +834,6 @@ fn main() -> ProcessExitCode {
                 export_delete_plan.as_deref(),
             );
         }
-        Commands::Cache { command } => match command {
-            CacheCommands::Status => {
-                if format == OutputFormat::Ndjson {
-                    let result = RenderedResult::CacheStatus(cache_status_usage_error(
-                        &context,
-                        "cache status does not support --format ndjson",
-                    ));
-                    if let Err(error) =
-                        print_output(&context, OutputFormat::Json, size_unit, sort, &result)
-                    {
-                        eprintln!("{error}");
-                        return ProcessExitCode::from(8);
-                    }
-                    return ProcessExitCode::from(result.exit_code());
-                }
-                let state_dir = match state_dir_from_explicit_or_default(cli.state_dir.as_deref()) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let result =
-                            RenderedResult::CacheStatus(cache_status_state_error(&context, &error));
-                        let code = result.exit_code();
-                        if let Err(error) = print_output(&context, format, size_unit, sort, &result)
-                        {
-                            eprintln!("{error}");
-                            return ProcessExitCode::from(8);
-                        }
-                        return ProcessExitCode::from(code);
-                    }
-                };
-                match cache_status(&context, &CacheStatusRequest { state_dir }) {
-                    Ok(result) => Ok(RenderedResult::CacheStatus(result)),
-                    Err(sweepx_core::CoreError::State(error)) => Ok(RenderedResult::CacheStatus(
-                        cache_status_state_error(&context, &error),
-                    )),
-                    Err(error) => Err(error),
-                }
-            }
-        },
         Commands::Trash { path } => {
             return trash_command::run_cli_trash(
                 &path,
@@ -1134,13 +864,12 @@ fn main() -> ProcessExitCode {
                 std::io::stdout().is_terminal(),
             );
         }
-        Commands::Capabilities => capabilities(&context).map(RenderedResult::Capabilities),
     };
 
     match result {
-        Ok(result) => {
-            let code = result.exit_code();
-            if let Err(error) = print_output(&context, format, size_unit, sort, &result) {
+        Ok(scan) => {
+            let code = scan.metadata().conservative_exit_code() as u8;
+            if let Err(error) = print_scan(&context, format, size_unit, sort, &scan) {
                 eprintln!("{error}");
                 return ProcessExitCode::from(8);
             }
@@ -1604,13 +1333,10 @@ fn run_junk_scan(
     let classified = if miss_roots.is_empty() {
         None
     } else {
-        Some(scan_junk_with_store(
-            context,
+        Some(scan_junk(
             &ScanRequest {
                 roots: miss_roots.clone(),
-                state_dir: None,
             },
-            Option::<&sweepx_core::MemorySnapshotStore>::None,
             &classifier,
             None,
         ))
@@ -2357,6 +2083,13 @@ fn opened_folders(raw: &[OsString], locale: sweepx_i18n::Locale) -> Result<Vec<P
                     " 是命令，要写在最前面，目录写在它后面",
                     "is a command: put it first and the folder after it",
                 ),
+                Err(_)
+                    if let Some(message) = raw
+                        .to_str()
+                        .and_then(|word| help::removed_command(word, locale)) =>
+                {
+                    Err(message)
+                }
                 Err(_) => refused(
                     " 不是目录，也不是命令。sweepx --help 列出命令",
                     "is neither a folder nor a command. sweepx --help lists the commands",
@@ -2463,43 +2196,6 @@ fn tui_exit_code(scan_exit_code: u8, browser_exit: BrowserExit) -> u8 {
         BrowserExit::Terminated { signal } => {
             signal.map_or(1, |signal| 128u8.saturating_add(signal))
         }
-    }
-}
-
-fn resolve_state_store(
-    explicit: Option<&std::path::Path>,
-    no_state: bool,
-    create: bool,
-) -> Result<(Option<PathBuf>, Option<sweepx_core::DurableSnapshotStore>), ProcessExitCode> {
-    if no_state {
-        return Ok((None, None));
-    }
-    let state_dir = match state_dir_from_explicit_or_default(explicit) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("{error}");
-            return Err(ProcessExitCode::from(state_error_exit_code(&error)));
-        }
-    };
-    let resolved = if create {
-        durable_store(state_dir.as_deref())
-    } else {
-        sweepx_core::existing_durable_store(state_dir.as_deref())
-    };
-    let store = match resolved {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("{error}");
-            return Err(ProcessExitCode::from(state_error_exit_code(&error)));
-        }
-    };
-    Ok((state_dir, store))
-}
-
-fn state_error_exit_code(error: &StateError) -> u8 {
-    match error {
-        StateError::DurableStateUnsupportedOnWindows => 3,
-        _ => 2,
     }
 }
 
@@ -2714,111 +2410,23 @@ fn default_full_scan_roots() -> Vec<PathBuf> {
     }
 }
 
-fn print_output(
+fn print_scan(
     context: &CoreContext,
     format: OutputFormat,
     size_unit: HumanSizeUnit,
     sort: ScanSort,
-    result: &RenderedResult,
+    scan: &sweepx_core::ScanOutput,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::with_capacity(16 * 1024, stdout.lock());
-    match format {
-        OutputFormat::Human => {
-            let text = match result {
-                RenderedResult::Scan(scan) => scan.render_human(context, size_unit, sort),
-                _ => sweepx_core::render_human_output_with_size_unit(
-                    context,
-                    result.output(),
-                    size_unit,
-                    sort,
-                ),
-            };
-            writeln!(writer, "{text}")?;
-        }
-        OutputFormat::Json => {
-            match result {
-                RenderedResult::Scan(scan) => scan.write_json(&mut writer)?,
-                _ => writer.write_all(serialize_json(result.output()).as_bytes())?,
-            }
-            writer.write_all(b"\n")?;
-        }
-        OutputFormat::Ndjson => match result {
-            RenderedResult::Scan(scan) => {
-                for event in scan.events() {
-                    serde_json::to_writer(&mut writer, event)?;
-                    writer.write_all(b"\n")?;
-                }
-            }
-            #[cfg(target_os = "linux")]
-            RenderedResult::Replay(replay) => {
-                for event in &replay.events {
-                    serde_json::to_writer(&mut writer, event)?;
-                    writer.write_all(b"\n")?;
-                    writer.flush()?;
-                }
-            }
-            _ => {
-                serde_json::to_writer(&mut writer, result.output())?;
-                writer.write_all(b"\n")?;
-            }
-        },
+    if format == OutputFormat::Human {
+        writeln!(writer, "{}", scan.render_human(context, size_unit, sort))?;
+    } else {
+        scan.write_json(&mut writer)?;
+        writer.write_all(b"\n")?;
     }
     writer.flush()?;
     Ok(())
-}
-
-enum RenderedResult {
-    Scan(sweepx_core::ScanOutput),
-    Explanation(sweepx_core::ExplanationSuccess),
-    #[cfg(target_os = "linux")]
-    Replay(sweepx_core::CompletedReplaySuccess),
-    CacheStatus(sweepx_core::CacheStatusSuccess),
-    Snapshot(sweepx_core::SnapshotSuccess),
-    Cleaner(sweepx_core::CleanerSuccess),
-    Capabilities(sweepx_core::CapabilitiesSuccess),
-}
-
-impl RenderedResult {
-    fn output(&self) -> &OutputEnvelope {
-        match self {
-            Self::Scan(scan) => scan.metadata(),
-            Self::Explanation(explanation) => &explanation.output,
-            #[cfg(target_os = "linux")]
-            Self::Replay(replay) => &replay.output,
-            Self::CacheStatus(cache) => &cache.output,
-            Self::Snapshot(snapshot) => &snapshot.output,
-            Self::Cleaner(cleaner) => &cleaner.output,
-            Self::Capabilities(capabilities) => &capabilities.output,
-        }
-    }
-
-    fn exit_code(&self) -> u8 {
-        self.output().conservative_exit_code() as u8
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn replay_exit_code(result: &sweepx_core::CompletedReplaySuccess) -> u8 {
-    if result.reset_required {
-        0
-    } else {
-        result.terminal_exit_code as u8
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn replay_error_exit_code(error: &sweepx_core::CoreError) -> u8 {
-    match error {
-        sweepx_core::CoreError::InvalidOperationId(_)
-        | sweepx_core::CoreError::InvalidReplayCursor(_) => 2,
-        sweepx_core::CoreError::ReplayUnsupported(_) => 3,
-        sweepx_core::CoreError::ReplayNotFound(_) => 8,
-        sweepx_core::CoreError::State(StateError::DurableStateUnsupportedOnWindows)
-        | sweepx_core::CoreError::State(StateError::DefaultStateDirUnavailable) => 3,
-        sweepx_core::CoreError::State(_) => 11,
-        _ => core_error_exit_code(error) as u8,
-    }
 }
 
 #[cfg(test)]
@@ -2850,18 +2458,9 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     fn observed_cache_root(root: &Path) -> sweepx_model::ScannedEntry {
-        let context = CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
-        sweepx_core::scan_for_tui_with_store::<sweepx_core::MemorySnapshotStore>(
-            &context,
-            &ScanRequest {
-                roots: vec![root.to_path_buf()],
-                state_dir: None,
-            },
-            None,
-        )
+        sweepx_core::scan_for_tui(&ScanRequest {
+            roots: vec![root.to_path_buf()],
+        })
         .unwrap()
         .summary
         .roots
@@ -2992,17 +2591,10 @@ mod tests {
         let evidence = PlatformJunkEvidence::default();
         let classifier = service.with_platform(&[], &evidence);
         let digest = classifier.classification_context_digest().unwrap();
-        let context = CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
-        let scan = scan_junk_with_store::<sweepx_core::MemorySnapshotStore>(
-            &context,
+        let scan = scan_junk(
             &ScanRequest {
                 roots: vec![root.clone()],
-                state_dir: None,
             },
-            None,
             &classifier,
             None,
         )
@@ -3122,31 +2714,6 @@ mod tests {
 
     #[test]
     fn cli_parser_accepts_allowed_commands_only() {
-        assert!(matches!(
-            Cli::try_parse_from(["sweepx", "capabilities"]),
-            Ok(Cli {
-                command: Some(Commands::Capabilities),
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["sweepx", "cleaner", "list"]),
-            Ok(Cli {
-                command: Some(Commands::Cleaner {
-                    command: CleanerCommands::List
-                }),
-                ..
-            })
-        ));
-        assert!(matches!(
-            Cli::try_parse_from(["sweepx", "cache", "status"]),
-            Ok(Cli {
-                command: Some(Commands::Cache {
-                    command: CacheCommands::Status
-                }),
-                ..
-            })
-        ));
         #[cfg(target_os = "linux")]
         {
             let parsed = Cli::try_parse_from(["sweepx", "delete", "/tmp/file"]).unwrap();
@@ -3162,28 +2729,6 @@ mod tests {
             assert!(parsed.command.is_none() && parsed.folders == ["delete"]);
             assert!(Cli::try_parse_from(["sweepx", "delete", "--permanently"]).is_err());
         }
-        assert!(
-            Cli::try_parse_from([
-                "sweepx",
-                "cleaner",
-                "cargo-detect",
-                "--target-dir",
-                "/tmp/target",
-                "/tmp/workspace",
-            ])
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from([
-                "sweepx",
-                "cleaner",
-                "cargo-detect",
-                "--config",
-                "build.target-dir='/tmp/target'",
-                "/tmp/workspace",
-            ])
-            .is_err()
-        );
         assert!(matches!(
             Cli::try_parse_from(["sweepx", "scan", "--tui", "/tmp"]),
             Ok(Cli {
@@ -3338,14 +2883,6 @@ mod tests {
     fn junk_system_rejects_explicit_roots() {
         let roots = vec![OsString::from(".")];
         assert!(normalize_junk_roots(true, &roots, &[]).is_err());
-    }
-
-    #[test]
-    fn unsupported_durable_state_uses_unsupported_exit_code() {
-        assert_eq!(
-            state_error_exit_code(&StateError::DurableStateUnsupportedOnWindows),
-            3
-        );
     }
 
     #[test]

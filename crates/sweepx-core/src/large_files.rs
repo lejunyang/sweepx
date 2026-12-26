@@ -25,19 +25,15 @@ pub(super) fn scanner_options() -> ScannerOptions {
 /// Every current file reaches the ranking before optional scan-row truncation. Logical size
 /// does not classify junk or grant deletion authority. Intended to run on a caller's worker;
 /// cancellation uses the provided token and preserves explicitly incomplete results.
-pub fn scan_large_files_with_store<S: SnapshotStore>(
-    context: &CoreContext,
+pub fn scan_large_files(
     request: &ScanRequest,
-    store: Option<&S>,
     options: &LargeFileOptions,
     cancel: &CancellationToken,
 ) -> Result<ScanSuccess, CoreError> {
     // Reject invalid limits before even admitting roots or creating operation state.
     LargeFileCollector::new(options.clone())?;
-    scan_with_store_options(
-        context,
+    run_scan(
         request,
-        store,
         scanner_options(),
         None,
         None,
@@ -98,22 +94,17 @@ pub struct FileAnalysisCompletion {
 /// rows, analysis files or unused post-scan events into JSON. Use this worker seam when the sink
 /// already owns bounded live results. Legacy observer/export entry points remain unchanged.
 ///
-/// Scanner/collector retention and optional preview persistence keep their existing bounds.
-/// Required Linux journal events are still built and persisted when `state_dir` is supplied.
-/// Cancellation and state errors cannot become successful completion or mutation authority.
-pub fn scan_file_analysis_completion_with_observer<S: SnapshotStore>(
-    context: &CoreContext,
+/// Scanner/collector retention keeps its existing bounds. Cancellation cannot become successful
+/// completion or mutation authority.
+pub fn scan_file_analysis_completion_with_observer(
     request: &ScanRequest,
-    store: Option<&S>,
     options: FileAnalysisOptions<'_>,
     cancel: &CancellationToken,
     sink: &mut dyn FileAnalysisSink,
 ) -> Result<FileAnalysisCompletion, CoreError> {
     validate_options(options)?;
-    scan_with_store_options(
-        context,
+    run_scan(
         request,
-        store,
         scanner_options(),
         None,
         None,
@@ -127,8 +118,10 @@ pub fn scan_file_analysis_completion_with_observer<S: SnapshotStore>(
     )
     .map(|result| FileAnalysisCompletion {
         status: result.scan.output.status,
+        scan_id: result.scan.output.summary["scanId"]
+            .as_str()
+            .map(ScanId::new),
         operation_id: result.scan.output.operation_id,
-        scan_id: result.scan.snapshot.scan_id.map(ScanId::new),
         incomplete_reasons: result.analysis_incomplete_reasons.unwrap_or_default(),
     })
 }
@@ -147,19 +140,15 @@ fn validate_options(options: FileAnalysisOptions<'_>) -> Result<(), CoreError> {
 
 /// Runs the existing analysis with worker-local callbacks. Cancellation, state/output and
 /// resource semantics are identical to the ordinary large-file/duplicate entry points.
-pub fn scan_file_analysis_with_observer<S: SnapshotStore>(
-    context: &CoreContext,
+pub fn scan_file_analysis_with_observer(
     request: &ScanRequest,
-    store: Option<&S>,
     options: FileAnalysisOptions<'_>,
     cancel: &CancellationToken,
     sink: &mut dyn FileAnalysisSink,
 ) -> Result<ScanSuccess, CoreError> {
     validate_options(options)?;
-    scan_with_store_options(
-        context,
+    run_scan(
         request,
-        store,
         scanner_options(),
         None,
         None,
@@ -447,6 +436,9 @@ pub(super) fn append_human_ranking(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     use sweepx_platform::ScanResourceLimits;
 
     fn fixture_root(fixture: &tempfile::TempDir) -> PathBuf {
@@ -458,13 +450,6 @@ mod tests {
         {
             fixture.path().to_path_buf()
         }
-    }
-
-    fn context() -> CoreContext {
-        CoreContext::new(LocaleResolution::new(
-            Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ))
     }
 
     // Include host-created ordinary files in the oracle without following links or assuming
@@ -492,7 +477,6 @@ mod tests {
         }
         let request = ScanRequest {
             roots: vec![root.clone()],
-            state_dir: None,
         };
         let duplicates = DuplicateOptions {
             minimum_logical_bytes: 0.into(),
@@ -507,14 +491,7 @@ mod tests {
             Some(FileAnalysisOptions::Large(&large)),
             Some(FileAnalysisOptions::Duplicates(&duplicates)),
         ] {
-            let output = scan_for_output_with_store::<MemorySnapshotStore>(
-                &context(),
-                &request,
-                None,
-                analysis,
-                &CancellationToken::new(),
-            )
-            .unwrap();
+            let output = scan_for_output(&request, analysis, &CancellationToken::new()).unwrap();
             assert_eq!(output.metadata().status, OutputStatus::Ok);
             assert!(output.summary().progress.iter().all(|event| !matches!(
                 event,
@@ -544,82 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn a_final_ranking_callback_does_not_hide_a_later_state_failure() {
-        struct RejectState;
-        impl SnapshotStore for RejectState {
-            fn save(&self, _snapshot: &OperationSnapshot) -> Result<(), StateError> {
-                Err(StateError::Io(std::io::Error::other(
-                    "controlled state failure",
-                )))
-            }
-            fn load(&self, _operation_id: &str) -> Result<Option<OperationSnapshot>, StateError> {
-                Ok(None)
-            }
-        }
-        #[derive(Default)]
-        struct Sink {
-            final_report: Option<LargeFileReport>,
-            provisional: bool,
-        }
-        impl FileAnalysisSink for Sink {
-            fn on_large_files(&mut self, report: &LargeFileReport) {
-                if report.complete {
-                    self.final_report = Some(report.clone());
-                } else {
-                    self.provisional |= !report.files.is_empty();
-                }
-            }
-        }
-        let fixture = tempfile::tempdir().unwrap();
-        let root = fixture_root(&fixture);
-        fs::write(root.join("one"), b"payload").unwrap();
-        for completion_only in [false, true] {
-            let mut sink = Sink::default();
-            let request = ScanRequest {
-                roots: vec![root.clone()],
-                state_dir: None,
-            };
-            let options = LargeFileOptions {
-                minimum_logical_bytes: 0.into(),
-                ..Default::default()
-            };
-            let cancel = CancellationToken::new();
-            let result = if completion_only {
-                scan_file_analysis_completion_with_observer(
-                    &context(),
-                    &request,
-                    Some(&RejectState),
-                    FileAnalysisOptions::Large(&options),
-                    &cancel,
-                    &mut sink,
-                )
-                .map(|result| result.status)
-            } else {
-                scan_file_analysis_with_observer(
-                    &context(),
-                    &request,
-                    Some(&RejectState),
-                    FileAnalysisOptions::Large(&options),
-                    &cancel,
-                    &mut sink,
-                )
-                .map(|result| result.output.status)
-            };
-            assert!(matches!(result, Err(CoreError::State(StateError::Io(_)))));
-            assert!(sink.provisional);
-            let report = sink.final_report.unwrap();
-            assert_eq!(report.files.len(), 1);
-            assert_eq!(
-                report.files[0].logical_bytes,
-                sweepx_platform::known_u128(u128::from(
-                    fs::metadata(root.join("one")).unwrap().len()
-                ))
-            );
-        }
-    }
-
-    #[test]
-    fn completion_observer_preserves_ranking_and_snapshot_without_json_row_copies() {
+    fn completion_observer_preserves_ranking_without_json_row_copies() {
         #[derive(Default)]
         struct Sink(Option<LargeFileReport>);
         impl FileAnalysisSink for Sink {
@@ -634,7 +536,6 @@ mod tests {
         }
         let request = ScanRequest {
             roots: vec![root.clone()],
-            state_dir: None,
         };
         let options = LargeFileOptions {
             minimum_logical_bytes: 0.into(),
@@ -644,20 +545,15 @@ mod tests {
         let cancel = CancellationToken::new();
         let mut legacy_sink = Sink::default();
         let legacy = scan_file_analysis_with_observer(
-            &context(),
             &request,
-            Option::<&MemorySnapshotStore>::None,
             FileAnalysisOptions::Large(&options),
             &cancel,
             &mut legacy_sink,
         )
         .unwrap();
-        let store = MemorySnapshotStore::default();
         let mut sink = Sink::default();
-        let work = scan_with_store_options(
-            &context(),
+        let work = run_scan(
             &request,
-            Some(&store),
             ScannerOptions::default(),
             None,
             None,
@@ -673,7 +569,6 @@ mod tests {
         // Check the internal representation, not just the small value returned after dropping
         // a materialized export. Legacy output is still available to export consumers.
         assert_eq!(work.scan.output.data, json!({}));
-        assert!(work.scan.events.is_empty());
         assert!(!work.scan.summary.entries.is_empty());
         assert!(work.scan.summary.progress.iter().all(|event| !matches!(
             event,
@@ -681,21 +576,15 @@ mod tests {
                 | ProgressEvent::AccelerationUnavailable { .. }
         )));
         assert!(!legacy.output.data["entries"].as_array().unwrap().is_empty());
-        assert!(!legacy.events.is_empty());
         assert_eq!(work.analysis_incomplete_reasons, Some(Vec::new()));
         assert_eq!(work.scan.output.status, OutputStatus::Ok);
-        assert_eq!(work.scan.snapshot.status, legacy.snapshot.status);
-        assert_eq!(work.scan.snapshot.state, legacy.snapshot.state);
-        assert_eq!(work.scan.snapshot.entry_count, legacy.snapshot.entry_count);
-        assert_eq!(work.scan.snapshot.error_count, legacy.snapshot.error_count);
-        assert_eq!(
-            work.scan.snapshot.boundary_count,
-            legacy.snapshot.boundary_count
-        );
-        assert_eq!(
-            store.load(&work.scan.snapshot.operation_id).unwrap(),
-            Some(work.scan.snapshot)
-        );
+        assert_eq!(work.scan.output.status, legacy.output.status);
+        for count in ["entryCount", "errorCount", "boundaryCount"] {
+            assert_eq!(
+                work.scan.output.summary[count],
+                legacy.output.summary[count]
+            );
+        }
 
         let report = sink.0.unwrap();
         let legacy_report = legacy_sink.0.unwrap();
@@ -745,10 +634,7 @@ mod tests {
         for index in 1..=12 {
             fs::write(root.join(format!("file-{index}")), vec![b'x'; index]).unwrap();
         }
-        let request = ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        };
+        let request = ScanRequest { roots: vec![root] };
         let large = LargeFileOptions::default();
         let duplicates = DuplicateOptions::default();
         for (options, projection, expected) in [
@@ -771,10 +657,8 @@ mod tests {
         ] {
             let mut scanner = scanner_options();
             scanner.resource_limits.max_retained_entries = 3;
-            let work = scan_with_store_options(
-                &context(),
+            let work = run_scan(
                 &request,
-                Option::<&MemorySnapshotStore>::None,
                 scanner,
                 None,
                 None,
@@ -804,20 +688,14 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture_root(&fixture);
         fs::write(root.join("one"), b"payload").unwrap();
-        let request = ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        };
+        let request = ScanRequest { roots: vec![root] };
         let options = LargeFileOptions {
             minimum_logical_bytes: 0.into(),
             ..Default::default()
         };
         let cancel = CancellationToken::new();
-        let store = MemorySnapshotStore::default();
         let completion = scan_file_analysis_completion_with_observer(
-            &context(),
             &request,
-            Some(&store),
             FileAnalysisOptions::Large(&options),
             &cancel,
             &mut Sink(cancel.clone()),
@@ -827,16 +705,12 @@ mod tests {
         // The final callback had complete collector coverage. That does not overrule enclosing
         // cancellation or allow the TUI to interpret an empty reason list as successful.
         assert!(completion.incomplete_reasons.is_empty());
-        let snapshot = store.load(&completion.operation_id).unwrap().unwrap();
-        assert_eq!(snapshot.status, completion.status);
-        assert_eq!(snapshot.scan_id.as_deref(), completion.scan_id.as_deref());
+        assert!(completion.scan_id.is_some());
 
         struct Quiet;
         impl FileAnalysisSink for Quiet {}
         let limited = scan_file_analysis_completion_with_observer(
-            &context(),
             &request,
-            Option::<&MemorySnapshotStore>::None,
             FileAnalysisOptions::Large(&LargeFileOptions {
                 max_retained_bytes: 1,
                 ..options
@@ -847,59 +721,6 @@ mod tests {
         .unwrap();
         assert_eq!(limited.status, OutputStatus::Partial);
         assert_eq!(limited.incomplete_reasons, ["retention_limit"]);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn completion_observer_still_persists_the_required_linux_journal() {
-        struct Sink;
-        impl FileAnalysisSink for Sink {}
-        let fixture = tempfile::tempdir_in("/dev/shm").unwrap();
-        let root = fixture_root(&fixture);
-        fs::write(root.join("one"), b"payload").unwrap();
-        let state_fixture = tempfile::tempdir().unwrap();
-        let state_dir = state_fixture.path().join("state");
-        let store = DurableSnapshotStore::new(&state_dir).unwrap();
-        let context = context();
-        let completion = scan_file_analysis_completion_with_observer(
-            &context,
-            &ScanRequest {
-                roots: vec![root],
-                state_dir: Some(state_dir.clone()),
-            },
-            Some(&store),
-            FileAnalysisOptions::Large(&LargeFileOptions {
-                minimum_logical_bytes: 0.into(),
-                ..Default::default()
-            }),
-            &CancellationToken::new(),
-            &mut Sink,
-        )
-        .unwrap();
-        assert_eq!(completion.status, OutputStatus::Ok);
-        let operation_id = ValidatedOperationId::parse(&completion.operation_id).unwrap();
-        let journal = EventJournal::open(store.journal_dir(&operation_id)).unwrap();
-        let stored = journal.read_final_snapshot().unwrap().unwrap();
-        let snapshot: OperationSnapshot =
-            serde_json::from_slice(stored.canonical_snapshot()).unwrap();
-        assert_eq!(snapshot.status, completion.status);
-        assert_eq!(snapshot.scan_id.as_deref(), completion.scan_id.as_deref());
-        assert_eq!(
-            snapshot.terminal_event_type.as_deref(),
-            Some("operation.terminal")
-        );
-        assert!(!state_dir.join("operations").exists());
-        drop(journal);
-        let status = status_with_store(
-            &context,
-            &StatusRequest {
-                operation_id: completion.operation_id.to_string(),
-                state_dir: Some(state_dir),
-            },
-            Some(&store),
-        )
-        .unwrap();
-        assert_eq!(status.snapshot, Some(snapshot));
     }
 
     fn scan(
@@ -917,13 +738,10 @@ mod tests {
         options: &LargeFileOptions,
         cancel: &CancellationToken,
     ) -> ScanSuccess {
-        scan_with_store_options(
-            &context(),
+        run_scan(
             &ScanRequest {
                 roots: roots.to_vec(),
-                state_dir: None,
             },
-            Option::<&MemorySnapshotStore>::None,
             ScannerOptions {
                 // Ranking fixtures consume completed native file facts, not volume previews.
                 accelerated_preview: false,
@@ -1326,13 +1144,10 @@ mod tests {
             fs::create_dir(root).unwrap();
             fs::write(root.join("payload"), vec![b'x'; 100 + index]).unwrap();
         }
-        let result = scan_large_files_with_store(
-            &context(),
+        let result = scan_large_files(
             &ScanRequest {
                 roots: roots.clone(),
-                state_dir: None,
             },
-            Option::<&MemorySnapshotStore>::None,
             &LargeFileOptions {
                 minimum_logical_bytes: 0.into(),
                 max_files: 1,
@@ -1359,13 +1174,10 @@ mod tests {
 
     #[test]
     fn large_files_reject_invalid_limits_before_root_observation() {
-        let result = scan_large_files_with_store(
-            &context(),
+        let result = scan_large_files(
             &ScanRequest {
                 roots: vec![PathBuf::from("not-absolute")],
-                state_dir: None,
             },
-            Option::<&MemorySnapshotStore>::None,
             &LargeFileOptions {
                 max_files: 0,
                 ..Default::default()
@@ -1376,12 +1188,9 @@ mod tests {
         struct Sink;
         impl FileAnalysisSink for Sink {}
         let result = scan_file_analysis_completion_with_observer(
-            &context(),
             &ScanRequest {
                 roots: vec![PathBuf::from("not-absolute")],
-                state_dir: None,
             },
-            Option::<&MemorySnapshotStore>::None,
             FileAnalysisOptions::Large(&LargeFileOptions {
                 max_files: 0,
                 ..Default::default()

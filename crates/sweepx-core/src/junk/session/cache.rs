@@ -8,8 +8,8 @@ use crate::junk::cache::{
     },
 };
 use sweepx_model::{
-    ArithmeticState, ByteValue, CountValue, Coverage, CoverageState, DecimalU128, FieldProvenance,
-    ReasonCode,
+    ArithmeticState, ByteValue, CountValue, Coverage, CoverageState, DecimalU128, EvidenceValue,
+    FieldProvenance, ReasonCode,
 };
 
 impl Worker {
@@ -405,12 +405,56 @@ fn stored_candidates(
 #[path = "cache_benchmark.rs"]
 mod benchmark;
 
+fn stale_value<T: Copy>(value: &EvidenceValue<T>) -> EvidenceValue<T> {
+    match value {
+        EvidenceValue::Known { value } => EvidenceValue::Known { value: *value },
+        EvidenceValue::LowerBound { value, reason } => EvidenceValue::LowerBound {
+            value: *value,
+            reason: reason.clone(),
+        },
+        EvidenceValue::Unknown { reason }
+        | EvidenceValue::Unsupported { reason }
+        | EvidenceValue::NotChecked { reason } => EvidenceValue::Unknown {
+            reason: reason.clone(),
+        },
+    }
+}
+
+fn aggregate_from_an_earlier_scan(
+    value: &DirectoryAggregate,
+    observed_at: &str,
+) -> DirectoryAggregate {
+    DirectoryAggregate {
+        scan_id: value.scan_id.clone(),
+        directory_identity: value.directory_identity.clone(),
+        revision: value.revision,
+        apparent_logical_bytes: stale_value(&value.apparent_logical_bytes),
+        unique_logical_bytes: stale_value(&value.unique_logical_bytes),
+        filesystem_reported_allocated_bytes: stale_value(
+            &value.filesystem_reported_allocated_bytes,
+        ),
+        potentially_reclaimable_bytes: stale_value(&value.potentially_reclaimable_bytes),
+        direct_child_count: stale_value(&value.direct_child_count),
+        recursive_entry_count: stale_value(&value.recursive_entry_count),
+        coverage: Coverage {
+            state: value.coverage.state.clone(),
+            complete: value.coverage.complete,
+            incomplete_reasons: value.coverage.incomplete_reasons.clone(),
+            details_lost: value.coverage.details_lost,
+            provenance: FieldProvenance::StalePreview {
+                observed_at: observed_at.to_owned(),
+            },
+        },
+        arithmetic_state: value.arithmetic_state.clone(),
+    }
+}
+
 fn historical_aggregate(stored: &StoredJunkCandidate, entry: &ScannedEntry) -> DirectoryAggregate {
     if let Some(aggregate) = &stored.aggregate
         && aggregate.scan_entry_id().ok().as_ref() == Some(&stored.entry_id)
         && aggregate.scan_id == entry.scan_id
     {
-        return crate::stale_preview_aggregate(aggregate);
+        return aggregate_from_an_earlier_scan(aggregate, &crate::timestamp_now());
     }
     // Older records only have report size. Allocation evidence and directory inode lengths
     // cannot be used as a recursive logical total. Missing counts remain unknown, never zero.

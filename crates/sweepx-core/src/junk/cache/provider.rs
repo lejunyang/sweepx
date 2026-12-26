@@ -1199,16 +1199,8 @@ mod tests {
         ));
         let request = crate::ScanRequest {
             roots: vec![root.clone()],
-            state_dir: None,
         };
-        let old = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-            &context,
-            &request,
-            None,
-            &project_classifier,
-            None,
-        )
-        .unwrap();
+        let old = crate::scan_junk(&request, None, &project_classifier, None).unwrap();
         assert!(old.decisions.is_empty());
         junk_cache::write(
             &cache,
@@ -1265,14 +1257,7 @@ mod tests {
             let plan = provider.plan_entries(root, &[child]).unwrap();
             assert!(matches!(&plan[0], PlannedEntry::ReuseFile(file)
                 if file.logical_bytes == u128::from(fs::symlink_metadata(root.join("file")).unwrap().len())));
-            let fresh = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-                &context,
-                &request,
-                None,
-                &classifier,
-                Some(&provider),
-            )
-            .unwrap();
+            let fresh = crate::scan_junk(&request, None, &classifier, Some(&provider)).unwrap();
             assert_eq!(
                 fresh.decisions.len(),
                 1,

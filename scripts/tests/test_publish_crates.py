@@ -18,9 +18,8 @@ SCRIPT = Path(__file__).resolve().parents[1] / "publish-crates.sh"
 CRATES = (
     "sweepx-canonical", "sweepx-i18n", "sweepx-model", "sweepx-fixtures",
     "sweepx-platform", "sweepx-cache", "sweepx-protocol", "sweepx-audit",
-    "sweepx-catalog", "sweepx-event-journal", "sweepx-tui", "sweepx-scanner",
-    "sweepx-analysis", "sweepx-core", "sweepx-safety", "sweepx-cli",
-    "sweepx-executor",
+    "sweepx-catalog", "sweepx-tui", "sweepx-scanner", "sweepx-analysis",
+    "sweepx-core", "sweepx-safety", "sweepx-cli", "sweepx-executor",
 )
 VERSION = "0.0.1"
 

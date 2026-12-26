@@ -11,13 +11,11 @@ use sweepx_model::{ByteValue, DirectoryAggregate};
 ///
 /// Unlike the legacy [`ScanSuccess`], this does not materialize scan rows in `metadata.data`.
 /// Use [`Self::write_json`] for the complete machine envelope or [`Self::render_human`] for a
-/// bounded display. The scan/snapshot/event semantics are shared with the legacy entry points.
+/// bounded display.
 #[derive(Debug)]
 pub struct ScanOutput {
     metadata: OutputEnvelope,
     summary: ScanSummary,
-    events: Vec<EventEnvelope>,
-    snapshot: OperationSnapshot,
 }
 
 impl ScanOutput {
@@ -25,8 +23,6 @@ impl ScanOutput {
         Self {
             metadata: scan.output,
             summary: scan.summary,
-            events: scan.events,
-            snapshot: scan.snapshot,
         }
     }
 
@@ -39,16 +35,6 @@ impl ScanOutput {
     /// The original typed scan facts, including incomplete coverage and resource boundaries.
     pub fn summary(&self) -> &ScanSummary {
         &self.summary
-    }
-
-    /// Retained terminal operation snapshot, independent of subsequent output IO failures.
-    pub fn snapshot(&self) -> &OperationSnapshot {
-        &self.snapshot
-    }
-
-    /// Bounded post-scan events; this is not a live event stream or replay qualification.
-    pub fn events(&self) -> &[EventEnvelope] {
-        &self.events
     }
 
     /// Writes the complete compact machine envelope without a document-sized buffer/tree.

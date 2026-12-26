@@ -4,7 +4,7 @@
 
 use super::config::{ConfigSource, resolve_config, table_retained_bytes};
 use super::scope::{ScopeBudget, read_error};
-use crate::cargo_cleaner_evidence::{CargoConfigInput, decode_cargo_config_input};
+use crate::cargo_manifest::{CargoConfigInput, decode_cargo_config_input};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use sweepx_model::NativeName;
@@ -197,7 +197,7 @@ impl ConfigInputs {
                 .saturating_add(table_retained_bytes(&input.values)?)
                 .saturating_add(
                     input.includes.capacity()
-                        * std::mem::size_of::<crate::cargo_cleaner_evidence::CargoConfigInclude>(),
+                        * std::mem::size_of::<crate::cargo_manifest::CargoConfigInclude>(),
                 );
             for include in &input.includes {
                 bytes = bytes.saturating_add(include.path.capacity());

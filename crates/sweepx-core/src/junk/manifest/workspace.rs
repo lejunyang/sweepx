@@ -1,7 +1,7 @@
 //! Bounded Cargo membership/default-selection model. Sources supply current native observations;
 //! declarations alone do not create filesystem, ownership, activity or execution authority.
 
-use crate::cargo_cleaner_evidence::{
+use crate::cargo_manifest::{
     WorkspaceDeclaration, WorkspaceDependencySource, WorkspaceManifest, WorkspacePackageVersion,
 };
 use glob::Pattern;

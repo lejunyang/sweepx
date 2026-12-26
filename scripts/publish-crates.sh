@@ -108,7 +108,6 @@ publish_order=(
   sweepx-protocol
   sweepx-audit
   sweepx-catalog
-  sweepx-event-journal
   sweepx-tui
   sweepx-scanner
   sweepx-analysis

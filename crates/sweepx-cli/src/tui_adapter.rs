@@ -489,8 +489,8 @@ fn map_tui_detail_rescan_error(error: DetailRescanError) -> TuiDetailRescanFailu
 ))]
 mod tui_detail_rescan_provider_tests {
     use super::*;
-    use sweepx_core::{CoreContext, MemorySnapshotStore, ScanRequest, scan_with_store};
-    use sweepx_i18n::{Locale, LocaleResolution};
+    use sweepx_core::{ScanRequest, scan_for_output};
+
     use sweepx_model::{
         FilesystemObjectDomainIdentity, IdentityEvidence, NativeAbsolutePath, NativeName,
         NativePathComponent, ObjectType, PlatformFileIdentity, ScanEntryId, ScanObjectIdentity,
@@ -814,20 +814,15 @@ mod tui_detail_rescan_provider_tests {
         let fixture_root = temp.path().to_path_buf();
         let root_path = fixture_root.join("root");
         std::fs::create_dir(&root_path).unwrap();
-        let context = CoreContext::new(LocaleResolution::new(
-            Locale::EnUs,
-            sweepx_i18n::LocaleSource::Default,
-        ));
-        let scan = scan_with_store(
-            &context,
+        let scan = scan_for_output(
             &ScanRequest {
                 roots: vec![root_path.clone()],
-                state_dir: None,
             },
-            Option::<&MemorySnapshotStore>::None,
+            None,
+            &CancellationToken::new(),
         )
         .unwrap();
-        let root = scan.summary.roots[0].clone();
+        let root = scan.summary().roots[0].clone();
         let root_identity = root.identity.as_ref().unwrap().clone();
         let request = TuiDetailRescanRequest {
             binding: DetailRescanBinding {
@@ -841,7 +836,7 @@ mod tui_detail_rescan_provider_tests {
             reason: DetailRescanReason::Evicted,
             max_rows: 8,
         };
-        let provider = tui_detail_rescan_provider(&scan.summary);
+        let provider = tui_detail_rescan_provider(scan.summary());
 
         provider.prepare_detail_rescan();
         provider.cancel_detail_rescan();
@@ -903,20 +898,15 @@ mod tui_detail_rescan_provider_tests {
         std::fs::write(root_path.join("child"), b"1234").unwrap();
         std::fs::create_dir(root_path.join("nested")).unwrap();
         std::fs::write(root_path.join("nested/file"), b"12345").unwrap();
-        let context = CoreContext::new(LocaleResolution::new(
-            Locale::EnUs,
-            sweepx_i18n::LocaleSource::Default,
-        ));
-        let scan = scan_with_store(
-            &context,
+        let scan = scan_for_output(
             &ScanRequest {
                 roots: vec![root_path.clone()],
-                state_dir: None,
             },
-            Option::<&MemorySnapshotStore>::None,
+            None,
+            &CancellationToken::new(),
         )
         .unwrap();
-        let root = scan.summary.roots[0].clone();
+        let root = scan.summary().roots[0].clone();
         let root_identity = root.identity.as_ref().unwrap().clone();
         let binding = DetailRescanBinding {
             source_scan_id: root.scan_id.clone(),
@@ -931,7 +921,7 @@ mod tui_detail_rescan_provider_tests {
             reason: DetailRescanReason::Evicted,
             max_rows: 8,
         };
-        let provider = tui_detail_rescan_provider(&scan.summary);
+        let provider = tui_detail_rescan_provider(scan.summary());
 
         let result = provider.rescan_detail(&request);
         let TuiDetailRescanResult::Refreshed(detail) = result else {
@@ -989,7 +979,7 @@ mod tui_detail_rescan_provider_tests {
             junk.aggregate.unique_logical_bytes,
             sweepx_model::EvidenceValue::Unknown { .. }
         ));
-        let inventory = tui_detail_rescan_provider_for_mode(&scan.summary, false);
+        let inventory = tui_detail_rescan_provider_for_mode(scan.summary(), false);
         let TuiDetailRescanResult::Refreshed(inventory) = inventory.rescan_detail(&request) else {
             panic!("full-fact detail unexpectedly failed");
         };
@@ -1010,18 +1000,9 @@ mod tui_detail_rescan_provider_tests {
         std::fs::create_dir(root_path.join("nested")).unwrap();
         std::fs::write(root_path.join("nested/file"), b"12345").unwrap();
         std::os::unix::fs::symlink("missing-target", root_path.join("link")).unwrap();
-        let context = CoreContext::new(LocaleResolution::new(
-            Locale::EnUs,
-            sweepx_i18n::LocaleSource::Default,
-        ));
-        let scan = sweepx_core::scan_for_tui_with_store(
-            &context,
-            &ScanRequest {
-                roots: vec![root_path.clone()],
-                state_dir: None,
-            },
-            Option::<&MemorySnapshotStore>::None,
-        )
+        let scan = sweepx_core::scan_for_tui(&ScanRequest {
+            roots: vec![root_path.clone()],
+        })
         .unwrap();
         let root = &scan.summary.roots[0];
         let identity = root.validated_identity().unwrap().unwrap();

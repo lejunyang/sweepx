@@ -22,11 +22,7 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
 fn provider(root: PathBuf, options: Options) -> Provider {
     Provider::new(
         CoreContext::new(LocaleResolution::new(Locale::EnUs, LocaleSource::Explicit)),
-        ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        },
-        None,
+        ScanRequest { roots: vec![root] },
         options,
         None,
     )

@@ -1,5 +1,6 @@
 use super::*;
 use std::fs;
+use sweepx_model::ReasonCode;
 
 fn context(locale: Locale) -> CoreContext {
     CoreContext::new(LocaleResolution::new(
@@ -29,15 +30,19 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
 }
 
 fn legacy(root: &Path) -> ScanSuccess {
-    scan_with_store::<MemorySnapshotStore>(
-        &context(Locale::EnUs),
+    run_scan(
         &ScanRequest {
             roots: vec![root.into()],
-            state_dir: None,
         },
+        ScannerOptions::default(),
         None,
+        None,
+        None,
+        None,
+        ScanProjection::Materialized,
     )
     .unwrap()
+    .scan
 }
 
 fn small_output(scan: ScanSuccess) -> ScanOutput {
@@ -149,17 +154,7 @@ fn output_seam_preserves_cancelled_terminal_evidence() {
     let (_fixture, root) = fixture();
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let output = scan_for_output_with_store::<MemorySnapshotStore>(
-        &context(Locale::EnUs),
-        &ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        },
-        None,
-        None,
-        &cancel,
-    )
-    .unwrap();
+    let output = scan_for_output(&ScanRequest { roots: vec![root] }, None, &cancel).unwrap();
     assert_eq!(output.metadata.status, OutputStatus::Cancelled);
     let mut bytes = Vec::new();
     output.write_json(&mut bytes).unwrap();
@@ -180,13 +175,10 @@ fn partial_rows_and_independent_ranking_survive_incremental_export() {
         max_files: 3,
         ..Default::default()
     };
-    let result = scan_with_store_options(
-        &context(Locale::EnUs),
+    let result = run_scan(
         &ScanRequest {
             roots: vec![root.clone()],
-            state_dir: None,
         },
-        Option::<&MemorySnapshotStore>::None,
         ScannerOptions {
             resource_limits: sweepx_platform::ScanResourceLimits {
                 max_retained_entries: 1,
@@ -256,13 +248,8 @@ fn duplicate_analysis_report_uses_the_same_machine_envelope() {
         minimum_logical_bytes: 0.into(),
         ..Default::default()
     };
-    let output = scan_for_output_with_store::<MemorySnapshotStore>(
-        &context(Locale::EnUs),
-        &ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        },
-        None,
+    let output = scan_for_output(
+        &ScanRequest { roots: vec![root] },
         Some(FileAnalysisOptions::Duplicates(&options)),
         &CancellationToken::new(),
     )

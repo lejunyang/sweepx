@@ -13,12 +13,6 @@ fn fixture() -> (tempfile::TempDir, PathBuf) {
     let root = fixture.path().to_path_buf();
     (fixture, root)
 }
-fn context() -> CoreContext {
-    CoreContext::new(LocaleResolution::new(
-        Locale::EnUs,
-        sweepx_i18n::LocaleSource::Explicit,
-    ))
-}
 fn options() -> DuplicateOptions {
     DuplicateOptions {
         minimum_logical_bytes: 0.into(),
@@ -31,13 +25,8 @@ fn scan(
     options: &DuplicateOptions,
     cancel: &CancellationToken,
 ) -> ScanSuccess {
-    scan_with_store_options(
-        &context(),
-        &ScanRequest {
-            roots,
-            state_dir: None,
-        },
-        Option::<&MemorySnapshotStore>::None,
+    run_scan(
+        &ScanRequest { roots },
         ScannerOptions {
             // Duplicate fixtures consume authoritative file content, not volume previews.
             accelerated_preview: false,
@@ -86,12 +75,9 @@ fn observer_streams_verified_groups_but_cancelled_scope_and_json_have_no_live_au
         groups: Vec::new(),
     };
     let result = scan_file_analysis_with_observer(
-        &context(),
         &ScanRequest {
             roots: vec![root.clone()],
-            state_dir: None,
         },
-        Option::<&MemorySnapshotStore>::None,
         FileAnalysisOptions::Duplicates(&options()),
         &cancel,
         &mut sink,
@@ -125,12 +111,9 @@ fn observer_streams_verified_groups_but_cancelled_scope_and_json_have_no_live_au
         groups: Vec::new(),
     };
     let completion = scan_file_analysis_completion_with_observer(
-        &context(),
         &ScanRequest {
             roots: vec![root.clone()],
-            state_dir: None,
         },
-        Option::<&MemorySnapshotStore>::None,
         FileAnalysisOptions::Duplicates(&options()),
         &cancel,
         &mut sink,
@@ -164,12 +147,7 @@ fn completion_observer_keeps_duplicate_read_limits_and_reason_names() {
     fs::write(root.join("two"), b"abc").unwrap();
     let mut sink = Sink(0);
     let completion = scan_file_analysis_completion_with_observer(
-        &context(),
-        &ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        },
-        Option::<&MemorySnapshotStore>::None,
+        &ScanRequest { roots: vec![root] },
         FileAnalysisOptions::Duplicates(&DuplicateOptions {
             max_read_bytes: 1,
             ..options()
@@ -308,13 +286,10 @@ fn duplicate_groups_span_original_roots_and_public_options_fail_before_admission
     fs::create_dir(root.join("b")).unwrap();
     fs::write(root.join("a/one"), b"abc").unwrap();
     fs::write(root.join("b/two"), b"abc").unwrap();
-    let result = scan_duplicates_with_store(
-        &context(),
+    let result = scan_duplicates(
         &ScanRequest {
             roots: vec![root.join("a"), root.join("b")],
-            state_dir: None,
         },
-        Option::<&MemorySnapshotStore>::None,
         &options(),
         &CancellationToken::new(),
     )
@@ -327,13 +302,10 @@ fn duplicate_groups_span_original_roots_and_public_options_fail_before_admission
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
     assert!(matches!(
-        scan_duplicates_with_store(
-            &context(),
+        scan_duplicates(
             &ScanRequest {
                 roots: vec![PathBuf::from("relative")],
-                state_dir: None
             },
-            Option::<&MemorySnapshotStore>::None,
             &DuplicateOptions {
                 max_files: 0,
                 ..options()

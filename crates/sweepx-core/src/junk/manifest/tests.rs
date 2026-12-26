@@ -94,21 +94,7 @@ pub(super) fn fixture() -> (
     std::fs::write(project.join("Cargo.toml"), b"[workspace]\nmembers=['a']\n").unwrap();
     std::fs::write(project.join("target/personal"), b"preserved").unwrap();
     let service = JunkService::built_in().unwrap();
-    let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-        sweepx_i18n::Locale::EnUs,
-        sweepx_i18n::LocaleSource::Explicit,
-    ));
-    let scan = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-        &context,
-        &crate::ScanRequest {
-            roots: vec![root],
-            state_dir: None,
-        },
-        None,
-        &service,
-        None,
-    )
-    .unwrap();
+    let scan = crate::scan_junk(&crate::ScanRequest { roots: vec![root] }, &service, None).unwrap();
     let aggregates = scan
         .scan
         .summary

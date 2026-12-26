@@ -7,18 +7,14 @@ use sweepx_analysis::DuplicateCollector;
 /// Runs the ordinary metadata walk followed by bounded, cancellable content analysis.
 /// Size/sample screening precedes full SHA-256 and final native revalidation. Results are
 /// read-only observations, not junk classification, keeper choices or deletion authority.
-pub fn scan_duplicates_with_store<S: SnapshotStore>(
-    context: &CoreContext,
+pub fn scan_duplicates(
     request: &ScanRequest,
-    store: Option<&S>,
     options: &DuplicateOptions,
     cancel: &CancellationToken,
 ) -> Result<ScanSuccess, CoreError> {
     DuplicateCollector::new(options.clone())?;
-    scan_with_store_options(
-        context,
+    run_scan(
         request,
-        store,
         crate::large_files::scanner_options(),
         None,
         None,

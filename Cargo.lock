@@ -1269,11 +1269,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "sweepx-analysis",
- "sweepx-audit",
  "sweepx-cache",
  "sweepx-canonical",
  "sweepx-catalog",
- "sweepx-event-journal",
  "sweepx-fixtures",
  "sweepx-i18n",
  "sweepx-model",
@@ -1285,27 +1283,6 @@ dependencies = [
  "time",
  "toml",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "sweepx-event-journal"
-version = "0.0.1"
-dependencies = [
- "fs2",
- "getrandom",
- "libc",
- "rusqlite",
- "serde",
- "serde_jcs",
- "serde_json",
- "sha2",
- "sweepx-audit",
- "sweepx-cache",
- "sweepx-model",
- "sweepx-protocol",
- "tempfile",
- "thiserror",
- "time",
 ]
 
 [[package]]

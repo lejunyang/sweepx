@@ -697,19 +697,12 @@ mod tests {
         #[cfg(not(unix))]
         let root = fixture.path().to_path_buf();
         let cases = sweepx_fixtures::project_junk::generate(&root).unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         let service = JunkService::built_in().unwrap();
         for (case, case_root) in cases {
-            let result = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-                &context,
+            let result = crate::scan_junk(
                 &crate::ScanRequest {
                     roots: vec![case_root.clone()],
-                    state_dir: None,
                 },
-                None,
                 &service,
                 None,
             )

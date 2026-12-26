@@ -1,7 +1,7 @@
 //! Bounded recursive Cargo include composition, independent of native reads or rendering.
 //! Paths/origins remain private data. This computes a scalar model, never cleanup authority.
 
-use crate::cargo_cleaner_evidence::CargoConfigInput;
+use crate::cargo_manifest::CargoConfigInput;
 
 /// A bounded input source. Missing inputs are separate from denied/failed observations.
 pub(super) trait ConfigSource {
