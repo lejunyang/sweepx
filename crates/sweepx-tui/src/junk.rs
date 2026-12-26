@@ -1321,6 +1321,7 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         "python.cache" => ("Python 字节码缓存", "Python bytecode cache"),
         "project.build-output" => ("项目构建输出", "Project build output"),
         "maven.target" => ("Maven 构建输出", "Maven build output"),
+        "dotnet.build-output" => (".NET 构建输出", ".NET build output"),
         "dart.tool-state" => ("Dart 工具缓存", "Dart tool state"),
         "node.sveltekit-output" => ("SvelteKit 构建输出", "SvelteKit build output"),
         "macos.user-caches" | "linux.xdg-user-cache" | "windows.packaged-app-cache" => {
@@ -1330,7 +1331,9 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         "windows.uv-cache" | "macos.uv-cache" | "linux.uv-cache" => {
             ("uv 缓存：只查看", "uv cache: view only")
         }
-        "windows.maven-repository" => (
+        "windows.recycle-bin" => ("回收站里的东西：只查看", "Recycle Bin contents: view only"),
+        "linux.trash" => ("回收站里的东西：只查看", "Trash contents: view only"),
+        "windows.maven-repository" | "linux.maven-repository" => (
             "Maven 本地仓库：只查看",
             "Maven local repository: view only",
         ),
@@ -1378,6 +1381,9 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         | "macos.gradle-cache"
         | "macos.deno-cache"
         | "macos.homebrew-cache"
+        | "linux.cargo-cache"
+        | "linux.gradle-cache"
+        | "linux.go-cache"
         | "windows.cargo-cache"
         | "windows.gradle-cache"
         | "windows.nuget-cache"

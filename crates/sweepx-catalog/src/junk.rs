@@ -32,6 +32,7 @@ pub struct ProjectJunkRule {
     /// Stable risk tier (`R1`, `R2` or `R3`).
     pub risk: String,
     /// At least one must occur among the observed parent's files; empty means no parent filter.
+    /// `*.extension` stands for any file name with that extension.
     pub required_parent_markers: Vec<String>,
     /// All must be ordinary files directly inside this captured directory. These are structural
     /// layout markers, not parsed contents or proof of exclusive ownership/deletion authority.
@@ -224,6 +225,19 @@ pub fn load_project_rule_bytes(bytes: &[u8]) -> Result<Vec<ProjectJunkRule>, Pro
                 .references
                 .iter()
                 .all(|reference| reference.starts_with("https://"))
+            || rule.required_parent_markers.iter().any(|name| {
+                name.contains('*')
+                    && !name.strip_prefix("*.").is_some_and(|extension| {
+                        !extension.is_empty()
+                            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                    })
+            })
+            || rule
+                .names
+                .iter()
+                .chain(&rule.parent_names)
+                .chain(&rule.required_own_markers)
+                .any(|name| name.contains('*'))
             || !rule
                 .names
                 .iter()

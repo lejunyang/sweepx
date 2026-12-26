@@ -319,5 +319,25 @@
       "https://doc.rust-lang.org/cargo/reference/build-cache.html",
       "https://bford.info/cachedir/"
     ]
+  },
+  {
+    "id": "dotnet.build-output",
+    "names": [
+      "bin",
+      "obj"
+    ],
+    "risk": "R2",
+    "executionPolicy": "require_ownership_and_activity",
+    "requiredParentMarkers": [
+      "*.csproj",
+      "*.fsproj",
+      "*.vbproj"
+    ],
+    "evidence": "The .NET SDK writes build results to bin and intermediate files to obj beside the project file, and dotnet clean removes what a build created in both. Other files placed there would go with the selected directory, so it is reviewed and moved to the Trash as a whole. The project file and the sources remain outside the selected directory. Layout and Git ignore status do not establish exclusive ownership or inactivity; current observations remain report-only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-clean",
+      "https://learn.microsoft.com/en-us/visualstudio/msbuild/common-msbuild-project-properties"
+    ]
   }
 ]

@@ -727,7 +727,10 @@ fn represents_its_contents(rule: &PlatformJunkRule) -> bool {
     (rule.report_only && rule.match_kind == "verified_known_root")
         || matches!(
             rule.root_kind.as_str(),
-            "windows_developer_cache" | "windows_browser_cache" | "windows_app_cache"
+            "windows_developer_cache"
+                | "windows_browser_cache"
+                | "windows_app_cache"
+                | "linux_developer_cache"
         )
 }
 
@@ -1004,6 +1007,23 @@ fn browser_base_dir(base: &str) -> Option<PathBuf> {
                     .filter(|path| path.is_absolute())
                     .map(|home| home.join(".cache"))
             }),
+        "xdg_data_home" => std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                user_home_dir()
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join(".local/share"))
+            }),
+        #[cfg(windows)]
+        "user_recycle_bin" => {
+            let account = sweepx_cache::windows_state_security::current_user_sid_text().ok()?;
+            Some(
+                browser_base_dir("system_drive")?
+                    .join("$Recycle.Bin")
+                    .join(account),
+            )
+        }
         "windows_packages" => std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -2797,7 +2817,7 @@ mod tests {
     #[test]
     fn embedded_platform_junk_rules_are_narrow_and_evidence_bearing() {
         let rules = load_platform_junk_rules().unwrap();
-        assert_eq!(rules.len(), 52);
+        assert_eq!(rules.len(), 58);
         let osdk = rules
             .iter()
             .find(|rule| rule.id == "tool.osdk-data")
@@ -2862,7 +2882,10 @@ mod tests {
                 );
                 assert!(
                     rule.known_roots.iter().all(|known| known.base == "home"
-                        || (rule.platform == "linux" && known.base == "xdg_cache_home")
+                        || (rule.platform == "linux"
+                            && sweepx_catalog::junk::platform::is_linux_known_root_base(
+                                &known.base
+                            ))
                         || (rule.platform == "windows"
                             && sweepx_catalog::junk::platform::is_windows_known_root_base(
                                 &known.base

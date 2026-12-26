@@ -142,7 +142,10 @@ impl JunkRow for Row {
         matches!(self.rule(), "tool.npm-npx" | "tool.pnpm-store")
     }
     fn grouping(&self, locale: Locale) -> Option<sweepx_tui::junk::JunkGrouping> {
-        let group = sweepx_core::junk::organization::organize(&self.row.candidate);
+        let mut group = sweepx_core::junk::organization::organize(&self.row.candidate);
+        if locale == Locale::ZhCn && matches!(self.rule(), "windows.recycle-bin" | "linux.trash") {
+            group.owner_label = "回收站".into();
+        }
         Some(sweepx_tui::junk::JunkGrouping {
             category: group.category.id().into(),
             category_label: group.category.label(locale).into(),
@@ -333,7 +336,15 @@ fn view_only_reason(rule_id: &str) -> Option<(&'static str, &'static str)> {
             "uv 不允许直接删这里的文件，只能查看。要清理请运行 uv cache clean。",
             "uv forbids removing files here directly; view only. Run uv cache clean instead.",
         ),
-        "windows.maven-repository" => (
+        "windows.recycle-bin" => (
+            "你删掉的东西还占着磁盘，这里只看大小，只算系统盘。要腾出空间请在桌面上清空回收站。",
+            "What you deleted still takes up the disk; view only, system drive only. Empty the Recycle Bin on the desktop to free it.",
+        ),
+        "linux.trash" => (
+            "你删掉的东西还占着磁盘，这里只看大小。要腾出空间请在文件管理器里清空回收站。",
+            "What you deleted still takes up the disk; view only. Empty the Trash in the file manager to free it.",
+        ),
+        "windows.maven-repository" | "linux.maven-repository" => (
             "可能有你自己安装进来、下载不到的包，只能查看。",
             "May hold packages you installed yourself that cannot be downloaded; view only.",
         ),
@@ -360,7 +371,12 @@ fn view_only_reason(rule_id: &str) -> Option<(&'static str, &'static str)> {
 /// What cleaning a cache costs, where that is more than an application starting slower once.
 fn cleanup_effect(rule_id: &str) -> Option<(&'static str, &'static str)> {
     Some(match rule_id {
-        "windows.cargo-cache" | "windows.gradle-cache" | "windows.go-cache" => (
+        "windows.cargo-cache"
+        | "windows.gradle-cache"
+        | "windows.go-cache"
+        | "linux.cargo-cache"
+        | "linux.gradle-cache"
+        | "linux.go-cache" => (
             "下次编译时会重新下载或生成，第一次会慢一些，需要联网。",
             "Downloaded or built again by the next build, which is slower once and needs a network.",
         ),

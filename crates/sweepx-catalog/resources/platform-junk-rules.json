@@ -1367,5 +1367,185 @@
       "https://www.jetbrains.com/help/idea/directories-used-by-the-ide-to-store-settings-caches-plugins-and-logs.html",
       "https://www.jetbrains.com/help/idea/invalidate-caches.html"
     ]
+  },
+  {
+    "id": "linux.cargo-cache",
+    "platform": "linux",
+    "rootKind": "linux_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      {
+        "base": "cargo_home",
+        "components": [
+          "registry",
+          "cache"
+        ]
+      },
+      {
+        "base": "cargo_home",
+        "components": [
+          "registry",
+          "src"
+        ]
+      },
+      {
+        "base": "cargo_home",
+        "components": [
+          "git",
+          "db"
+        ]
+      },
+      {
+        "base": "cargo_home",
+        "components": [
+          "git",
+          "checkouts"
+        ]
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Cargo documents these four directories as its cache of downloaded and extracted dependencies, and says that any part of the cache can be removed because Cargo restores sources by extracting, checking out or downloading them again. The registry index, installed programs, configuration and credentials are not selected. CARGO_HOME is respected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://doc.rust-lang.org/cargo/guide/cargo-home.html"
+    ]
+  },
+  {
+    "id": "linux.gradle-cache",
+    "platform": "linux",
+    "rootKind": "linux_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      {
+        "base": "gradle_user_home",
+        "components": [
+          "caches"
+        ]
+      },
+      {
+        "base": "gradle_user_home",
+        "components": [
+          "wrapper",
+          "dists"
+        ]
+      },
+      {
+        "base": "gradle_user_home",
+        "components": [
+          "daemon"
+        ]
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "Gradle documents caches, the distributions downloaded by the wrapper, and the daemon registry and logs in its user home, and cleans the same directories itself after a retention period; builds download or generate them again. Downloaded JDKs, init scripts and gradle.properties are not selected. GRADLE_USER_HOME is respected.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://docs.gradle.org/current/userguide/directory_layout.html"
+    ]
+  },
+  {
+    "id": "linux.go-cache",
+    "platform": "linux",
+    "rootKind": "linux_developer_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      {
+        "base": "home",
+        "components": [
+          "go",
+          "pkg",
+          "mod",
+          "cache",
+          "download"
+        ]
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "depth": 0,
+    "risk": "R2",
+    "evidence": "The go command documents cache/download below the module cache as downloaded module content, which later builds download again. Extracted module sources and everything else in GOPATH are not selected. The build cache lies in the user cache directory and is matched there.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching",
+      "https://go.dev/ref/mod#module-cache"
+    ]
+  },
+  {
+    "id": "linux.maven-repository",
+    "platform": "linux",
+    "rootKind": "linux_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      {
+        "base": "home",
+        "components": [
+          ".m2",
+          "repository"
+        ]
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Maven's local repository mixes downloads with artifacts that `mvn install` put there from the user's own builds, which no remote repository can supply again. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://maven.apache.org/plugins/maven-install-plugin/usage.html"
+    ]
+  },
+  {
+    "id": "linux.trash",
+    "platform": "linux",
+    "rootKind": "linux_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      {
+        "base": "xdg_data_home",
+        "components": [
+          "Trash"
+        ]
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "The FreeDesktop Trash specification keeps files that the user moved to the Trash below the user data directory. They still occupy the disk, and the user may want them back. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://specifications.freedesktop.org/trash-spec/latest/"
+    ]
+  },
+  {
+    "id": "windows.recycle-bin",
+    "platform": "windows",
+    "rootKind": "windows_review_cache",
+    "matchKind": "verified_known_root",
+    "knownRoots": [
+      {
+        "base": "user_recycle_bin",
+        "components": []
+      }
+    ],
+    "names": [],
+    "requiredMarkers": [],
+    "reportOnly": true,
+    "depth": 0,
+    "risk": "R3",
+    "evidence": "Windows keeps what the user moved to the Recycle Bin of the system drive in a directory named after the user's account. It still occupies the disk, and the user may want it back. The location is reported for size only.",
+    "sourceReviewedAt": "2026-12-26",
+    "references": [
+      "https://learn.microsoft.com/en-us/windows/win32/shell/manage"
+    ]
   }
 ]

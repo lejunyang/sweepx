@@ -19,7 +19,8 @@ pub struct KnownRoot {
     /// Anchor the components are joined onto. `home` resolves to the current user's home
     /// directory. Windows rules also admit `local_app_data`, `roaming_app_data`, `cargo_home`,
     /// `gradle_user_home`, `windows_directory`, `system_drive`, `temp` and `hf_hub_cache`,
-    /// and Linux rules `xdg_cache_home`.
+    /// and Linux rules `xdg_cache_home`, `xdg_data_home`, `cargo_home` and `gradle_user_home`.
+    /// `user_recycle_bin` is the current user's part of the system drive's Recycle Bin.
     /// Resolved anchors must be absolute; unknown bases are rejected.
     pub base: String,
     /// Path components appended to `base`, in order. Every component must be a single non-empty
@@ -192,6 +193,8 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
         let expected = match rule.platform.as_str() {
             "linux" => match rule.root_kind.as_str() {
                 "xdg_cache_home" => ("xdg_cache_home", "direct_children", 1),
+                // Downloads and build results a development tool documents as rebuildable.
+                "linux_developer_cache" => ("linux_developer_cache", "verified_known_root", 0),
                 "linux_review_cache" => ("linux_review_cache", "verified_known_root", 0),
                 "linux_tmp" => ("linux_tmp", "stale_inactive_direct_child", 0),
                 _ => return Err(format!("invalid platform junk rule: {}", rule.id)),
@@ -330,9 +333,10 @@ fn validate_platform_rules(rules: Vec<PlatformJunkRule>) -> Result<Vec<PlatformJ
                 .iter()
                 .all(|known| {
                     (known.base == "home"
-                        || (rule.platform == "linux" && known.base == "xdg_cache_home")
+                        || (rule.platform == "linux" && is_linux_known_root_base(&known.base))
                         || (rule.platform == "windows" && is_windows_known_root_base(&known.base)))
                         && (!known.components.is_empty()
+                            || (known.base == "user_recycle_bin" && rule.root_kind == "windows_review_cache")
                             || (known.base == "temp" && rule.root_kind == "windows_temp")
                             || (known.base == "hf_hub_cache" && rule.root_kind == "windows_model_cache"))
                         && known
@@ -403,6 +407,15 @@ pub fn is_windows_known_root_base(base: &str) -> bool {
             | "system_drive"
             | "temp"
             | "hf_hub_cache"
+            | "user_recycle_bin"
+    )
+}
+
+/// Anchors, besides `home`, a Linux known-root rule may join its components onto.
+pub fn is_linux_known_root_base(base: &str) -> bool {
+    matches!(
+        base,
+        "xdg_cache_home" | "xdg_data_home" | "cargo_home" | "gradle_user_home"
     )
 }
 

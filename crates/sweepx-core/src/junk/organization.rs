@@ -44,7 +44,7 @@ impl JunkCategory {
             Self::DeveloperTools => ("开发工具缓存", "Developer tool caches"),
             Self::Projects => ("项目构建与依赖", "Project builds and dependencies"),
             Self::Temporary => ("临时文件", "Temporary files"),
-            Self::Review => ("待单独核验", "Separate review required"),
+            Self::Review => ("需要你判断的", "For you to decide"),
         };
         if locale == Locale::ZhCn { zh } else { en }
     }
@@ -181,14 +181,16 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         // View-only locations keep their name, but never sit among caches that can be cleaned.
         "windows.uv-cache" | "macos.uv-cache" | "linux.uv-cache" => named(Review, "uv"),
         "macos.jetbrains-cache" | "linux.jetbrains-cache" => named(Review, "JetBrains"),
-        "windows.maven-repository" => named(Review, "Maven"),
+        "windows.maven-repository" | "linux.maven-repository" => named(Review, "Maven"),
+        "windows.recycle-bin" => named(Review, "Recycle Bin"),
+        "linux.trash" => named(Review, "Trash"),
         "windows.playwright-browsers" => named(Review, "Playwright"),
         "windows.thumbnail-cache" | "windows.update-leftovers" => named(Review, "Windows"),
         "windows.unconfirmed-cache" => location(Review, source),
-        "windows.cargo-cache" => named(DeveloperTools, "Cargo"),
-        "windows.gradle-cache" => named(DeveloperTools, "Gradle"),
+        "windows.cargo-cache" | "linux.cargo-cache" => named(DeveloperTools, "Cargo"),
+        "windows.gradle-cache" | "linux.gradle-cache" => named(DeveloperTools, "Gradle"),
         "windows.nuget-cache" => named(DeveloperTools, "NuGet"),
-        "windows.go-cache" => named(DeveloperTools, "Go"),
+        "windows.go-cache" | "linux.go-cache" => named(DeveloperTools, "Go"),
         "windows.yarn-cache" => named(DeveloperTools, "Yarn"),
         "windows.bun-cache" => named(DeveloperTools, "Bun"),
         "windows.firefox-cache" => named(Browsers, "Firefox"),
@@ -218,6 +220,7 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
             Some("chromium") => named(Browsers, "Chromium"),
             Some("vivaldi") => named(Browsers, "Vivaldi"),
             Some("mozilla") => named(Browsers, "Firefox"),
+            Some("go-build") => named(DeveloperTools, "Go"),
             _ => location(Applications, source),
         },
         "macos.user-caches" | "windows.packaged-app-cache" | "windows.packaged-app-local-cache" => {
@@ -270,6 +273,7 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         | "rust.examples"
         | "rust.target-platform"
         | "maven.target"
+        | "dotnet.build-output"
         | "node.modules"
         | "node.vite-deps"
         | "node.sveltekit-output"

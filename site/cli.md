@@ -300,7 +300,9 @@ sweepx --format json junk --system
 Dart `.dart_tool` 要求父目录普通文件 `pubspec.yaml` 和自身普通文件 `package_config.json`；SvelteKit 1/2 `.svelte-kit` 要求父目录 `svelte.config.js` 和自身 `tsconfig.json`、`ambient.d.ts` 两个普通文件。缺失、错位、目录或链接标记不能满足结构要求；当前内容观察另由上述 profile 给出。这些 R3 候选未证明独占所有权与工具活动，因此仅报告，不能据此回收。源文件、锁文件、自定义输出路径和 SvelteKit 3 新布局不据此匹配。机器规则 ID 分别是 `dart.tool-state`、`node.sveltekit-output`，跨语言保持一致。
 
 
-垃圾结果默认按“分类 → 应用/来源目录 → 清理项 → 嵌套候选”展开：应用缓存、浏览器缓存、开发工具缓存、项目构建与依赖、临时文件及待单独核验。应用无法可靠识别时显示所在目录的名字，同名项目按完整位置区分。父子候选按捕获的扫描身份去重，未知、下限和历史数据不会合并成精确的当前大小。
+垃圾结果默认按“分类 → 应用/来源目录 → 清理项 → 嵌套候选”展开：应用缓存、浏览器缓存、开发工具缓存、项目构建与依赖、临时文件，以及需要你判断的。应用无法可靠识别时显示所在目录的名字，同名项目按完整位置区分。父子候选按捕获的扫描身份去重，未知、下限和历史数据不会合并成精确的当前大小。
+
+同一个项目里的各项放在一起：往上找到 Git 仓库就按仓库归，没有仓库就按最近的项目文件（`package.json`、`pyproject.toml` 等）归，不会归到用户目录。同一层里不到 1 MiB 的项有 3 个以上时，合成最后一行“其他 N 项”；`空格` 一次勾选它们，`Enter` 展开逐个看。“需要你判断的”排在能清理的后面。
 
 - `sweepx junk --tui`（或 `--regular`、兼容的 `--system`）：常规清理扫描，发现已支持的应用、系统和开发工具缓存位置。
 - `sweepx junk --deep --tui`：全盘深度扫描，在系统磁盘范围内同时启用项目规则与平台缓存规则。macOS 纳入核验后的 System/Data；其他卷、权限缺口和资源限制仍明确报告。不会在 90 秒后自动结束。深度 TUI 只执行一轮，使用 `r/R` 手动刷新，避免全盘通知不断触发重扫。达到候选保留上限后继续只读遍历，遗漏仍标为不完整，不会因此开放清理权限。
@@ -380,7 +382,7 @@ sweepx junk --system --clean-temp
 精确已知的文件大小信息量更大。当两者都不精确时，保留由分配量派生的证据，因为它的 reason code 说明了
 体积为何缺失。
 
-### Windows 上的开发工具、浏览器和应用缓存
+### 开发工具、浏览器和应用缓存
 
 垃圾页和 `junk --system` 在 Windows 上还会找下面这些位置。能清理的一类，厂商说明里都写了内容会重新下载或生成；其余只显示大小。
 
@@ -399,6 +401,11 @@ sweepx junk --system --clean-temp
 | 缩略图和图标缓存 | 只看 | 在 Windows 设置的“临时文件”里清理 |
 | `Windows.old`、Windows 更新下载 | 只看 | 在 Windows 设置的“临时文件”里清理 |
 | VS Code 的 `CachedData`、`CachedExtensionVSIXs`，AMD 着色器缓存 | 只看 | 厂商没有说明可以直接删 |
+| 系统盘上你自己的回收站 | 只看 | 里面的东西还占着空间；在桌面上清空回收站 |
+
+Linux 上找的是 Cargo、Gradle 的同一组目录和 Go 的模块下载缓存（能清理），以及 Maven 本地仓库和回收站（只看）；Go 的编译缓存在用户缓存目录里，照常列出。macOS 默认不让终端读废纸篓，所以不显示它的大小。
+
+项目里的 .NET 构建输出 `bin`、`obj`，旁边有 `.csproj`、`.fsproj` 或 `.vbproj` 时才会列出。清理时整个目录移到回收站，里面有 Git 记录的文件就不动，Git 没查完也不动。
 
 `CARGO_HOME` 和 `GRADLE_USER_HOME` 设成绝对路径时以它们为准。设置、登录状态、扩展、未保存文件的备份和浏览器配置都不在这些位置里。这些缓存每个只列成一项，里面的 `node_modules` 之类不再单独列出。只看的位置不计入垃圾页的总大小，也不能勾选。Linux 和 macOS 上，缓存目录里的 uv 和 JetBrains 也只看：uv 不允许直接删，JetBrains 的目录里还有 IDE 的本地历史。依据和链接见[识别约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md)。
 
