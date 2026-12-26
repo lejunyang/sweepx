@@ -4,9 +4,9 @@ title: CLI and guarded cleanup previews
 
 # CLI and guarded cleanup previews
 
-`sweepx` is the sole executable entry point. Run without a subcommand it opens the [workspace](#workspace) for browsing and every kind of cleanup; the everyday commands are `scan`, `junk`, `trash` and, on Linux, `delete`. `scan --tui` enters after root admission and scans progressively in the background.
+`sweepx` is the sole executable entry point. Run without a subcommand it opens the [workspace](#workspace) for browsing and every kind of cleanup; the everyday commands are `scan`, `junk` and `rm`. `scan --tui` enters after root admission and scans progressively in the background.
 
-`sweepx --help` lists only the everyday `scan`, `junk`, `trash` and `delete`. `npx-cache`, `pnpm-store`, `osdk-cache`, `browser-model`, `browser-extension` and `site-storage` are left out of the list but keep working; `sweepx COMMAND --help` shows the options of each. Help follows the interface language.
+`sweepx --help` lists only the everyday `scan`, `junk` and `rm`. `npx-cache`, `pnpm-store`, `osdk-cache`, `browser-model`, `browser-extension` and `site-storage` are left out of the list but keep working; `sweepx COMMAND --help` shows the options of each. Help follows the interface language.
 
 A few diagnostic commands of earlier versions are gone. Running one says what to use instead:
 
@@ -18,11 +18,13 @@ A few diagnostic commands of earlier versions are gone. Running one says what to
 | `cleaner` | `sweepx junk` |
 | `cache` | nothing: the cache it inspected is gone |
 | `capabilities` | `sweepx --help` |
+| `trash PATH` | `sweepx rm PATH` |
+| `delete PATH` | `sweepx rm --permanent PATH` |
 
 `scan --no-state` is still accepted but no longer does anything.
 
 > [!CAUTION]
-> `trash` remains the default recoverable action and never falls back. Linux `delete` is a separate bounded file/directory R4 Permanent preview: it requires a resolved absolute path, full-digest foreground-terminal challenge, a closed manifest, per-action durable intent/outcome, and immediate identity revalidation. Link, unbounded/cross-platform Permanent, and general `plan`/`approve`/`execute` remain unimplemented.
+> [`rm`](#rm) moves things to the Trash and never deletes them when that fails. Only `--permanent` deletes for good, and someone has to confirm it in a terminal every time.
 
 ## Build and global options
 
@@ -52,7 +54,7 @@ Ordinary entry details share a 128 MiB retention estimate including native ances
 
 ### P4a.2 qualification records are not a new command
 
-The protocol can now express one exact capability/platform tuple and its evidence as a typed, validated record. Mutation does not use a broad delete flag: it is split into `trash.local.file`, `trash.local.directory`, `permanent.local.file`, `permanent.local.directory`, and `permanent.local.link`. The current host's Trash cells and Linux file/directory Permanent cells are `degraded` previews; link and every non-Linux Permanent cell remain `disabled`.
+The protocol can now express one exact capability/platform tuple and its evidence as a typed, validated record. Mutation does not use a broad delete flag: it is split into `trash.local.file`, `trash.local.directory`, `permanent.local.file`, `permanent.local.directory`, and `permanent.local.link`. 
 
 These records remain a fail-closed qualification-registry substrate; a `degraded` preview is not `qualified`. `fixture_conformance_only`, `fake`, `stale`, `incomplete`, `placeholder`, or `mismatched` evidence can never qualify mutation. A cell could become `qualified` later only if current `real_os_qualification` evidence completely matches its exact tuple. There is still no general plan/approval UI; the Permanent adapter covers only bounded regular-file/real-directory trees on Linux.
 
@@ -397,27 +399,33 @@ superseded would be wrong. Measured on 2026-09-05: pip's cache held the legacy `
 format nothing writes to any more, inside a root that is otherwise live.
 ## File-manager-style TUI and Trash preview
 
-`trash /absolute/path` moves ordinary files/directories directly; important directories require terminal confirmation and protected roots are refused. macOS uses Foundation's native system Trash interface without waiting for Finder AppleScript. It requires lossless UTF-8 paths and refuses other encodings. Some systems omit Put Back; items can be restored by dragging them out of Trash. Identity is still checked before submission, and failure or an unknown outcome never triggers permanent deletion. The native call remains synchronous; cancellation does not prove that an item was not moved.
+On the command line [`rm`](#rm) moves files and folders. macOS uses Foundation's native system Trash interface without waiting for Finder AppleScript. It requires lossless UTF-8 paths and refuses other encodings. Some systems omit Put Back; items can be restored by dragging them out of Trash. Identity is still checked before submission, and failure or an unknown outcome never triggers permanent deletion. The native call remains synchronous; cancellation does not prove that an item was not moved.
 
 ```bash
 cargo run -p sweepx-cli -- --locale en-US \
   scan --tui /absolute/path/to/root [/another/absolute/root]
-cargo run -p sweepx-cli -- trash /absolute/path/to/item
 ```
 
 The TUI consumes the typed result of this live scan without an intermediate JSON file. It auto-enters a single root; multiple roots first appear in a virtual-root view. Use `Enter` / `Right` / `l` to enter a directory, `Esc` / `Backspace` / `Left` / `h` to go back, arrows or `j`/`k` to move, `d` / `Delete` to select an item for Trash, and `q` or `Ctrl-C` to quit. Trash exits the full-screen view, asks for confirmation, and revalidates the live scan identity; symlinks and reparse points cannot be mutated.
 
 `--tui` requires terminal stdin and stdout and cannot be combined with `--format json|ndjson`. The TUI enters after root admission and auto-opens a single root. Direct children appear first; while the background scan runs, recursive directory totals are merged and resorted as explicit lower bounds (`>=`) at roughly 120 ms intervals. The final result then converges to exact or explicitly incomplete evidence, without retaining descendants as list rows. Recursive detail scans finish one subtree at a time so wide directories do not retain every sibling handle. Progress is coalesced across subtrees; the last update may arrive sooner, and the terminal result still includes all rows. A one-slot progress channel drops superseded intermediate snapshots instead of applying terminal backpressure. Browsing uses at most two independent workers, each retaining one request and its own cancellation state; 30 seconds is each lane’s no-progress deadline renewed by valid scan updates, and navigation or quit does not wait for a non-cooperative worker. Cancellation in the last progress callback also prevents publication of a complete result.
 
-## Linux bounded file/directory Permanent preview
+## Move and delete files: `rm` {#rm}
 
 ```bash
-cargo run -p sweepx-cli -- delete "$(realpath -- /path/to/file-or-directory)"
+sweepx rm old.zip build               # move to the Trash
+sweepx rm --permanent build           # delete for good, asks first
 ```
 
-`delete` is a Linux-only, R4, irreversible development preview. It accepts a current-user-owned regular file or a real directory tree bounded to 256 actions, depth 64, and 1 MiB of retained path data; regular files require a hard-link count of one. The path must be the resolved absolute path returned by `realpath -- PATH`, with no `.` / `..` or symlink traversal. Links, special files, mount crossings, root/capability-bearing processes, protected system/home/state/Trash/cwd/executable scopes, and any ancestor or descendant containing `.sweepx-protect` fail closed. The command accepts only human output with stdin and stdout attached to the foreground terminal.
+- It takes several paths, absolute or from the current folder. A name after `--` may start with `-`.
+- Every path is checked before anything happens. If one is refused, it says why and changes nothing.
+- Moving to the Trash does not ask, unless a folder such as Documents or Downloads is included; then it asks once in the terminal.
+- `--permanent` lists the size and number of files of each item and deletes only after you type `DELETE`. It cannot be undone. No option skips the question, so it does not work in scripts or with `--format json`. Folders such as Documents cannot be deleted this way.
+- System folders, the home folder, the Trash, the records of sweepx, the current folder, links and special files are always refused, and so is running it as root.
+- Deleting for good also refuses items that belong to another user, folders with another volume mounted inside, and folders with a `.sweepx-protect` file above, in or below them. An object that was replaced after the question is left alone. Links inside are removed, never followed.
+- Deleting for good is not secure erasure. If something fails halfway it stops and says how much is gone.
 
-Before execution it displays the full canonical digest and requires the exact `PERMANENT 1 <ACTION_COUNT> <FULL_DIGEST>` challenge. The plan is persisted under the current user's private `state/permanent-delete-audit/`. A directory binds every descendant as a separate action and runs them in postorder. Each action receives its own durable intent, protection/parent/object/type/filesystem/mount/owner/hard-link/fingerprint check, one parent-relative `unlinkat` or nonrecursive `rmdir`, and its own outcome. New or replaced objects are never swept in; if earlier actions succeeded, the result is explicitly partial. Linux has no general atomic “unlink only if this basename still names the opened inode” primitive, so an explicit same-UID pathname race remains between the last identity check and `unlinkat`; this is why the capability stays a preview. There is no unbounded recursion or `--yes`, `--force`, `--permanently`, or `--dangerously-delete` bypass, and Trash failure never invokes it. Permanent means bypassing Trash; it is not secure erase.
+Exit codes: `0` done or cancelled, `4` partly done, `8` nothing changed. `--format json` prints `sweepx.rm.result/v1` with one entry in `items` per path; its `status` is `trashed`, `deleted`, `refused` or `failed`.
 
 See [MangoDisk adoption decisions](https://github.com/lejunyang/sweepx/blob/main/docs/research/mangodisk-adoption.md) for acceleration findings, rule provenance, the GPL boundary, and the Linux policy.
 
@@ -475,7 +483,7 @@ sweepx execute ...
 sweepx execute ... --dangerously-delete
 ```
 
-P3 has library models and fake-execution tests for related concepts, but there is still no general plan/approve/execute CLI. Linux bounded file/directory `delete` is a separate preview rather than that general surface.
+P3 has library models and fake-execution tests for related concepts, but there is still no general plan/approve/execute CLI. `rm` does not use that surface.
 
 ## `npx-cache`
 
@@ -636,7 +644,7 @@ Classified directory rows, markers and coverage share an estimated-byte budget (
 The retained progress log is bounded. Omitting progress detail alone does not make a complete scan partial. Error counts, cancellation and actual resource limits remain available independently; live sessions still receive reliable errors and completion.
 
 
-Project-rule JSON `executionPolicy` accepts only `report_only` or `require_ownership_and_activity`; omission defaults to the latter and cannot inherit legacy deletion access. Generic `dist/build/out/.next/.turbo` and Dart/SvelteKit rules explicitly allow reporting only. Rust/Node/Python/Maven still lack independent exclusive-ownership and inactivity proof, so `junk --trash` refuses all current project candidates. In `junk --tui` you can select a whole directory yourself and confirm moving it to Trash; directories holding Git-tracked files or a nested repository, or whose Git check did not finish, still cannot be selected. The confirmation lists the size of each directory. Names, risk tiers, complete coverage, recognized formats or Git `ignored/high` cannot substitute for that proof. Reports add a locale-stable `executionPolicy`: project values are `report_only` or `require_project_ownership_and_activity`. Browser offline/application state uses `require_user_data_selection` with a `user_data_requires_explicit_selection` blocker: generic junk bulk Trash and junk TUI removal are refused until a separate explicit origin/path selection. Bulk junk removal also requires complete coverage of both the directory row and its recursive aggregate. Other platform rows use `native_revalidation_required` and still need every existing native-identity, coverage and platform-boundary check; the label supplies no execution authority. Explicit standalone `trash PATH` operations retain their existing checks.
+Project-rule JSON `executionPolicy` accepts only `report_only` or `require_ownership_and_activity`; omission defaults to the latter and cannot inherit legacy deletion access. Generic `dist/build/out/.next/.turbo` and Dart/SvelteKit rules explicitly allow reporting only. Rust/Node/Python/Maven still lack independent exclusive-ownership and inactivity proof, so `junk --trash` refuses all current project candidates. In `junk --tui` you can select a whole directory yourself and confirm moving it to Trash; directories holding Git-tracked files or a nested repository, or whose Git check did not finish, still cannot be selected. The confirmation lists the size of each directory. Names, risk tiers, complete coverage, recognized formats or Git `ignored/high` cannot substitute for that proof. Reports add a locale-stable `executionPolicy`: project values are `report_only` or `require_project_ownership_and_activity`. Browser offline/application state uses `require_user_data_selection` with a `user_data_requires_explicit_selection` blocker: generic junk bulk Trash and junk TUI removal are refused until a separate explicit origin/path selection. Bulk junk removal also requires complete coverage of both the directory row and its recursive aggregate. Other platform rows use `native_revalidation_required` and still need every existing native-identity, coverage and platform-boundary check; the label supplies no execution authority. Explicit standalone `rm PATH` operations retain their existing checks.
 
 Actual Dart 2.18.0/3.6.0 recordings cover standalone projects and shared workspaces, including percent-encoded UTF-8 Unicode/space member paths. Invalid or unsupported URI shapes remain unknown, and URI locations are never opened. Recognition does not make shared roots or project output containing personal files eligible for Trash.
 
@@ -672,7 +680,7 @@ The default is a move to Trash, which frees space only after the Trash is emptie
 
 Direct deletion touches only the confirmed object: its identity is compared after opening, everything below is reached through open directories, links are removed but not followed, and other volumes are not entered. A `.sweepx-protect` file or an entry that cannot be deleted stops it, with the number of deleted entries and the place. The result shows how much free space the disk really gained, which is less than deleted while system snapshots hold the old contents or other programs write.
 
-On Windows NTFS, `p` in the confirmation of other directories also selects direct deletion; type `DELETE` and press `Enter` to confirm the batch. This bypasses Trash, and cancellation cannot restore completed removals. Progress reports removed file/directory entries, not reclaimed bytes. Native relative-handle deletion pins current identities, never follows links or crosses volumes, and refuses the scan-root Temp container. `LocalCache` of packaged applications can mix real application data, so it is shown for size only and cannot be cleaned. Generic project outputs allow direct deletion only when Git reports them ignored. This mode is separate from default recycling, automatic cleanup and the Linux `delete` command; it is never a fallback.
+On Windows NTFS, `p` in the confirmation of other directories also selects direct deletion; type `DELETE` and press `Enter` to confirm the batch. This bypasses Trash, and cancellation cannot restore completed removals. Progress reports removed file/directory entries, not reclaimed bytes. Native relative-handle deletion pins current identities, never follows links or crosses volumes, and refuses the scan-root Temp container. `LocalCache` of packaged applications can mix real application data, so it is shown for size only and cannot be cleaned. Generic project outputs allow direct deletion only when Git reports them ignored. This mode is separate from default recycling and automatic cleanup; it is never a fallback.
 
 Junk scans check known folders while optional npm/pnpm/pip location queries run in the background; newly discovered locations are checked in the same scan. Open an npx or pnpm item to browse packages, versions and project references inside the current terminal. Select items, press `d` to preview, `Enter` to confirm Trash, or `Esc` to cancel. Returning updates the relevant directory.
 

@@ -140,7 +140,7 @@ An old recycle ID cannot authorize the new operation. The user must type `DELETE
 scope before the path list. This option exists only for manually reviewed Windows directories;
 it cannot delete the scan-root Temp container, opt items into automatic cleaning, authorize
 specialized tool inventories, or act as a recycling failure fallback. Protected paths and current
-tool-activity policies still apply. It is not the generic Linux `delete` command or P3 approval API.
+tool-activity policies still apply. It is not `rm --permanent` or the P3 approval API.
 
 The native adapter requires a local NTFS volume. It reconstructs only the typed native locator,
 opens each component without following reparse points, and validates captured scan-root,

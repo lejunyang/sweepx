@@ -4,7 +4,7 @@ layout: home
 hero:
   name: "SweepX"
   text: "See clearly before acting"
-  tagline: "A runnable development disk-analysis CLI/TUI with guarded Trash, Linux quarantine, and bounded-directory Permanent previews."
+  tagline: "See what fills a disk and clean up junk, large files and duplicates, by default only into the Trash."
   image:
     src: /mark.svg
     alt: SweepX
@@ -25,13 +25,13 @@ features:
   - title: Evidence never becomes authority
     details: A scan report records what was there at the time and is never grounds for deletion. Every cleanup checks the files as they are now.
   - title: Recoverable cleanup previews
-    details: CLI/TUI support explicitly confirmed, live-revalidated single-item Trash. Linux also has full-digest-confirmed, per-item-revalidated off-filesystem quarantine for arbitrary-name stale direct children of /tmp. There is no Permanent fallback, and general plan/approve/execute remain unavailable.
-  - title: Linux file/directory Permanent preview
-    details: Only a resolved absolute regular-file or bounded real-directory path is accepted; a full-digest challenge, closed manifest, per-action durable intent, and parent-relative unlinkat/rmdir form a separate R4 path. Links, over-limit trees, and cross-platform Permanent remain disabled.
+    details: CLI/TUI support explicitly confirmed, live-revalidated single-item Trash. Linux also has full-digest-confirmed, per-item-revalidated off-filesystem quarantine for arbitrary-name stale direct children of /tmp. A failed move to the Trash never turns into permanent deletion.
+  - title: Deleting for good asks separately
+    details: "`sweepx rm --permanent` lists what would go and acts only after you type DELETE. No option skips the question, and scripts cannot use it."
 ---
 
 > [!CAUTION]
-> **SweepX also has a Linux bounded file/directory Permanent development preview.** It requires the ordinary user to type a full digest at a foreground terminal, persists a closed plan, then writes intent, revalidates, and runs each `unlinkat`/`rmdir` action in postorder. It is not secure erase and does not cover links, over-limit trees, or other platforms; Trash failure never invokes it. General P3 plan/execution remains library-only simulation.
+> `rm --permanent` deletes named files and folders for good on all three systems: it checks every path and lists the sizes, an ordinary user types `DELETE` in a terminal, and exactly the same object is then removed from the inside out without following links or crossing volumes. No option skips the question. A Trash failure never turns into permanent deletion, and permanent deletion is not secure erasure.
 
 ## What works now
 
@@ -45,7 +45,7 @@ In `junk --tui`, press `Enter` on a current directory candidate to inspect its r
 | macOS directory scan | development-grade, read-only, handle-bound degraded |
 | Windows directory scan | development-grade, read-only, handle-relative degraded |
 | CLI/TUI | one `sweepx` entry point; without a subcommand it opens a four-page workspace for browsing, junk, large files and duplicates; subcommands print a terminal table by default; `scan --tui` enters first and scans progressively, retaining bounded current-level rows while a single-flight 30 s background pass aggregates recursive sizes |
-| Trash / Permanent | single-item Trash preview, plus Linux `/tmp` quarantine and a bounded file/directory Permanent preview; link/over-limit/cross-platform Permanent is absent |
+| Cleaning | moves to the system Trash by default; `rm --permanent` and direct deletion that is confirmed separately on the screens cannot be undone; Linux also has a `/tmp` quarantine |
 
 The CLI and TUI auto-detect `zh-CN` / `en-US` and accept an explicit `--locale` override. `scan` writes machine output as JSON; `scan --format ndjson` is refused before scanning. A scan prints its result and keeps no record of it.
 Release automation builds five target archives, checksums, installers, and this GitHub Pages site. The v0.0.1 development release is published; no stable release has been published yet.
@@ -69,7 +69,7 @@ Git queries only enrich existing project-rule candidates; they neither discover 
 
 ## One-sentence status
 
-SweepX is now a **runnable development preview**: scanning, TUI browsing, single-item Trash, Linux stale-temp quarantine, and Linux bounded file/directory Permanent can be exercised. General `plan`, `approve`, `execute`, and broader Permanent remain future work.
+SweepX is now a **runnable development preview**: scanning, browsing and cleaning work. General `plan`, `approve` and `execute` remain future work.
 
 
 Project junk can be selected in `junk --tui` and moved to Trash after a confirmation that lists each size. Directories holding Git-tracked files or a nested repository cannot be selected. Exclusive ownership and inactivity are still unverified, so `junk --trash` refuses project junk. Names, risk tiers, formats and Git ignore do not substitute for that proof; generic build-output rules explicitly allow reporting only.

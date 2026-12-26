@@ -4,10 +4,10 @@ title: Introduction
 
 # Introduction
 
-SweepX is a safety-first Rust disk-analysis project. The current repository has a runnable development-grade scanner/TUI, an explicitly confirmed live-revalidated operating-system Trash preview, a recoverable Linux stale temporary-object quarantine preview, and a Linux bounded file/directory Permanent preview.
+SweepX is a safety-first disk analysis and cleaning tool written in Rust. It is a development version: it scans and browses, and it cleans junk, large files and duplicates, by default into the system Trash.
 
 > [!WARNING]
-> Linux `sweepx delete "$(realpath -- PATH)"` can now permanently remove one regular file or bounded real directory tree, but an ordinary user must type the full plan digest at a foreground terminal. Directories use a closed manifest of at most 256 actions, with durable intent and revalidation before every `unlinkat`/`rmdir`. Links, special files, mount crossings, over-limit trees, cross-platform Permanent, and general plan execution remain absent; Trash failure never falls through to this path, and it is not secure erase.
+> `rm --permanent` deletes named files and folders for good on all three systems: it checks every path and lists the sizes, an ordinary user types `DELETE` in a terminal, and exactly the same object is then removed from the inside out without following links or crossing volumes. No option skips the question. A Trash failure never turns into permanent deletion, and permanent deletion is not secure erasure.
 
 ## Current status
 
@@ -15,7 +15,7 @@ SweepX is a safety-first Rust disk-analysis project. The current repository has 
 - The macOS scanner now exposes a handle-bound synchronous, read-only live scan and still reports only `degraded`, not release qualification.
 - The Windows scanner now provides a handle-relative synchronous read-only live scan through `scan` / `scan --tui`. It remains development-grade/degraded, not release-qualified.
 - `sweepx scan --tui` opens its file-manager-style browser immediately after root admission. Direct children arrive first, then a single-flight background pass fills in recursive directory sizes within a 30-second deadline without retaining descendants as rows. `d`/`Delete` selects one item for Trash; confirmation happens after leaving the full-screen view, followed by live scan-identity revalidation.
-- Linux `sweepx delete` is a `degraded` bounded file/directory Permanent preview. It accepts only a resolved absolute path, refuses elevated processes, links/special files/mount crossings, protected paths, and `.sweepx-protect` ancestors or descendants, and requires a closed manifest, full-digest challenge, and per-action durable audit.
+- `sweepx rm` moves named files and folders to the Trash; only `--permanent` deletes them for good. See the [CLI page](../cli.md#rm).
 - P3 implements immutable plans, simulation-only authorization, Unix audit/recovery, and a sealed deterministic simulated executor as library APIs. Even with degraded Linux completed-stream replay, the overall journal path is neither live, runtime-qualified, nor cross-platform, and there is still no trusted HumanApproval broker.
 
 Those are code- and test-backed development capabilities. The v0.0.1 development release and five platform archives are published, but SweepX still has no stable-product, production-support, or three-platform scan qualification claim.
