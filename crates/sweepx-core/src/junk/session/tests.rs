@@ -2630,9 +2630,18 @@ fn cargo_parent_context_is_current_on_selected_and_cached_full_refresh() {
             .declared,
         Some(true)
     );
-    assert!(events.iter().any(|e| matches!(&e.kind,
-        JunkSessionEventKind::Candidate { state: JunkSessionCandidateState::Base, row, .. }
-        if row.candidate.project_context.is_some_and(|c| c.status == ProjectContextStatus::NotChecked))));
+    // The checked row replaces an unread first one, so a slow reader may never see the first.
+    for event in &events {
+        if let JunkSessionEventKind::Candidate {
+            state: JunkSessionCandidateState::Base,
+            row,
+            ..
+        } = &event.kind
+        {
+            let context = row.candidate.project_context.unwrap();
+            assert_eq!(context.status, ProjectContextStatus::NotChecked);
+        }
+    }
     fs::write(&manifest, b"[workspace]\nexclude=['a']\n").unwrap();
     fs::write(&config, b"[build]\njobs=2\n").unwrap();
     let revision = session.refresh_selected(&[key]).unwrap();
@@ -2736,9 +2745,18 @@ fn dart_content_is_current_on_selected_refresh_and_never_trash_authority() {
         ProjectFormatStatus::Recognized
     );
     assert!(rows[&key].candidate.project_execution_blocker().is_some());
-    assert!(events.iter().any(|e| matches!(&e.kind,
-        JunkSessionEventKind::Candidate { state: JunkSessionCandidateState::Base, row, .. }
-        if row.candidate.project_format.as_ref().is_some_and(|f| f.status == ProjectFormatStatus::NotChecked))));
+    // The checked row replaces an unread first one, so a slow reader may never see the first.
+    for event in &events {
+        if let JunkSessionEventKind::Candidate {
+            state: JunkSessionCandidateState::Base,
+            row,
+            ..
+        } = &event.kind
+        {
+            let format = row.candidate.project_format.as_ref().unwrap();
+            assert_eq!(format.status, ProjectFormatStatus::NotChecked);
+        }
+    }
     fs::write(&file, vec![b'x'; body.len()]).unwrap();
     let revision = session.refresh_selected(&[key]).unwrap();
     let rows = current(&drain(&session, revision));
@@ -3482,7 +3500,9 @@ fn deep_candidate_limit_preserves_bounded_rows_and_finishes_read_only_traversal(
 
 #[test]
 fn directory_refresh_reconciles_deleted_children_without_reopening_stale_candidates() {
-    let _serial = SESSION_TESTS.lock().unwrap();
+    let _serial = SESSION_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture_root(&fixture);
     fs::write(root.join("Cargo.toml"), b"[workspace]\nmembers=[]\n").unwrap();
@@ -3640,7 +3660,9 @@ fn optional_probe_failure_keeps_known_rows_and_one_complete_terminal() {
 
 #[test]
 fn manual_incremental_without_history_falls_back_to_full_native_observation() {
-    let _serial = SESSION_TESTS.lock().unwrap();
+    let _serial = SESSION_TESTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture_root(&fixture);
     let target = project(&root, "app", b"before");
