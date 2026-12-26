@@ -4,7 +4,7 @@ layout: home
 hero:
   name: "SweepX"
   text: "先看清，再决定"
-  tagline: "可运行的开发版磁盘分析 CLI/TUI，并提供受保护的 Trash、Linux 隔离与有界目录 Permanent 预览。"
+  tagline: "看清磁盘空间花在哪，清理垃圾、大文件和重复文件，默认只移到回收站。"
   image:
     src: /mark.svg
     alt: SweepX
@@ -25,13 +25,13 @@ features:
   - title: 证据不会变成授权
     details: 扫描报告只记录当时看到的情况，不能拿来当作删除的依据。清理前总会对着现在的文件重新核对。
   - title: 可恢复清理预览
-    details: CLI/TUI 支持显式确认、实时重验的单对象 Trash；Linux 另有完整摘要确认、逐项重验的陈旧临时对象异盘隔离，名称不作为授权依据。没有 Permanent fallback，通用 plan/approve/execute 仍未开放。
-  - title: Linux 文件/目录 Permanent 预览
-    details: 只接受解析后的绝对路径普通文件或有界真实目录；完整摘要挑战、封闭 manifest、逐项 durable intent 与 parent-relative unlinkat/rmdir 形成独立 R4 路径。链接、超限树和跨平台 Permanent 仍禁用。
+    details: CLI/TUI 支持显式确认、实时重验的单对象 Trash；Linux 另有完整摘要确认、逐项重验的陈旧临时对象异盘隔离，名称不作为授权依据。移到回收站失败时不会改成永久删除。
+  - title: 永久删除要单独确认
+    details: "`sweepx rm --permanent` 先列出要删的内容，输入 DELETE 才动手。没有跳过确认的选项，脚本里不能用。"
 ---
 
 > [!CAUTION]
-> **SweepX 另有 Linux 有界文件/目录 Permanent development preview。** 它要求普通用户在前台终端输入完整摘要，先持久化封闭计划，再对每项写 intent、重验并按后序执行 `unlinkat`/`rmdir`。它不是 secure erase，也不覆盖链接、超限树或跨平台执行；Trash 失败绝不进入该路径。P3 的通用计划/执行仍是 library-only 模拟。
+> `rm --permanent` 能在三个系统上永久删除点名的文件和目录：先检查全部路径并列出大小，由普通用户在终端里输入 `DELETE` 确认，再对着同一个对象逐层删除，不跟随链接，也不跨盘。没有跳过确认的选项。回收站失败不会转成永久删除，永久删除也不是安全擦除。
 
 ## 现在能做什么
 
@@ -46,7 +46,7 @@ features:
 | macOS 目录扫描 | development-grade、read-only、handle-bound degraded |
 | Windows 目录扫描 | development-grade、read-only、handle-relative degraded |
 | CLI/TUI | 单一 `sweepx` 入口；不带子命令打开浏览、垃圾、大文件、重复文件四页的统一界面；子命令默认终端表格，`scan --tui` 先进入界面再渐进扫描；当前层行有界保留，递归大小由 30 s deadline 的 single-flight 后台任务聚合 |
-| Trash / Permanent | 单对象 Trash preview；Linux 另有 `/tmp` 隔离 preview 与有界文件/目录 Permanent preview；link/超限/跨平台 Permanent 不存在 |
+| 清理 | 默认移到系统回收站；`rm --permanent` 和界面里单独确认的直接删除不能恢复；Linux 另有 `/tmp` 隔离 |
 
 CLI 与 TUI 自动检测 `zh-CN` / `en-US`，也接受显式 `--locale` 覆盖。`scan` 的机器输出使用 JSON，`scan --format ndjson` 会在扫描前拒绝。扫描只把结果打印出来，不另存记录。
 发布基础设施会构建五个目标归档、checksum 与安装器，并发布本站到 GitHub Pages；v0.0.1 开发版本已发布，稳定版本尚未发布。
@@ -70,7 +70,7 @@ Git 查询只增强已有项目规则候选，不单独发现垃圾或授权删�
 
 ## 一句话结论
 
-SweepX 已经从纯设计进入**可运行的开发预览阶段**：扫描/TUI、单对象 Trash、Linux 陈旧临时对象隔离与有界文件/目录 Permanent preview 可体验；通用 `plan`、`approve`、`execute` 和更广的 Permanent 仍是未来工作。
+SweepX 已经从纯设计进入**可运行的开发预览阶段**：扫描、浏览和清理都能用；通用 `plan`、`approve`、`execute` 仍是未来工作。
 
 
 项目垃圾可以在 `junk --tui` 里选中，确认后移入回收站，确认页逐项列出大小。含 Git 已跟踪文件或嵌套仓库的目录不能选。当前尚无独占所有权和活动证明，`junk --trash` 仍不处理项目垃圾。名称、风险等级、格式和 Git ignore 都不能替代这些证明；通用 build-output 规则明确仅报告。

@@ -32,7 +32,17 @@ pub(crate) fn locale(arguments: impl IntoIterator<Item = OsString>) -> Locale {
 }
 
 /// Commands that no longer exist, and what does their job now.
-const REMOVED: [Text; 6] = [
+const REMOVED: [Text; 8] = [
+    text(
+        "trash",
+        "改用 sweepx rm，可以一次写几个路径",
+        "use sweepx rm, which takes several paths",
+    ),
+    text(
+        "delete",
+        "改用 sweepx rm --permanent",
+        "use sweepx rm --permanent",
+    ),
     text(
         "status",
         "扫描直接输出结果，不再保存记录",
@@ -142,7 +152,7 @@ type Translation = (
 );
 
 /// Commands that stay in the list, in Chinese. English is their derived documentation.
-const COMMANDS: [Translation; 4] = [
+const COMMANDS: [Translation; 3] = [
     (
         "scan",
         "输出目录大小、大文件或重复文件，适合脚本使用",
@@ -190,14 +200,15 @@ const COMMANDS: [Translation; 4] = [
         ],
     ),
     (
-        "trash",
-        "把一个文件或目录移到回收站，不会永久删除",
-        &[("path", "要移动的文件或目录（绝对路径）")],
-    ),
-    (
-        "delete",
-        "永久删除一个文件或目录，不能恢复，要在终端里确认",
-        &[("path", "要删除的文件或目录（绝对路径）")],
+        "rm",
+        "把文件或目录移到回收站，加 --permanent 才永久删除",
+        &[
+            (
+                "permanent",
+                "永久删除，不进回收站，不能恢复；会列出内容，要在终端里确认",
+            ),
+            ("paths", "文件或目录，可以写几个，也可以写相对路径"),
+        ],
     ),
 ];
 
