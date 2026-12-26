@@ -1,13 +1,15 @@
 //! Windows recycling uses the dedicated RecycleItem operation, never DeleteItem's fallback.
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::E_ABORT;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
     BHID_Transfer, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, FOLDERID_RecycleBinFolder, IShellItem,
     ITransferAdviseSink, ITransferAdviseSink_Impl, ITransferSource, KF_FLAG_DEFAULT,
-    SHCreateItemFromParsingName, SHGetKnownFolderItem,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, SIGDN_FILESYSPATH,
 };
 use windows::core::{HRESULT, PCWSTR, PWSTR};
 
@@ -124,7 +126,8 @@ impl Drop for Advice {
     }
 }
 
-pub(super) fn recycle(path: &Path) -> Result<(), trash::Error> {
+/// Returns the file system path of the item inside the Recycle Bin, if the Shell names one.
+pub(super) fn recycle(path: &Path) -> Result<Option<PathBuf>, trash::Error> {
     let mut spelling: Vec<u16> = path.as_os_str().encode_wide().collect();
     if !path.is_absolute() || spelling.contains(&0) {
         return Err(trash::Error::Unknown {
@@ -161,19 +164,26 @@ pub(super) fn recycle(path: &Path) -> Result<(), trash::Error> {
         }
         // Zero flags ask for no overwrite, decryption, cross-volume copy, or other expansion.
         // The returned non-null interface is the OS receipt, not merely source disappearance.
-        let _receipt = source.RecycleItem(&item, &bin, 0).map_err(|error| {
+        let receipt = source.RecycleItem(&item, &bin, 0).map_err(|error| {
             if error.code() == COPYENGINE_E_RECYCLE_SIZE_TOO_BIG {
                 trash::Error::Unknown { description: "Directory exceeds Recycle Bin capacity; source kept, permanent deletion refused".into() }
             } else { error.into() }
         })?;
+        // The move is done; a missing path only means that it cannot be emptied from here.
+        Ok(receipt
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()
+            .map(|spelling| {
+                let place = PathBuf::from(std::ffi::OsString::from_wide(spelling.as_wide()));
+                CoTaskMemFree(Some(spelling.as_ptr().cast()));
+                place
+            }))
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::ffi::OsStringExt;
 
     #[test]
     fn transfer_sink_refuses_overwrite_encryption_loss_and_failures() {
