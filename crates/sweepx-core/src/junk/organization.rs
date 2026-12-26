@@ -151,8 +151,12 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
             let name = source
                 .components()
                 .find_map(|part| match part.as_os_str().to_str()? {
-                    "Google Chrome" | "Chrome" => Some("Google Chrome"),
-                    "Microsoft Edge" | "Edge" => Some("Microsoft Edge"),
+                    // Preview channels keep their own data but are the same application.
+                    "Google Chrome" | "Chrome" | "Chrome Beta" | "Chrome Dev" => {
+                        Some("Google Chrome")
+                    }
+                    "Microsoft Edge" | "Edge" | "Edge Beta" | "Edge Dev" => Some("Microsoft Edge"),
+                    "Vivaldi" => Some("Vivaldi"),
                     "BraveSoftware" | "Brave-Browser" => Some("Brave"),
                     "Chromium" => Some("Chromium"),
                     "com.apple.Safari" => Some("Safari"),
