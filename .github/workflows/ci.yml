@@ -290,6 +290,10 @@ jobs:
           # remaining ignored probes are deliberately excluded: they panic rather than skip when
           # the volume handle is denied, and one is pinned to a drive letter that no runner has.
           cargo test --locked --target ${{ matrix.target }} --package sweepx-platform --features backend-windows -- --ignored --nocapture --test-threads=1 native_ntfs_probe the_change_token_notices_a_real_write a_journal_range_read_only_accepts_record_boundaries volume_access_masks_behave_the_same_at_both_privilege_levels
+      - name: Move throwaway tool caches to the Windows Recycle Bin
+        if: matrix.capability_os == 'windows'
+        shell: pwsh
+        run: cargo test --locked --target ${{ matrix.target }} --package sweepx-cli --test recycle_bin -- --ignored --nocapture --test-threads=1
       - name: Exercise macOS bulk directory enumeration
         if: matrix.capability_os == 'macos'
         run: >-

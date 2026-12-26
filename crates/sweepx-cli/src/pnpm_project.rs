@@ -129,10 +129,12 @@ fn activity(
     plan: &PnpmProjectPlan,
     cancel: &CancellationToken,
 ) -> Result<(), String> {
+    use sweepx_core::tools::scoped_activity::{check_scopes, check_store};
+    check_store(&config.root, cancel)?;
     // A copied/clone-imported project can use dependencies without holding store handles.
-    let mut paths = vec![config.root.as_path(), Path::new(&plan.project)];
+    let mut paths = vec![Path::new(&plan.project)];
     paths.extend(plan.directory_paths.iter().map(Path::new));
-    sweepx_core::tools::scoped_activity::check_scopes(&paths, cancel)
+    check_scopes(&paths, cancel)
 }
 fn execute(
     config: &Config,
@@ -168,14 +170,11 @@ fn execute(
         let outcome = (|| {
             if i % 64 == 0 || checked_at.elapsed().as_secs() >= 1 {
                 // Project-side paths are now absent; store activity remains relevant to CAS moves.
-                sweepx_core::tools::scoped_activity::check_scopes(
-                    &[config.root.as_path()],
-                    cancel,
-                )?;
+                sweepx_core::tools::scoped_activity::check_store(&config.root, cancel)?;
                 checked_at = std::time::Instant::now();
             }
             let current = sweepx_core::managed_cache::revalidate_project_content(file, cancel)?;
-            crate::trash_command::trash_observed_file(&current, None, None, cancel)
+            crate::trash_command::trash_store_file(&current, cancel)
         })();
         record(results, &file.display_path, "store_content", &outcome);
         outcome?;
