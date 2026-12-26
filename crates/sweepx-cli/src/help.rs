@@ -31,6 +31,49 @@ pub(crate) fn locale(arguments: impl IntoIterator<Item = OsString>) -> Locale {
     detect_locale(explicit).locale()
 }
 
+/// Commands that no longer exist, and what does their job now.
+const REMOVED: [Text; 6] = [
+    text(
+        "status",
+        "扫描直接输出结果，不再保存记录",
+        "a scan prints its result and keeps no record",
+    ),
+    text(
+        "cancel",
+        "要停止扫描，在界面里按 c，或者按 Ctrl+C",
+        "to stop a scan press c on the screen, or Ctrl+C",
+    ),
+    text(
+        "explain",
+        "sweepx junk 会写明每一项为什么能清理",
+        "sweepx junk says why each item can be cleaned",
+    ),
+    text(
+        "cleaner",
+        "垃圾位置用 sweepx junk 查看",
+        "sweepx junk lists the known places",
+    ),
+    text(
+        "cache",
+        "它检查的那份缓存已经不用了",
+        "the cache it checked is no longer kept",
+    ),
+    text(
+        "capabilities",
+        "能做什么见 sweepx --help",
+        "sweepx --help lists what it can do",
+    ),
+];
+
+/// Says what replaced a command that older scripts may still call.
+pub(crate) fn removed_command(word: &str, locale: Locale) -> Option<String> {
+    let entry = REMOVED.iter().find(|entry| entry.id == word)?;
+    Some(match locale {
+        Locale::ZhCn => format!("命令 {word} 已经去掉了：{}", entry.zh),
+        Locale::EnUs => format!("The command {word} was removed: {}", entry.en),
+    })
+}
+
 struct Text {
     id: &'static str,
     zh: &'static str,
@@ -75,8 +118,8 @@ const GENERAL: [Text; 11] = [
     ),
     text(
         "state_dir",
-        "保存扫描记录的目录（绝对路径）",
-        "Folder for scan records (absolute path)",
+        "保存 SweepX 自己记录的目录（绝对路径）",
+        "Folder for SweepX's own records (absolute path)",
     ),
     text(
         "elevate",
@@ -119,7 +162,6 @@ const COMMANDS: [Translation; 4] = [
             ),
             ("min_file_bytes", "大文件的最小字节数，默认 100 MiB"),
             ("top_files", "最多列出多少个大文件"),
-            ("no_state", "不保存扫描记录"),
             ("roots", "要扫描的目录，不写就是整个系统盘"),
         ],
     ),

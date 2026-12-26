@@ -12,7 +12,7 @@ pub use scope::{
 };
 pub(super) use scope::{CargoOutputSession, ScopeBudget};
 
-pub use crate::cargo_cleaner_evidence::{CargoManifestDeclarationKind, CargoManifestDeclarations};
+pub use crate::cargo_manifest::{CargoManifestDeclarationKind, CargoManifestDeclarations};
 use serde::Serialize;
 use sweepx_catalog::junk::ProjectContextProfile;
 
@@ -87,7 +87,7 @@ impl ProjectContextEvidence {
 /// decoder. Pure parsing does not establish native provenance or validate full Cargo semantics.
 pub fn inspect_cargo_manifest_context(bytes: &[u8]) -> ProjectContextEvidence {
     let profile = ProjectContextProfile::CargoManifest;
-    match crate::cargo_cleaner_evidence::inspect_cargo_manifest_declarations(bytes) {
+    match crate::cargo_manifest::inspect_cargo_manifest_declarations(bytes) {
         Ok(declarations) => ProjectContextEvidence {
             profile,
             status: ProjectContextStatus::Observed,
@@ -200,7 +200,7 @@ pub enum CargoConfigConsistency {
 /// Accepts bounded, nonempty host path spellings, including absolute and parent-relative values;
 /// these reporting facts do not enter the cleaner's narrower execution-path contract.
 pub fn inspect_cargo_target_dir_declaration(bytes: &[u8]) -> CargoTargetDirDeclaration {
-    match crate::cargo_cleaner_evidence::inspect_cargo_target_dir_value(bytes) {
+    match crate::cargo_manifest::inspect_cargo_target_dir_value(bytes) {
         Ok(Some(value)) if value.len() > 4096 => {
             CargoTargetDirDeclaration::unknown("resource_limit")
         }

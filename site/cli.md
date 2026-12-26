@@ -4,20 +4,33 @@ title: CLI 与安全清理预览
 
 # CLI 与安全清理预览
 
-当前 `sweepx` 是唯一的可执行入口。它提供 `scan`、`junk`、`explain`、`status`、`cancel`、`cache`、`cleaner`、`trash`、Linux `delete` 和 `capabilities`；`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。不带子命令直接运行 `sweepx`，会打开包含浏览和各类清理的[统一界面](#统一界面)。
+`sweepx` 是唯一的可执行入口。不带子命令直接运行，会打开包含浏览和各类清理的[统一界面](#统一界面)；命令行里常用的是 `scan`、`junk`、`trash` 和 Linux 的 `delete`。`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。
 
-`sweepx --help` 只列常用的 `scan`、`junk`、`trash`、`delete`。`explain`、`status`、`cancel`、`cleaner`、`cache`、`npx-cache`、`pnpm-store`、`osdk-cache`、`browser-model`、`browser-extension`、`site-storage` 和 `capabilities` 不在列表里，但照常可用，`sweepx 命令 --help` 查看各自的参数。帮助跟随界面语言。
+`sweepx --help` 只列常用的 `scan`、`junk`、`trash`、`delete`。`npx-cache`、`pnpm-store`、`osdk-cache`、`browser-model`、`browser-extension` 和 `site-storage` 不在列表里，但照常可用，`sweepx 命令 --help` 查看各自的参数。帮助跟随界面语言。
+
+早期版本的几个诊断命令已经去掉，运行时会提示用什么代替：
+
+| 去掉的命令 | 现在怎么做 |
+|---|---|
+| `status` | `scan` 直接打印结果，不再另存记录 |
+| `cancel` | 界面里按 `c`，命令行里按 Ctrl+C |
+| `explain` | `sweepx junk` 会写明每一项为什么算垃圾 |
+| `cleaner` | `sweepx junk` |
+| `cache` | 不需要了，它检查的那份缓存已经去掉 |
+| `capabilities` | `sweepx --help` |
+
+`scan --no-state` 仍然接受，但不再有作用。
 
 > [!CAUTION]
 > `trash` 仍是默认的可恢复动作，失败不会 fallback。Linux `delete` 是独立的有界文件/目录 R4 Permanent preview：要求解析后的绝对路径、前台终端完整摘要挑战、封闭 manifest、逐项 durable intent/outcome 与提交前身份重验。link、超限/跨平台 Permanent，以及通用 `plan`、`approve`、`execute` 仍未实现。
 
-## 构建与查看能力
+## 构建与全局参数
 
 在仓库根目录运行：
 
 ```bash
 cargo build -p sweepx-cli
-cargo run -p sweepx-cli -- --locale zh-CN capabilities
+cargo run -p sweepx-cli -- --help
 ```
 
 全局参数：
@@ -28,9 +41,8 @@ cargo run -p sweepx-cli -- --locale zh-CN capabilities
 | `--locale zh-CN|en-US` | 覆盖自动检测的语言 |
 | `--unit auto|b|kib|mib|gib|tib` | human/TUI 大小单位；`kb/mb/gb/tb` 可作别名 |
 | `--sort size|path` | human/TUI 排序；默认大小降序 |
-| `--state-dir ABSOLUTE_DIR` | Linux 上指定 SQLite journal 目录，macOS 上指定 legacy snapshot 目录；Windows 使用 `%LOCALAPPDATA%\sweepx\state` 作为默认目录；状态目录必须仅当前用户可访问，否则失败关闭 |
+| `--state-dir ABSOLUTE_DIR` | 指定存放索引和清理记录的目录；Windows 默认是 `%LOCALAPPDATA%\sweepx\state`。该目录必须仅当前用户可访问，否则拒绝使用。`scan` 不写这个目录 |
 | `--elevate` | 仅 Windows 有实际效果，默认关闭。若当前进程未提权，则在做任何其他事情之前请求一次 UAC 同意并以提权身份重新启动自身；父进程随后原样返回子进程的 exit code，**并把子进程的标准输出原样转发到自己的标准输出**，因此管道与重定向的行为与不提权时一致。提权进程无法继承父进程的控制台（`runas` 会新建一个、随子进程退出而关闭），所以子进程会先把输出写入父进程在自己私有临时目录中生成的文件，再由父进程回读转发；该文件路径只由父进程生成，任何从外部传入的同名参数都会被剥离。已提权时不会重复启动；用户取消或平台不支持时继续以当前权限运行，不改变扫描结果。该参数不会转发给被重新启动的子进程，因此不可能二次提权 |
-| `scan --no-state` | 跳过 Linux journal 或 macOS legacy snapshot 写入（文件很多时记录放不下，扫描照常给出结果，并用 `state.scan_record_too_large` 提示没有保存记录）；适合不需要后续 status/operation state 或 state filesystem 不支持 journal 的只读扫描；不能与 `--state-dir` 同时使用 |
 
 语言解析会依次考虑显式 override、locale 环境与系统 locale，无法识别时回退到 `en-US`。机器字段和值不翻译。
 
@@ -42,7 +54,7 @@ cargo run -p sweepx-cli -- --locale zh-CN capabilities
 
 macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析统一把经过核验的系统卷与数据卷组成同一目录树，报告和 TUI 共用卷准入规则，保留 `/Users`、`/Applications`、`/Library` 等入口。相同目录还可能出现在 `/System/Volumes/Data` 下；读取系统 firmlink 映射，并重新准入两端、核验原生对象/文件系统/挂载身份，才能将重复入口标为“已从其他路径统计”，总量和分析只计一次。普通 TUI 中的重复入口仍可进入查看。无读取权限、消失或未纳入的其他卷保留原因，未知大小显示 `—`，祖先总量保留有遗漏的状态。其他卷仍需独立根准入；内容读取和回收继续沿捕获的原生身份链重验。普通大小浏览逐批累计深层文件长度，保留单批、保留行与句柄额度，以及协作式取消，不再用累计工作量上限截断普通大小扫描；垃圾分析仍受累计工作与保留预算限制；大文件榜单和重复内容分析保留单批、活动状态、句柄与详情预算。详见[卷准入与去重设计](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/scanner-and-cache.md)。
 
-普通 TUI 的深层文件复用已有系统当前长度接口：macOS 批量目录属性、Linux handle-relative statx、Windows 当前目录枚举记录。目录与可操作的直接子项仍完整检查原生身份；不合格的文件回到完整检查。持久预览缓存仍是历史预览，空变更通知不能证明整树未变化；本次加速来自系统当前批量事实，不宣称跨扫描整树缓存命中。JSON 字段和证据状态保持原合同。
+普通 TUI 的深层文件复用已有系统当前长度接口：macOS 批量目录属性、Linux handle-relative statx、Windows 当前目录枚举记录。目录与可操作的直接子项仍完整检查原生身份；不合格的文件回到完整检查。本次加速来自系统当前批量事实，不宣称跨扫描整树缓存命中。JSON 字段和证据状态保持原合同。
 
 普通 `scan` 的 human 摘要直接从扫描事实筛选前 40 行；JSON 为紧凑单文档，逐行写出全部已保留事实，字段、原生路径编码和证据状态保持稳定。这仍是扫描结束后的导出，不是实时事件流，也不限制总导出字节。stdout 写入或 flush 失败返回 8；中断的 JSON 不能作为完整结果使用，已完成扫描的持久状态不因此回滚。
 
@@ -92,8 +104,8 @@ Windows 的 NTFS 盘和 macOS 上，浏览页会记住整盘的目录大小。�
 ## 独立大文件榜单
 
 ```bash
-sweepx scan --no-state --large-files --min-file-bytes 104857600 --top-files 100 /absolute/root
-sweepx --format json scan --no-state --large-files --min-file-bytes 0 --top-files 20 /absolute/root
+sweepx scan --large-files --min-file-bytes 104857600 --top-files 100 /absolute/root
+sweepx --format json scan --large-files --min-file-bytes 0 --top-files 20 /absolute/root
 ```
 
 `--large-files` 在现有元数据遍历中独立收集普通文件，默认包含文件大小至少 100 MiB 的文件，保留整个调用所有根中最大的 100 个路径。`--min-file-bytes` 接收包含等于的非负整数文件字节阈值，`--top-files` 范围为 1..=10000，两者都要求 `--large-files`；加上 `--tui` 可动态查看榜单。榜单始终按文件大小降序，等大文件按本次原生观察顺序取舍，不保证不同卷或扫描之间的 tie 顺序。
@@ -107,8 +119,8 @@ human 显示独立的大小/占用空间表，最多 40 行；JSON 新增 `data.
 ## 显式重复内容分析
 
 ```bash
-sweepx scan --no-state --duplicates --min-duplicate-bytes 1048576 /absolute/root
-sweepx --format json scan --no-state --duplicates --duplicate-read-bytes 1073741824 /absolute/root
+sweepx scan --duplicates --min-duplicate-bytes 1048576 /absolute/root
+sweepx --format json scan --duplicates --duplicate-read-bytes 1073741824 /absolute/root
 ```
 
 `--duplicates` 在普通元数据遍历之后显式读取内容，默认包含文件大小至少 1 MiB 的普通文件。`--min-duplicate-bytes` 是包含等于的非负整数阈值；设为 0 才比较空文件。先按大小分组，排除同一原生对象的硬链接别名及重叠根观察，再比较最多各 4 KiB 的头尾采样。只有完整 SHA-256 相同、最终原生身份/大小/变化指纹复验成功的至少两个不同对象才进入组；采样相同不是重复证明。
@@ -122,8 +134,8 @@ JSON 在 `data.duplicates` 输出 `options`、`groups`、`observedFiles`、`reta
 ## 大文件与重复内容的实时界面
 
 ```bash
-sweepx scan --no-state --tui --large-files --min-file-bytes 104857600 /absolute/root
-sweepx scan --no-state --tui --duplicates --min-duplicate-bytes 1048576 /absolute/root
+sweepx scan --tui --large-files --min-file-bytes 104857600 /absolute/root
+sweepx scan --tui --duplicates --min-duplicate-bytes 1048576 /absolute/root
 ```
 
 两种视图都要求 human 输出及终端 stdin/stdout，元数据和内容工作在可取消的后台线程执行。大文件中途榜单只保留最新快照，最终榜单和重复组可靠交付。重复分析按大小分组，优先完成已开始的组，再读取后续大小组，因此内容读取期间即可出现已核验组；不复用旧内容 hash，也不自动将文件判成垃圾。
@@ -154,11 +166,6 @@ sweepx scan --no-state --tui --duplicates --min-duplicate-bytes 1048576 /absolut
 
 分析视图最多保留 16384 行及 64 MiB 准入估算，与收集器/界面模型预算分别计算。可靠通道一个槽加生产者一份有界载荷，中途榜单和进度各一个可替换槽。回收与 junk/隔离共用进程级 mutation worker 配额，关闭取消待执行工作，不在界面 join 阻塞内核调用。系统 Trash 成功、真实云 provider 和目标宿主仍需运行验证，已有最终 pathname 检查到 Trash 调用之间的竞态仍在。
 
-普通 `scan` 的稀疏预览压缩保留原 top-K、必留边界及 Others 汇总规则，省去额度不足时反复复制和序列化全部行的开销。保存时直接写紧凑 JSON，沿用原校验摘要；实际 generation 编码最多 65 MiB，超额拒绝更新当前指针并报告缓存资源缺口，扫描事实仍保留。旧格式仍可解析，这一改造不提供删除权限。
-
-普通预览与垃圾历史缓存现在共用原生目录句柄，读取、发布、损坏数据隔离和只读诊断不再逐次从显示路径打开文件。加载前限制 current 指针为 64 KiB、generation 为 65 MiB，超大输入不读取内容、不复制到隔离区，并报告缓存资源缺口；当前扫描结果仍保留。Unix 检查 owner、私有权限、普通文件与单硬链接，Windows 使用相对句柄、显式私有 DACL 和 reparse/offline/recall 拒绝。旧 JSON/checksum 兼容，原生缓存 backend 对权限不合格的对象直接拒绝；core state 入口的旧权限整备仍需独立审计。此改造没有删除权限，也未闭合完整预览 freshness、provider 宿主行为或整体内存预算。
-
-普通预览首次投影另有 192 MiB 的辅助存储预留及一百万行/聚合上限，在复制行和建立索引前检查；超额报告 `cache.preview.resource_limit`，跳过缓存更新，保留当前扫描和上一代缓存。目录缺少聚合时保留未知计数，Windows 边界名称保留原生 UTF-16。该预留不是进程内存上限；写入前现按同一解码准入逐片核算整代 256 MiB 的预留，避免发布下次加载会被预算拒绝的缓存；单片编码最多 1 MiB、单片解码预留最多 8 MiB，超额保留旧代次和当前扫描。该检查复用一个缓冲并及时释放临时行，没有整代副本；状态目录/provider 审计仍需继续。
 
 ## 安装
 
@@ -173,7 +180,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 ```
 
-目前有发布基础设施不代表已经发布稳定版本；安装前应核对 GitHub Release 和 `sweepx capabilities`。
+目前有发布基础设施不代表已经发布稳定版本；安装前应核对 GitHub Release。
 
 普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；GitHub Pages 在 `main` 更新时独立部署。只有 HEAD commit message 含字面量 `[publish]` 时，二进制与 crates.io 发布任务才运行。GitHub Release 和 Pages 不需要额外 token；crates.io 通过 Trusted Publishing 发布，任务在受保护的 `crates-io` environment 中运行。
 
@@ -181,8 +188,6 @@ irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 
 ```bash
 cargo run -p sweepx-cli -- scan /absolute/path/to/root
-# 不需要后续 operation state 时显式跳过写入
-cargo run -p sweepx-cli -- scan --no-state /absolute/path/to/root
 ```
 
 - 不传根路径时扫描当前平台文件系统根；也可以传入相对路径、`~` 或一个或多个绝对根。
@@ -191,8 +196,6 @@ cargo run -p sweepx-cli -- scan --no-state /absolute/path/to/root
 - 当前 Linux capability 是 `degraded`，不是发布资格。
 - macOS backend 现为 handle-bound degraded scanner，并通过统一的 `scan` / `scan --tui` 路径接入；这不等于发布资格。
 - Windows backend 现提供 handle-relative 的 degraded 只读扫描，并通过 `scan` / `scan --tui` 接入；这不等于发布资格。
-- Linux 可显式选择 SQLite journal 目录；macOS 可选择 legacy snapshot 目录；Windows 可选择 durable state 目录，该目录必须仅当前用户可访问。
-- `scan --format ndjson` 当前在扫描前返回 unsupported；Linux 已有 bounded SQLite journal、单事务完整流/terminal persistence 与 journal-first status，并支持 degraded 的 `sweepx --format ndjson status --operation-id ID --watch [--after SXCUR1]` completed replay：先做一次同 snapshot 全量校验，再对已完成且已持久化的 stream 按每页最多 1024 条事件续读；unknown 但语法有效的 cursor 返回 `stream.reset_required`，malformed cursor/usage 返回 usage error。由于事件仍在 scan 后批量构造，该 replay 不是 live stream，不等待新事件，不创建后台 operation，也不支持 cancel，因此 `scan --format ndjson` 继续 disabled。
 
 只有脚本和系统集成才需要显式机器输出：
 
@@ -206,86 +209,7 @@ Dart 与 SvelteKit 候选使用有界原生内容观察，JSON 的 `projectForma
 
 系统扫描中的 npm 安装发现共享 4,096 次文件系统观察、64 个安装、4 MiB 累计准入估算、单路径/环境值 64 KiB，以及独立的 npm 查询预算和共享取消。相同缓存路径只观察一次直接子项修改时间；这不是精确最后使用时间，截断不返回部分最大值。JSON 的 `npmDiscovery.complete` 与 `incompleteReason` 跨语言稳定；工具查询或安装清单缺口只保留补充警告，拒绝为旧缓存签发完整发现上下文，但不改变已完成文件扫描的状态或阻断已识别缓存的清理；真实文件读取和布局缺口仍为 partial、退出码 4；显式项目根未请求发现时，该对象为 `null`。边界在同步原生调用之间检查，不能强制中断阻塞内核操作。
 
-## 状态快照与取消
-
-Linux、macOS 或 Windows 上从 scan 输出取得 `operationId` 后，可以查询对应的 terminal snapshot：
-
-```bash
-cargo run -p sweepx-cli -- \
-  --format json \
-  --state-dir /absolute/path/to/sweepx-state \
-  status --operation-id <OPERATION_ID>
-
-cargo run -p sweepx-cli -- \
-  --format ndjson \
-  --state-dir /absolute/path/to/sweepx-state \
-  status --operation-id <OPERATION_ID> --watch [--after SXCUR1_CURSOR]
-
-cargo run -p sweepx-cli -- \
-  --format json \
-  --state-dir /absolute/path/to/sweepx-state \
-  cancel --operation-id <OPERATION_ID>
-```
-
-`status` 在 Linux 上 journal-first 读取已持久化 terminal state，并支持 degraded 的 `sweepx --format ndjson status --operation-id <OPERATION_ID> --watch [--after SXCUR1]` completed replay：它只覆盖已完成且已持久化的 stream，先做一次同 snapshot 全量校验，然后按每页最多 1024 条事件续读；unknown 但语法有效的 cursor 返回 `stream.reset_required`，malformed cursor/usage 返回 usage error。它不等待新事件，不创建后台 operation，也不支持 cancel，因此不是 live progress。macOS 使用 legacy snapshot，仍无 replay/watch。Windows 默认 `state_dir=%LOCALAPPDATA%\sweepx\state` 并在该目录写入 durable snapshot；若状态目录可被其他用户访问则失败关闭。当前没有 live in-process registry，结果会显示 `canCancel: false`，`cancel` capability 为 `disabled`。cancel 命令存在是为了明确区分 `not_found`、`already_terminal` 或 `unsupported`，而不是伪装已经能中断同步扫描。
-
-`status` 和 `cancel` 只打开现有状态：缺少根或 `operations/` 时返回未找到，不创建目录，也不修补现有权限。legacy snapshot 的原生读写保留目录句柄，拒绝链接、多硬链接、非普通或非私有文件；macOS 读取与写入准备共用禁止物化策略，Linux 相对操作保留 mount 身份，Windows 保留 DACL/卷边界检查。每份快照限 8 MiB 编码，解码前另限 65,536 次 JSON 值/键访问尝试；超过上限返回错误，写入拒绝保留旧快照。该额度不是进程 RSS 或全部状态文件的磁盘配额。Linux journal 的目录、锁与数据库共用保留句柄和 mount 证据；缺失查询不创建文件，不修补已有公共权限。私有 SQLite VFS 直接读写准入的数据库句柄，WAL/rollback 文件沿保留父目录获取并重验，连接绑定检查实际 C 文件对象；默认 VFS 不变。Linux OFD 锁避免关闭其他数据库 FD 释放本连接锁；大小与身份重查只读相对元数据。每 journal 的 32 MiB 编码长度额度包含 DB、WAL、rollback 和遗留 SHM；最多 64 个活动 VFS 上下文，包括日志关闭后仍被残留文件对象保留的上下文。它不是全部状态磁盘或进程 RSS 上限。原生 Linux/OFD 验收、最终相对 unlink 竞态、未显式绑定状态根的 audit/其他写入的共同额度、真实 provider 与目标宿主验收仍待完成。写入请求原生文件刷新（Unix 另刷新保留父目录），不据此承诺断电恢复；提交后刷新失败返回错误，但不会删除已发布的新文件。
-
-CLI/Core 的普通预览、垃圾历史及显式 state-root 的兼容 macOS 文件索引写入与 operation snapshot、Linux journal 共用状态根非阻塞锁；默认垃圾入口不写文件索引：合作写入的文件长度合计限 512 MiB，目录与文件名合计限 4,090 项，计入未知普通文件及新旧文件/临时文件共存。缓存写入保留其中 32 MiB 和 8 个条目供终态记录使用；这些是准入余量，不是预分配或物理空间保证。只遍历已知存储形状；未知目录、链接、非私有文件或不确定原生证据拒绝新写入，不改权限、不删除 operation/audit/recovery 记录。缓存拒绝仍返回当前扫描事实；终态持久化拒绝明确报错并保留旧记录。独立 library cache API 仍沿用组件额度，需显式 state-root API 才参与共同计费；旧 component-only audit API、未来 spill/其他写入及非合作式写入尚未全部接入，因此全局资源审计仍未完成。它不是 RSS 上限、硬 I/O 期限或断电恢复保证。
-
-原生扫描主路径与存储 I/O 现在共用 256 个句柄名额，其中存储 Directory/LockGuard 对象还受 128 个 owner 名额限制。打开、复制或创建前申请，实际句柄关闭后才返还；共享对象的引用不重复计费。扫描根/子目录、Linux 独立枚举 stream、文件身份检查及有界内容读取，与存储目录、控制锁、相对数据/临时文件、目录枚举和保留 SQLite 数据/WAL/索引文件均参与；SQLite 外部连接在存储对象退休后仍持有文件时，额度保持至实际关闭。Unix 存储导出的文件是携带额度的 `NativeFile`，其 `try_clone` 也先申请名额。额度耗尽时，扫描保持明确资源不足，不能将拒绝视为对象不存在或发布完整结果；普通预览跳过缓存，快照和审计在原生入口报告 `native_io_handles` 或 `native_authority_handles` 并保留旧记录，SQLite 回调中的打开失败仍按数据库 I/O 错误返回。祖先临时捕获也占名额，低余量可能拒绝打开，终态持久化没有句柄预留保证。借用 File/原生句柄后自行复制、尚未准入的外部文件、其他发现/NTFS/Trash 原生 helper 及 Windows 安全 token 查询仍不在此额度内；它不是全进程句柄/RSS 上限。原生 Linux/Windows 验收仍待完成。
-
-显式 `AuditStore::open_in_state_dir` 现把固定 `audit/` 或 `permanent-delete-audit/` 接入上述共享额度，Linux `delete` 已采用该入口。创建前预留剩余 81 MiB SQL 增长及缺失名称；额度不足不创建审计子目录，但可能已创建零长度控制锁。短 SQL 和整个执行/恢复声明持有状态锁，直至数据库关闭和策略恢复；后续 SQL 复查控制锁身份及进程归属，竞争缓存写入直接拒绝。计划以借用的数据结构流式编码，最多 8 MiB，通过原生独占 rename 发布，已有或竞争创建的计划不被覆盖；提交前编码/恢复拒绝清理本次临时文件，提交后刷新失败则保留新记录。旧 `AuditStore::open` 仍只有组件额度，不能推断父状态根。全局句柄准入、其他写入/保留政策、RSS 和原生目标宿主验收继续开放。
-
-Linux/macOS AuditStore 现使用共同的保留 SQLite VFS。实际打开的数据库 FD 在 SQL 开始前核对身份，连接另检查真实 C 文件对象；DB/WAL/rollback/SHM 沿保留目录操作，写入、truncate 和索引扩展在回调中受额度限制。DB 限 64 MiB、WAL 限 16 MiB、索引限 1 MiB，四类文件总长限 81 MiB；保留 NORMAL WAL、旧 wire/schema 和并发读者视图。macOS 禁止物化策略覆盖完整同步 SQL、映射访问和关闭区间，成功恢复后才返回结果或发布 live claim；消费执行也在关闭完成后释放排他锁。拒绝不整备权限或淘汰审计记录，Windows audit 仍不支持。
-
-保留 SQLite VFS 统一在现有 audit crate 内，Linux journal 复用其 EXCLUSIVE 模式，原有数据库布局及 32 MiB 额度不变。AuditStore 使用 NORMAL WAL；64 个活动上下文由组件共同准入，每个共享索引映射最多 1 MiB，数据库页面不映射。macOS 已验证实际审计写入拒绝、目录/数据库替换拒绝、完整禁止物化区间、锁保持及崩溃恢复；并发读写和默认 SQLite 兼容由共同驱动测试覆盖，后者仅限独立进程。同进程默认 POSIX 客户端混用、Linux 原生运行、真实 provider、最终非合作式 unlink 替换、旧 component-only audit API 的共同额度及全局 owner 句柄/资源验收仍开放。
-
-## Preview cache 只读诊断
-
-```bash
-cargo run -p sweepx-cli -- \
-  --format json \
-  --state-dir /absolute/path/to/sweepx-state \
-  cache status
-```
-
-- Linux、macOS 与 Windows 均支持 `cache status`。
-- 只支持 `human` 与 `json`；`--format ndjson` 在创建或读取任何 state/cache 目录之前以 usage error 失败。
-- 若默认或显式 state/cache 缺失，结果返回 `disposition=absent`、exit 0，且不会创建 `state_dir`、`preview-cache/`、`current.json` 或其他缓存目录。
-- 检查范围严格限制为 `preview-cache/current.json`、pointer 指向的 current generation 文件，以及平铺的 `generations/` 与 `quarantine/` 目录。
-- 输出 kind 是 `cache.status.result`，并报告 `exists`、`currentGeneration`、`generationCount`、`quarantineCount`、`approxBytes`、`approxBytesComplete`、`storedSchema`、`currentHealth`、`schemaHealth` 以及 typed `warnings[]` / `errors[]`。
-- 该命令不会触发 scan、repair、quarantine、rebuild，也不会暴露缓存条目、display path、预览内容或 live filesystem 事实。
-- `available` 只表示受限缓存结构与校验可读；任意 warning、error 或 quarantine presence 都会把结果降为 `degraded`，并返回 exit 4。
-- generation 解析另有 256 MiB 的存储预留预算，限制复制字符串、集合容量与内部枚举缓冲；它不是整个进程的内存上限。超额报告 `current_generation_parse_limit` 和十进制字符串 `reservationCapBytes`，不修改或隔离缓存文件。普通扫描报告缓存资源缺口并继续当前观察。
-
-## 从 scan JSON 解释
-
-```bash
-cargo run -p sweepx-cli -- \
-  --format json \
-  explain \
-  --scan-json /absolute/path/to/scan.json \
-  --candidate-id <OPTIONAL_CANDIDATE_ID> \
-  --max-input-bytes 8388608
-```
-
-输入必须是绝对路径、符合 `scan.result` 合同，并受 byte limit 限制。导入时 Core 会：
-
-1. 将 provenance 改为 stale preview；
-2. 将 coverage 标记为 incomplete/not revalidated；
-3. 生成 explanation，但把 candidate 强制为 non-executable/report-only。
-
-因此输出可用于理解，不可用于计划或执行。
-
-## Cleaner 元数据
-
-```bash
-cargo run -p sweepx-cli -- --format json cleaner list
-cargo run -p sweepx-cli -- --format json cleaner show org.sweepx.cargo-target
-```
-
-`list` 展示 package 与兼容性。`show` 只有在 Core 版本范围匹配时才展示完整 manifest/rules；不兼容时使用专门的兼容性错误退出。两者都不执行规则指向的文件动作。详见 [Cleaner 概念](/cleaners)。
+## 垃圾识别
 
 统一垃圾识别入口已经可用：
 
@@ -527,25 +451,6 @@ Windows 上存在一条基于 NTFS 原生元数据的加速扫描路径。每个
 本机 2026-09-02 实测，对象为 `E:\Projects\sweepx`（14.5 GB、36,531 个对象）：预览耗时 **1.06 s**，而完整权威扫描耗时 **133 s**，即拿到首个答案约快 **126 倍**。权威扫描本身并没有变快——预览是附加的，其整卷读取是约一秒的固定成本，只有在大目录上才划算。
 
 预览输出会与普通目录遍历做交叉验证（两者访问文件系统的代码路径完全不同），要求路径集合与字节总和逐一相等。
-
-### 跨运行的历史预览
-
-普通 `scan` 加载的 generation 始终报告 `loadStatus: "stale_preview"`。它提供历史记录计数，当前文件事实仍来自本次原生遍历；历史预览不提供删除权限。此前的 `verified_preview` 升级已撤回。
-
-macOS 普通预览与垃圾历史缓存现在复用平台的线程级禁止 dataless 物化策略，覆盖目录打开、枚举、计费、读取与发布准备。未知/拒绝的策略调用不回退无保护读取，已知 dataless 文件直接拒绝；读取成功还需恢复原策略，恢复失败丢弃结果。发布先完成受保护编码和策略恢复，再提交相对名称替换，恢复失败保留旧指针。整文件限额读取也接入同一保护。原生线程策略已有本机验证，真实云 provider、Linux journal VFS/OFD 运行资格、全局状态保留额度及原生 Linux bind mount 验收仍待审计。
-
-Linux 缓存目录现在保留本次打开句柄的挂载身份；子目录、锁、读取文件、计费和发布临时文件必须与该目录同挂载、同设备。设备号与 inode 相同的 bind mount 也不能代替这一证据。缺少所需原生字段、身份不匹配或拒绝时跳过缓存，当前扫描继续；不跟随链接，不把未知证据算零。显式缓存根可以位于独立挂载盘，根内对象不能跨挂载。发布前再次核对临时文件的名称绑定；检查到 rename/unlink 的最终竞态仍开放。Linux 原生及私有命名空间 bind mount 测试仍待目标宿主运行。
-
-普通预览保存会保留最多四个 generation，并保护当前代次。计费只查看缓存根、`generations/` 与 `quarantine/` 三个平坦目录，总计最多 4,090 个非点条目；512 MiB 编码长度额度包含未知普通文件、隔离记录及本次发布临时文件。未知文件和隔离记录不参与淘汰，未知目录或计费失败会跳过缓存更新，当前扫描继续。计费、发布和非当前代次淘汰使用同一保留句柄及非阻塞锁；已有权限不被修补，已有 generation ID 不被覆盖。准备时可能先淘汰非当前缓存，后续投影失败也保持当前指针。该额度不是物理分配或整个进程/状态目录上限；原生 provider、目标宿主与不遵守锁的替换竞态仍需独立验证。
-
-[NTFS 日志会合并未关闭文件的重复同类变化](https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-records)。因此日志位置未变不能证明文件事实未变，即使游标在遍历前捕获并覆盖全部卷，也不足以建立这个证明。普通预览不再额外探测卷日志，也不要求为加载历史缓存提权。
-
-| Warning | 含义 |
-|---|---|
-| `cache.preview.unverified.no_evidence` | generation 没有有效性 token，保持历史状态；新写入的 generation 使用空列表。 |
-| `cache.preview.unverified.legacy_unbound` | 旧 generation 带有日志提示，但没有完整扫描范围、原生卷身份和捕获顺序证明；保持历史状态，不解析 token 或探测卷。 |
-
-旧 `validity` 字段和校验摘要仍兼容，旧 token 可以保留和读取。校验摘要证明存储内容一致，不能证明它仍对应当前文件系统。此变化不影响独立的 NTFS 批量预览及其 `authoritative: false` 合同。
 
 ## 当前不存在的命令
 

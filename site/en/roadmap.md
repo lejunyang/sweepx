@@ -4,6 +4,8 @@ title: Roadmap
 
 # Roadmap
 
+> 2026-12-26: the diagnostic commands `cleaner`, `explain`, `status`, `cancel`, `cache` and `capabilities`, and the scan records they read (SQLite journal, operation snapshots, preview cache), were removed; `scan` only prints its result. Where this document describes them it records the design or the history, not current behavior. Current commands: [CLI](/en/cli).
+
 The roadmap defines capability and evidence gates, not dates. Code may land before a phase is complete because cross-platform, benchmark, fault-injection, or safety evidence is still missing.
 
 > [!CAUTION]

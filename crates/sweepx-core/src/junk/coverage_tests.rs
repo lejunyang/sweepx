@@ -69,17 +69,10 @@ fn scan(
     evidence: &PlatformJunkEvidence,
 ) -> Vec<JunkCandidate> {
     let project = JunkService::built_in().unwrap();
-    let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-        sweepx_i18n::Locale::EnUs,
-        sweepx_i18n::LocaleSource::Explicit,
-    ));
-    let result = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-        &context,
+    let result = crate::scan_junk(
         &crate::ScanRequest {
             roots: vec![root.to_path_buf()],
-            state_dir: None,
         },
-        None,
         &project.with_platform(rules, evidence),
         None,
     )

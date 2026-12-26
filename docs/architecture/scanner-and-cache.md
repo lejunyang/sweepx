@@ -1,5 +1,7 @@
 # SweepX 扫描、实时聚合与增量缓存架构
 
+> 2026-12-26：诊断命令 `cleaner`、`explain`、`status`、`cancel`、`cache`、`capabilities` 和它们读取的扫描记录（SQLite journal、operation snapshot、preview cache）已经去掉，`scan` 只打印结果。本文写到它们的地方是当时的设计或历史记录，不是现在的行为；现在的命令见 [site/cli.md](../../site/cli.md)。
+
 状态：v1 架构设计。研究与设计截点：2026-08-26。除非另有注明，本文引用的所有网络来源均于 **2026-08-26** 访问。
 
 本文定义 Windows、macOS、Linux 上的只读扫描核心、实时聚合、增量缓存和可复现性能验证方法。本文不是实现，也不调用或执行删除。v1 始终以当前普通用户运行，只读取完成扫描所需的元数据；不提权，不取得 backup privilege/capability，不接管 ownership，不修改 ACL、TCC、文件属性或系统设置。

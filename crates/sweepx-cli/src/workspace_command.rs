@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use sweepx_core::{CancellationToken, CoreContext, ScanRequest, scan_for_tui_with_store};
+use sweepx_core::{CancellationToken, CoreContext, ScanRequest, scan_for_tui};
 use sweepx_i18n::Locale;
 use sweepx_model::{HumanSizeUnit, ScanSort, ScannedEntry};
 use sweepx_tui::{
@@ -266,16 +266,8 @@ fn browse(
     saved_sizes: Option<PathBuf>,
     host: &mut PageHost,
 ) -> Result<PageExit, String> {
-    let request = ScanRequest {
-        roots,
-        state_dir: None,
-    };
-    let scan = scan_for_tui_with_store(
-        context,
-        &request,
-        Option::<&sweepx_core::MemorySnapshotStore>::None,
-    )
-    .map_err(|error| error.to_string())?;
+    let request = ScanRequest { roots };
+    let scan = scan_for_tui(&request).map_err(|error| error.to_string())?;
     let sweepx_core::TuiScanParts {
         status,
         scan_id,

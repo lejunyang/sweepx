@@ -1,7 +1,7 @@
 //! Independent Cargo observations drive the graph expectations; fixtures never invoke Cargo.
 
 use super::{WorkspaceError, WorkspaceSource, resolve_workspace};
-use crate::cargo_cleaner_evidence::{WorkspaceManifest, decode_cargo_workspace_manifest};
+use crate::cargo_manifest::{WorkspaceManifest, decode_cargo_workspace_manifest};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 

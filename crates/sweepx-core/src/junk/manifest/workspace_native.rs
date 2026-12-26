@@ -4,7 +4,7 @@
 
 use super::scope::{ScopeBudget, read_error};
 use super::workspace::{WorkspaceError, WorkspaceSource};
-use crate::cargo_cleaner_evidence::{WorkspaceManifest, decode_cargo_workspace_manifest};
+use crate::cargo_manifest::{WorkspaceManifest, decode_cargo_workspace_manifest};
 use sha2::{Digest, Sha256};
 use std::path::{Component, Path, PathBuf};
 use sweepx_model::NativeName;

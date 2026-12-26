@@ -25,7 +25,6 @@ tempfile = "3.21.0"
 time.workspace = true
 toml.workspace = true
 sweepx-analysis = { version = "0.0.1", path = "../sweepx-analysis" }
-sweepx-audit = { version = "0.0.1", path = "../sweepx-audit" }
 sweepx-canonical = { version = "0.0.1", path = "../sweepx-canonical" }
 sweepx-cache = { version = "0.0.1", path = "../sweepx-cache" }
 sweepx-catalog = { version = "0.0.1", path = "../sweepx-catalog" }
@@ -35,7 +34,6 @@ sweepx-platform = { version = "0.0.1", path = "../sweepx-platform" }
 sweepx-protocol = { version = "0.0.1", path = "../sweepx-protocol" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-sweepx-event-journal = { version = "0.0.1", path = "../sweepx-event-journal" }
 sweepx-scanner = { version = "0.0.1", path = "../sweepx-scanner", default-features = false, features = ["platform-linux"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

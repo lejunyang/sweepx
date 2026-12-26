@@ -2194,18 +2194,9 @@ mod tests {
         );
         assert!(evidence.layout_failure().is_none());
         let project = JunkService::built_in().unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         let scan = |root: PathBuf, snapshot: &PlatformJunkEvidence| {
-            crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-                &context,
-                &crate::ScanRequest {
-                    roots: vec![root],
-                    state_dir: None,
-                },
-                None,
+            crate::scan_junk(
+                &crate::ScanRequest { roots: vec![root] },
                 &project.with_platform(&rules, snapshot),
                 None,
             )
@@ -2289,19 +2280,14 @@ mod tests {
         let root = fixture.path().canonicalize().unwrap();
         let nested = root.join("Homebrew/downloads");
         std::fs::create_dir_all(&nested).unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         // Both a wider root and a known root scanned on its own must use the same path binding.
         for scan_root in [&root, &root.join("Homebrew")] {
-            let scan = crate::scan_with_store::<crate::MemorySnapshotStore>(
-                &context,
+            let scan = crate::scan_for_output(
                 &crate::ScanRequest {
                     roots: vec![scan_root.clone()],
-                    state_dir: None,
                 },
                 None,
+                &crate::CancellationToken::new(),
             )
             .unwrap();
             let mut expected = BTreeSet::from([scan_root.clone()]);
@@ -2316,10 +2302,10 @@ mod tests {
                 }
             }
             let observed = scan
-                .summary
+                .summary()
                 .roots
                 .iter()
-                .chain(&scan.summary.entries)
+                .chain(&scan.summary().entries)
                 .filter(|entry| entry.object_type == sweepx_model::ObjectType::Directory)
                 .map(|entry| {
                     let path = super::super::git::native_path(entry)
@@ -2372,17 +2358,10 @@ mod tests {
             },
             Vec::new(),
         );
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
-        let scan = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-            &context,
+        let scan = crate::scan_junk(
             &crate::ScanRequest {
                 roots: vec![project_root, cache.clone()],
-                state_dir: None,
             },
-            None,
             &project.with_platform(&rules, &evidence),
             None,
         )
@@ -2752,18 +2731,11 @@ mod tests {
         let evidence = discover();
         assert!(evidence.layout_failure().is_none());
         let project = JunkService::built_in().unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
         let scan = |evidence: &PlatformJunkEvidence| {
-            crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-                &context,
+            crate::scan_junk(
                 &crate::ScanRequest {
                     roots: vec![cache.clone()],
-                    state_dir: None,
                 },
-                None,
                 &project.with_platform(&rules, evidence),
                 None,
             )
@@ -3004,17 +2976,10 @@ mod tests {
             |anchor| (anchor == "application_support").then(|| base.clone()),
         );
         let project = JunkService::built_in().unwrap();
-        let context = crate::CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
-        let scan = crate::scan_junk_with_store::<crate::MemorySnapshotStore>(
-            &context,
+        let scan = crate::scan_junk(
             &crate::ScanRequest {
                 roots: vec![cache.clone()],
-                state_dir: None,
             },
-            None,
             &project.with_platform(&rules, &evidence),
             None,
         )

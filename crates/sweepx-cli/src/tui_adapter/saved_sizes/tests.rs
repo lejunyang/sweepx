@@ -1,10 +1,7 @@
 use std::fs;
 use std::sync::Mutex;
 
-use sweepx_core::{
-    CoreContext, MemorySnapshotStore, ScanRequest, ScanSummary, scan_for_tui_with_store,
-};
-use sweepx_i18n::{Locale, LocaleResolution, LocaleSource};
+use sweepx_core::{ScanRequest, ScanSummary, scan_for_tui};
 use sweepx_model::ScannedEntry;
 use sweepx_tui::{
     DetailRescanBinding, DetailRescanProvider, DetailRescanReason, DetailRescanRequest,
@@ -142,14 +139,9 @@ impl Session {
 }
 
 fn summary(root: &Path) -> ScanSummary {
-    scan_for_tui_with_store(
-        &CoreContext::new(LocaleResolution::new(Locale::EnUs, LocaleSource::Default)),
-        &ScanRequest {
-            roots: vec![root.to_path_buf()],
-            state_dir: None,
-        },
-        Option::<&MemorySnapshotStore>::None,
-    )
+    scan_for_tui(&ScanRequest {
+        roots: vec![root.to_path_buf()],
+    })
     .unwrap()
     .summary
 }

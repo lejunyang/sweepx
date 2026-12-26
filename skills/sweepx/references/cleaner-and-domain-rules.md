@@ -16,9 +16,7 @@ Use this contract before accepting cleaner evidence, manager/native probes, offi
 Use only read-only inspection before selecting a rule-driven candidate:
 
 ```sh
-sweepx cleaner list --format json
-sweepx cleaner show "<cleaner-id>[@<version>]" --format json
-sweepx cleaner verify "<package>" --format json
+sweepx junk --details "<root>" --format json
 ```
 
 Require every manifest to declare schema, cleaner ID/version, supported platforms and exact target-version/layout ranges, rule kind, discovery method, evidence requirements, risk floor, target granularity, supported action, probe/official command, mutation classification, capabilities, unknown-version behavior, publisher, digest, signature, expiry, and trust/revocation metadata.

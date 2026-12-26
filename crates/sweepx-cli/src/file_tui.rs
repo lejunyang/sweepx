@@ -10,8 +10,8 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use sweepx_core::{
-    CancellationToken, CoreContext, DuplicateGroup, DuplicateOptions, DurableSnapshotStore,
-    FileAnalysisOptions, FileAnalysisSink, LargeFileOptions, LargeFileReport, ScanRequest,
+    CancellationToken, CoreContext, DuplicateGroup, DuplicateOptions, FileAnalysisOptions,
+    FileAnalysisSink, LargeFileOptions, LargeFileReport, ScanRequest,
 };
 use sweepx_i18n::Locale;
 use sweepx_model::{ByteValue, HumanSizeUnit, ScanSort, ScannedEntry};
@@ -304,7 +304,6 @@ impl FileAnalysisSink for Sink {
 struct Provider {
     context: CoreContext,
     request: ScanRequest,
-    store: Option<DurableSnapshotStore>,
     options: Options,
     /// Size threshold the view starts with.
     shown: u128,
@@ -330,14 +329,12 @@ impl Provider {
     fn new(
         context: CoreContext,
         request: ScanRequest,
-        store: Option<DurableSnapshotStore>,
         options: Options,
         shown: Option<u128>,
     ) -> Result<Self, String> {
         let mut provider = Self {
             context,
             request,
-            store,
             shown: shown.unwrap_or(options.minimum_bytes()),
             options,
             rows: BTreeMap::new(),
@@ -373,9 +370,7 @@ impl Provider {
         let context = self.context.clone();
         let request = ScanRequest {
             roots: self.request.roots.clone(),
-            state_dir: self.request.state_dir.clone(),
         };
-        let store = self.store.clone();
         let options = self.options.clone();
         let cancel = CancellationToken::new();
         let closed = self.closed.clone();
@@ -398,9 +393,7 @@ impl Provider {
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     sweepx_core::scan_file_analysis_completion_with_observer(
-                        &context,
                         &request,
-                        store.as_ref(),
                         options.borrowed(),
                         &worker_cancel,
                         &mut sink,
@@ -980,15 +973,13 @@ fn preflight(
 pub(crate) fn run(
     context: CoreContext,
     roots: Vec<PathBuf>,
-    state_dir: Option<PathBuf>,
-    store: Option<DurableSnapshotStore>,
     options: Options,
     unit: HumanSizeUnit,
     sort: ScanSort,
 ) -> ExitCode {
     let locale = context.locale();
-    let request = ScanRequest { roots, state_dir };
-    let provider = match Provider::new(context, request, store, options, None) {
+    let request = ScanRequest { roots };
+    let provider = match Provider::new(context, request, options, None) {
         Ok(provider) => provider,
         Err(error) => {
             eprintln!("{error}");
@@ -1027,18 +1018,14 @@ pub(crate) fn run_page(
     host: &mut PageHost,
 ) -> Result<PageExit, String> {
     let locale = context.locale();
-    let request = ScanRequest {
-        roots,
-        state_dir: None,
-    };
+    let request = ScanRequest { roots };
     // A scan the user just left stops at its next read. Wait for it instead of failing the page.
     let started = Instant::now();
     let provider = loop {
         let request = ScanRequest {
             roots: request.roots.clone(),
-            state_dir: None,
         };
-        match Provider::new(context.clone(), request, None, options.clone(), shown) {
+        match Provider::new(context.clone(), request, options.clone(), shown) {
             Err(error)
                 if error == WORKER_BUSY
                     && started.elapsed() < Duration::from_secs(5)

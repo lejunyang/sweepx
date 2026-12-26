@@ -572,7 +572,7 @@ pub fn junk_size_for(aggregate: Option<&sweepx_model::DirectoryAggregate>) -> Ju
 mod execution_tests {
     use super::*;
     use crate::junk::{JunkService, platform::PlatformJunkEvidence};
-    use crate::{CancellationToken, CoreContext, MemorySnapshotStore, ScanRequest};
+    use crate::{CancellationToken, ScanRequest};
 
     #[test]
     fn native_layout_and_git_ignore_do_not_satisfy_project_execution_requirements() {
@@ -603,17 +603,10 @@ mod execution_tests {
             .unwrap();
         assert!(status.success());
         let service = JunkService::built_in().unwrap();
-        let context = CoreContext::new(sweepx_i18n::LocaleResolution::new(
-            sweepx_i18n::Locale::EnUs,
-            sweepx_i18n::LocaleSource::Explicit,
-        ));
-        let scan = crate::scan_junk_with_store::<MemorySnapshotStore>(
-            &context,
+        let scan = crate::scan_junk(
             &ScanRequest {
                 roots: vec![root.clone()],
-                state_dir: None,
             },
-            None,
             &service,
             None,
         )

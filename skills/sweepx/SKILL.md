@@ -21,12 +21,14 @@ Treat every command in this skill as a contract for a planned product until an i
 Before scanning, and again before execution if the process, installation, policy, or adapter set may have changed, run only these read-only checks:
 
 ```sh
-sweepx status --format json
-sweepx capabilities --format json
-sweepx cache status --format json
+sweepx --version
+sweepx --help
+sweepx COMMAND --help
 ```
 
-Proceed only when the binary exists, returns `schema=sweepx.output/v1`, and advertises the required command, adapter, mode, platform release qualification, policy, protected-anchor snapshot, and healthy approval/audit stores. If any requirement is absent, incompatible, unreadable, or unqualified, stop and report the capability as unavailable. Never emulate SweepX with `rm`, `unlink`, PowerShell removal, direct Trash APIs, package-manager commands, browser-internal edits, or another cleanup tool.
+A command that the help does not know is not available. Today's binary scans and reports (`scan`, `junk`) and moves things to the Trash; it has no `plan`, `approve`, `execute` or `recover`. The former `status`, `cancel`, `explain`, `cleaner`, `cache` and `capabilities` commands were removed.
+
+Proceed past scanning and reporting only when the binary returns `schema=sweepx.output/v1`, and advertises the required command, adapter, mode, platform release qualification, policy, protected-anchor snapshot, and healthy approval/audit stores. If any requirement is absent, incompatible, unreadable, or unqualified, stop and report the capability as unavailable. Never emulate SweepX with `rm`, `unlink`, PowerShell removal, direct Trash APIs, package-manager commands, browser-internal edits, or another cleanup tool.
 
 Read [Structured output and state](references/structured-output-and-state.md) before consuming JSON/NDJSON. Malformed, incomplete, contradictory, unknown safety-relevant, or prose-only output fails closed; an exit code alone never proves success.
 
@@ -53,7 +55,7 @@ Read [Cleaner and domain rules](references/cleaner-and-domain-rules.md) before u
 ## Keep authority with the right actor
 
 - Run as the current ordinary user. Never request or use `sudo`, UAC, `runas`, polkit, setuid, backup/restore privilege, Linux capabilities, ownership takeover, ACL/TCC changes, immutable/read-only flag changes, process termination, or system-setting changes. Block mutation if execution is elevated or has effective, permitted, or ambient capabilities.
-- Let the Agent use `status`, `capabilities`, `cache status`, `scan`, `explain`, `plan create/show`, `execute`, `cancel`, `recover`, read-only cleaner inspection, and audit/status queries. `cache status` is aggregate diagnostics only: `available` is not live filesystem freshness. These calls do not let the Agent grant approval.
+- Let the Agent use `scan`, `junk` without its cleanup options, and, once they exist, `plan create/show`, `execute`, `recover` and audit queries. These calls do not let the Agent grant approval.
 - Let only the trusted Human Approval Broker construct and privately validate `ApprovalRecord`. The authenticated record's binding to the full canonical plan digest is the security boundary; a displayed or typed short fingerprint is only an attention check. The Agent requires a structured Core attestation that the private record was validated for the exact plan; it must not request, inspect, copy, edit, import, fabricate, or validate that record itself.
 - Treat approval only as exact, short-lived, single-use proof of human intent. It is not evidence that an object is safe or unchanged. Core live revalidation decides whether an action may proceed.
 - Mutate only through `sweepx execute` using an internal immutable plan ID and opaque broker-issued approval ID. Never invoke an adapter, cleaner, manager mutation, browser cleanup, platform Trash operation, or filesystem deletion primitive directly.
