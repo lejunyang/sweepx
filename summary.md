@@ -9,7 +9,7 @@ Branch: `main`
 - Human-readable terminal output is the default. JSON and NDJSON are explicit machine formats.
 - CLI output supports `zh-CN` and `en-US`, auto-detects the environment, and accepts `--locale`. Stable machine keys and enums are never translated.
 - Documentation lives in `site/` and uses VitePress with Bun.
-- Binary and crates.io publication require literal `[publish]` in the HEAD commit message. crates.io uses `CARGO_REGISTRY_TOKEN`; GitHub Releases and Pages use `GITHUB_TOKEN`.
+- Binary and crates.io publication require literal `[publish]` in the HEAD commit message. crates.io uses Trusted Publishing; GitHub Releases and Pages use `GITHUB_TOKEN`.
 - Work directly on `main`. Keep coherent agent-authored milestones atomic and include exactly one trailer: `Co-authored-by: TRAE CLI <noreply@bytedance.com>`.
 - Native mutation remains disabled unless OS Trash is proven. Never fall back from Trash failure to Permanent deletion. Human approval work stays last.
 - `displayPath` is never authority.

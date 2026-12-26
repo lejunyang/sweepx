@@ -13,8 +13,14 @@ and does not require `[publish]`.
 1. Enable GitHub Pages with **GitHub Actions** as its source. Documentation
    changes under `site/` deploy independently of product releases.
 2. Create a protected GitHub environment named `crates-io`. Require reviewer
-   approval if desired, and add `CARGO_REGISTRY_TOKEN` as an environment secret.
-   Use a least-privilege crates.io token scoped to the SweepX crates.
+   approval if desired. It needs no secret: every SweepX crate names
+   `lejunyang/sweepx` and `publish.yml` as its trusted publisher on crates.io,
+   and the workflow exchanges its identity for a token that lasts 30 minutes.
+   Renaming the workflow file breaks this until crates.io is updated too.
+
+   A crate that does not exist on crates.io yet cannot have a trusted publisher.
+   Publish its first version by hand with `scripts/publish-crates.sh` and an
+   ordinary token in `CARGO_REGISTRY_TOKEN`, then add the trusted publisher.
 3. Keep the default `GITHUB_TOKEN` permission policy enabled. The release job
    elevates only its own token to `contents: write`; every other job is read-only.
 
@@ -137,6 +143,8 @@ the GitHub Release with the five archives and `SHA256SUMS`, using the scoped
   (ignoring generated commit metadata), then resumes in
   dependency order. If any packaged source or release metadata must change, use
   a new version rather than trying to reuse partially published version numbers.
+  An authentication failure after about 30 minutes means the token ran out; the
+  rerun gets a new one.
 - If the final GitHub Release step fails after the tag or release was created,
   inspect the remote release before doing anything. Do not delete, move, or
   overwrite a published tag automatically. Repair that release manually only
