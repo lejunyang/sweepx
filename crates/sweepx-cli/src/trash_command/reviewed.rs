@@ -21,24 +21,24 @@ pub(crate) fn can_review(candidate: &JunkCandidate) -> bool {
             "windows.user-temp" | "windows.crash-diagnostics" | "windows.huggingface-cache"
         ),
         JunkExecutionPolicy::ReportOnly
-        | JunkExecutionPolicy::RequireProjectOwnershipAndActivity => {
-            ["rust.", "node.", "python.", "maven.", "dart.", "project."]
-                .iter()
-                .any(|prefix| candidate.rule_id.starts_with(prefix))
-        }
+        | JunkExecutionPolicy::RequireProjectOwnershipAndActivity => [
+            "rust.", "node.", "python.", "maven.", "dart.", "dotnet.", "project.",
+        ]
+        .iter()
+        .any(|prefix| candidate.rule_id.starts_with(prefix)),
         _ => false,
     }
 }
 
 /// Current Git evidence that a project directory holds data its build cannot recreate.
 ///
-/// Tracked files and nested repositories refuse every project rule. `project.build-output`
-/// matches generic names such as `build`, so an unanswered Git check refuses it as well:
-/// missing evidence is not proof that the directory was generated.
+/// Tracked files and nested repositories refuse every project rule. `project.build-output` and
+/// `dotnet.build-output` match generic names such as `build` or `bin`, so an unanswered Git check
+/// refuses them as well: missing evidence is not proof that the directory was generated.
 pub(crate) fn retained_project_data(candidate: &JunkCandidate) -> bool {
     candidate.blockers.iter().any(|blocker| {
         matches!(blocker.as_str(), "tracked_descendant" | "nested_repository")
-            || (candidate.rule_id == "project.build-output"
+            || (has_generic_name(candidate)
                 && matches!(
                     blocker.as_str(),
                     "git_evidence_not_revalidated"
@@ -53,10 +53,17 @@ pub(crate) fn retained_project_data(candidate: &JunkCandidate) -> bool {
     })
 }
 
+fn has_generic_name(candidate: &JunkCandidate) -> bool {
+    matches!(
+        candidate.rule_id.as_str(),
+        "project.build-output" | "dotnet.build-output"
+    )
+}
+
 /// Whether irreversible removal may be offered at all. Generic build-output names need a current positive ignore answer, not only a missing refusal.
 pub(crate) fn can_delete_permanently(candidate: &JunkCandidate) -> bool {
     can_review(candidate)
-        && (candidate.rule_id != "project.build-output"
+        && (!has_generic_name(candidate)
             || candidate
                 .git
                 .as_ref()

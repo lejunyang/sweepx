@@ -344,7 +344,7 @@ fn caution(model: &JunkModel, preview: &JunkTrashReview) -> String {
     };
     let permanent = if preview.mode == JunkReviewMode::RemoveAll {
         model.text(
-            "整个目录都不再需要时才确认。逻辑大小不代表实际释放空间。",
+            "整个目录都不再需要时才确认。实际腾出的空间可能比显示的小。",
             " Confirm only if the entire directory is no longer needed. Logical size is not space freed.",
         )
     } else {

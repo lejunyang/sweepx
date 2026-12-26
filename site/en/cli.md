@@ -301,7 +301,9 @@ Project artifact rules are loaded by the catalog and evaluated through the exist
 Dart `.dart_tool` requires an ordinary `pubspec.yaml` in its parent and `package_config.json` inside itself; SvelteKit 1/2 `.svelte-kit` requires parent `svelte.config.js` and both own `tsconfig.json` and `ambient.d.ts`. Missing, misplaced, directory or linked markers cannot satisfy structural admission; current content evidence comes from the profiles above. These R3 candidates remain report-only because exclusive ownership and activity are unverified. Source files, lockfiles, custom output paths and SvelteKit 3 layouts are not inferred. Stable rule IDs are `dart.tool-state` and `node.sveltekit-output` in every locale.
 
 
-Junk results open as categories → applications/source locations → cleanup items → nested candidates. Categories cover application caches, browser caches, developer tool caches, project builds/dependencies, temporary files and separate review. Without a reliable application name the folder name is shown; same-named projects retain distinct full-location keys. Captured scan identities suppress parent/child double counting. Unknown, lower-bound and historical evidence never becomes an exact current total.
+Junk results open as categories → applications/source locations → cleanup items → nested candidates. Categories cover application caches, browser caches, developer tool caches, project builds/dependencies, temporary files and what is for you to decide. Without a reliable application name the folder name is shown; same-named projects retain distinct full-location keys. Captured scan identities suppress parent/child double counting. Unknown, lower-bound and historical evidence never becomes an exact current total.
+
+Items of one project are listed together: by the Git repository above them, or without one by the closest project file (`package.json`, `pyproject.toml` and similar), never by the home directory. When a level has three or more items below 1 MiB, they share one last line, "N others"; `Space` selects them all and `Enter` opens them one by one. "For you to decide" comes after everything that can be cleaned.
 
 - `sweepx junk --tui` (or `--regular`, with `--system` retained as a compatible spelling): regular cleanup discovers supported application, system and developer cache locations.
 - `sweepx junk --deep --tui`: deep cleanup traverses the system disk with both project and platform cache rules. macOS admits verified System/Data volumes; other volumes, permission gaps and resource limits remain explicit. There is no 90-second cutoff. Deep TUI performs one pass and uses manual refresh (`r/R`), preventing disk-wide notifications from continuously scheduling full rescans. Candidate retention exhaustion continues the read-only walk; omitted results remain partial and cannot authorize cleanup.
@@ -383,7 +385,7 @@ silent. An allocation that is merely a lower bound does not win by being the nom
 field: an exactly known file size carries more information. When neither is exact, the
 allocation-derived evidence is kept, because its reason code explains why the size is missing.
 
-### Developer tool, browser and application caches on Windows
+### Developer tool, browser and application caches
 
 On Windows the junk page and `junk --system` also look in the places below. For those that can be cleaned, the vendor documents that the contents are downloaded or created again; the others only show their size.
 
@@ -402,6 +404,11 @@ On Windows the junk page and `junk --system` also look in the places below. For 
 | Thumbnail and icon cache | View only | Use Temporary files in Windows Settings |
 | `Windows.old` and Windows Update downloads | View only | Use Temporary files in Windows Settings |
 | VS Code `CachedData` and `CachedExtensionVSIXs`, AMD shader caches | View only | The vendor does not say they can be removed |
+| Your Recycle Bin on the system drive | View only | Its contents still use space; empty it on the desktop |
+
+On Linux these are the same Cargo and Gradle directories and the Go module download cache (cleanable), and the Maven local repository and the Trash (view only); the Go build cache is in the user cache directory and listed there. macOS does not let terminals read the Trash by default, so its size is not shown.
+
+In projects, the .NET build output `bin` and `obj` is listed only beside a `.csproj`, `.fsproj` or `.vbproj`. Cleaning moves the whole directory to the Trash. It stays if it holds files tracked by Git or if Git could not be checked.
 
 Absolute `CARGO_HOME` and `GRADLE_USER_HOME` values take precedence. Settings, sign-ins, extensions, backups of unsaved files and browser profiles are not in these places. Each cache is one item; a `node_modules` inside it is not listed by itself. View-only places do not count towards the junk page total and cannot be selected. On Linux and macOS, uv and JetBrains in the cache directory are view only too: uv forbids direct removal, and the JetBrains folder also holds Local History. Sources are linked in the [classification contract](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cache-and-temp-classification.md).
 

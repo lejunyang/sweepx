@@ -25,8 +25,16 @@ enum Location {
     Owners(String),
     Items(String, String),
     Children(String),
+    /// The rows below [`SMALL_BYTES`] of the location it holds.
+    Small(Box<Location>),
     Search,
 }
+
+/// Rows below this size share one line at the end, so that dozens of tiny ones do not bury the
+/// rows that matter.
+const SMALL_BYTES: u128 = 1024 * 1024;
+/// Fewer small rows than this stay in the list; one more step would not make it shorter.
+const SMALL_ROWS: usize = 3;
 
 struct Node {
     id: String,
@@ -36,6 +44,26 @@ struct Node {
     past_bytes: Option<ByteValue>,
     next: Location,
     candidate: Option<String>,
+}
+
+impl Node {
+    /// The size it is listed with, earlier results included.
+    fn shown_bytes(&self) -> Option<u128> {
+        match self.past_bytes.as_ref().unwrap_or(&self.bytes) {
+            EvidenceValue::Known { value } | EvidenceValue::LowerBound { value, .. } => {
+                Some(value.0)
+            }
+            _ => None,
+        }
+    }
+
+    /// Only a measured size counts: a lower bound may still grow.
+    fn is_small(&self) -> bool {
+        matches!(
+            self.past_bytes.as_ref().unwrap_or(&self.bytes),
+            EvidenceValue::Known { value } if value.0 < SMALL_BYTES
+        )
+    }
 }
 
 #[derive(Default)]
@@ -281,13 +309,17 @@ impl JunkModel {
             .collect();
         let fallback = JunkGrouping {
             category: "review".into(),
-            category_label: self.text("待单独核验", "Separate review required").into(),
+            category_label: self.text("需要你判断的", "For you to decide").into(),
             owner: "unknown".into(),
             owner_label: self.text("未识别来源", "Unidentified source").into(),
             named_application: false,
         };
         loop {
-            view.title = match &view.location {
+            let (location, small_only) = match &view.location {
+                Location::Small(location) => ((**location).clone(), true),
+                location => (location.clone(), false),
+            };
+            view.title = match &location {
                 Location::Categories => self.text("分类总览", "Categories").into(),
                 Location::Owners(category) => groups
                     .values()
@@ -298,16 +330,20 @@ impl JunkModel {
                     ),
                 Location::Items(_, owner) => owner.clone(),
                 Location::Children(key) => self.rows.get(key).map_or_else(
-                    || self.text("候选已移除", "Candidate removed").into(),
+                    || self.text("这一项已经不在了", "No longer there").into(),
                     |row| row.row.path().into(),
                 ),
                 Location::Search => format!("{}: {}", self.text("筛选", "Filter"), view.query),
+                Location::Small(_) => String::new(),
             };
+            if small_only {
+                view.title = format!("{} · {}", view.title, self.small_label());
+            }
             let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
             for key in self.rows.keys() {
                 let outer = &top[key];
                 let group = groups.get(outer).unwrap_or(&fallback);
-                let (id, label, next, candidate) = match &view.location {
+                let (id, label, next, candidate) = match &location {
                     Location::Search
                         if view.query.split_whitespace().any(|term| {
                             self.rows[key]
@@ -403,6 +439,19 @@ impl JunkModel {
                         node
                     })
                     .collect();
+            if small_only {
+                view.nodes.retain(Node::is_small);
+            } else if !matches!(location, Location::Categories | Location::Search) {
+                let small = view.nodes.iter().filter(|node| node.is_small()).count();
+                if small >= SMALL_ROWS && small < view.nodes.len() {
+                    let (small, large): (Vec<_>, _) = std::mem::take(&mut view.nodes)
+                        .into_iter()
+                        .partition(Node::is_small);
+                    view.nodes = large;
+                    view.nodes
+                        .push(self.small_rows(small, location, &view.parents));
+                }
+            }
             if !view.nodes.is_empty()
                 || matches!(view.location, Location::Categories | Location::Search)
             {
@@ -418,25 +467,56 @@ impl JunkModel {
                 view.location = Location::Categories;
             }
         }
+        // What the page cannot clean by itself comes after everything it can.
+        let last = |node: &Node| {
+            matches!(node.next, Location::Small(_))
+                || matches!(&node.next, Location::Owners(category) if category == "review")
+        };
         view.nodes.sort_by(|a, b| {
-            let value = |node: &Node| match node.past_bytes.as_ref().unwrap_or(&node.bytes) {
-                EvidenceValue::Known { value } | EvidenceValue::LowerBound { value, .. } => {
-                    Some(value.0)
-                }
-                _ => None,
-            };
             let size = if self.sort == ScanSort::Size {
-                value(b).cmp(&value(a))
+                b.shown_bytes().cmp(&a.shown_bytes())
             } else {
                 std::cmp::Ordering::Equal
             };
-            size.then(a.label.cmp(&b.label)).then(a.id.cmp(&b.id))
+            last(a)
+                .cmp(&last(b))
+                .then(size)
+                .then(a.label.cmp(&b.label))
+                .then(a.id.cmp(&b.id))
         });
         view.cursor = selected
             .and_then(|id| view.nodes.iter().position(|node| node.id == id))
             .unwrap_or(view.cursor)
             .min(view.nodes.len().saturating_sub(1));
         self.grouped = Some(view);
+    }
+
+    fn small_label(&self) -> &'static str {
+        self.text("其他，每项不到 1 MiB", "Other, each below 1 MiB")
+    }
+
+    /// One line standing for all of `rows`. Selecting it selects each of them.
+    fn small_rows(
+        &self,
+        rows: Vec<Node>,
+        location: Location,
+        parents: &BTreeMap<String, String>,
+    ) -> Node {
+        let count = rows.len();
+        let past = rows.iter().all(|row| row.past_bytes.is_some());
+        let keys: Vec<_> = rows.into_iter().flat_map(|row| row.keys).collect();
+        Node {
+            id: "small".into(),
+            label: match self.locale {
+                Locale::ZhCn => format!("其他 {count} 项，每项不到 1 MiB"),
+                _ => format!("{count} others, each below 1 MiB"),
+            },
+            bytes: total(self, &keys, parents),
+            past_bytes: past.then(|| sum_rows(self, &keys, parents, true)),
+            keys,
+            next: Location::Small(Box::new(location)),
+            candidate: None,
+        }
     }
 
     pub(super) fn finish_group_selection(&mut self) {
@@ -1960,6 +2040,39 @@ mod tests {
             ),
             known(20)
         );
+    }
+
+    #[test]
+    fn many_small_rows_share_one_line_that_opens_and_selects_them() {
+        let mut model = model();
+        let mut provider = Provider::default();
+        let row = |model: &mut JunkModel, name: &str, bytes| {
+            add(model, name, &[], name, known(bytes), true);
+        };
+        row(&mut model, "large", 9 * SMALL_BYTES);
+        row(&mut model, "a", 10);
+        row(&mut model, "b", 20);
+        press(&mut model, &mut provider, KeyCode::Enter);
+        let labels = |model: &JunkModel| -> Vec<String> {
+            let nodes = &model.grouped.as_ref().unwrap().nodes;
+            nodes.iter().map(|node| node.label.clone()).collect()
+        };
+        assert_eq!(labels(&model).len(), 3, "two small rows stay as they are");
+        row(&mut model, "c", 30);
+        assert_eq!(labels(&model).len(), 2);
+        assert!(
+            labels(&model)[1].starts_with("3 others"),
+            "{:?}",
+            labels(&model)
+        );
+        assert_eq!(model.grouped.as_ref().unwrap().nodes[1].bytes, known(60));
+        press(&mut model, &mut provider, KeyCode::Down);
+        press(&mut model, &mut provider, KeyCode::Char(' '));
+        assert_eq!(model.marked.len(), 3);
+        press(&mut model, &mut provider, KeyCode::Enter);
+        assert_eq!(labels(&model).len(), 3);
+        press(&mut model, &mut provider, KeyCode::Esc);
+        assert_eq!(labels(&model).len(), 2);
     }
 
     #[test]

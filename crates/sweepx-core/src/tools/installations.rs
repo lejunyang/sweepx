@@ -420,6 +420,8 @@ impl Discovery {
             return None;
         }
         let mut command = std::process::Command::new(executable);
+        // npm otherwise leaves a log file behind for every question.
+        command.env("npm_config_logs_max", "0");
         // npm launchers commonly use /usr/bin/env node. An inventory of several installed
         // versions must use each installation's sibling runtime rather than an unrelated or
         // unconfigured ambient shim. This changes only the probe's child environment.

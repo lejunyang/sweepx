@@ -64,6 +64,8 @@ pub struct JunkService {
     parent_markers: Vec<Vec<String>>,
     own_markers: Vec<Vec<String>>,
     marker_names: BTreeSet<String>,
+    /// Markers of the form `*.extension`.
+    marker_extensions: Vec<String>,
 }
 
 impl JunkService {
@@ -194,7 +196,15 @@ impl JunkService {
             })
             .map(|name| normalize_rule_name(name))
             .collect();
+        let mut marker_extensions: Vec<_> = rules
+            .iter()
+            .flat_map(|rule| &rule.required_parent_markers)
+            .filter(|name| name.starts_with('*'))
+            .map(|name| normalize_rule_name(name))
+            .collect();
+        marker_extensions.dedup();
         Ok(Self {
+            marker_extensions,
             pattern_rules: rules
                 .iter()
                 .enumerate()
@@ -223,9 +233,17 @@ impl JunkService {
         if !cfg!(windows)
             && let NativeName::UnixBytes(bytes) = name
         {
-            return std::str::from_utf8(bytes).is_ok_and(|name| self.marker_names.contains(name));
+            return std::str::from_utf8(bytes).is_ok_and(|name| self.is_marker(name));
         }
-        native_rule_name(name).is_some_and(|name| self.marker_names.contains(&name))
+        native_rule_name(name).is_some_and(|name| self.is_marker(&name))
+    }
+
+    fn is_marker(&self, name: &str) -> bool {
+        self.marker_names.contains(name)
+            || self
+                .marker_extensions
+                .iter()
+                .any(|marker| has_marker_extension(marker, name))
     }
 
     /// Matches lossless observed names and identity-keyed parent markers, never display paths.
@@ -313,9 +331,13 @@ impl JunkService {
             // Only matching names reach the VM. Marker sets stay borrowed and identity-bound;
             // no subtree-sized facts are cloned into the per-candidate context.
             let parent_match = observed_parent.map(|observed| {
-                self.parent_markers[index]
-                    .iter()
-                    .any(|marker| observed.contains(marker))
+                self.parent_markers[index].iter().any(|marker| {
+                    observed.contains(marker)
+                        || (marker.starts_with('*')
+                            && observed
+                                .iter()
+                                .any(|name| has_marker_extension(marker, name)))
+                })
             });
             let mut context =
                 EvaluationContext::new().insert("entry.name_matches", VmValue::Bool(true));
@@ -379,6 +401,13 @@ impl crate::JunkClassifier for JunkService {
         self.match_project_entry(entry, markers)
             .map(|rule| format!("project:{}", rule.id))
     }
+}
+
+/// Whether `name` is a file name that the marker `*.extension` stands for.
+fn has_marker_extension(marker: &str, name: &str) -> bool {
+    marker
+        .strip_prefix('*')
+        .is_some_and(|extension| name.len() > extension.len() && name.ends_with(extension))
 }
 
 /// Decodes lossless scanner basenames using the existing native-name rule conventions.

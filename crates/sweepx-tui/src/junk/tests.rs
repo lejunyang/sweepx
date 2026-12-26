@@ -1468,7 +1468,7 @@ fn complete_report_only_project_rows_remain_visible_without_offering_trash() {
     assert!(!model.eligible("dart"));
     assert_eq!(
         model.trash_unavailable_message(&["dart".into()]),
-        "Selected evidence is report-only and does not meet Trash requirements"
+        "The selection holds something that cannot be cleaned, for the reason below"
     );
     assert!(model.eligible("a"));
     model.apply(JunkEvent::Phase {

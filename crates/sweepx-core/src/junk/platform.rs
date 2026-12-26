@@ -76,42 +76,60 @@ impl PlatformJunkEvidence {
     pub fn precompute_with_cancel(rules: &[PlatformJunkRule], cancel: CancellationToken) -> Self {
         let mut reported = BTreeMap::new();
         let mut query_failures = BTreeMap::new();
-        let mut queries = BTreeMap::new();
-        // Each family owns its budget: a slow Python/OSDK query cannot exhaust npm's inventory.
-        // Discovery is memoized within this invocation, never reused as configuration authority.
-        for rule in rules
+        let tools: BTreeMap<_, _> = rules
             .iter()
             .filter(|rule| rule.root_kind != "npm_reported_cache")
-        {
-            if let Some(tool) = tool_reported_root_for(&rule.root_kind) {
-                let (root, failure) = queries
-                    .entry((tool.program, tool.arguments))
-                    .or_insert_with(|| {
-                        let mut runner = ProbeRunner::for_discovery(cancel.clone());
+            .filter_map(|rule| tool_reported_root_for(&rule.root_kind))
+            .map(|tool| ((tool.program, tool.arguments), tool))
+            .collect();
+        let asks_npm = rules.iter().any(|rule| {
+            matches!(
+                rule.root_kind.as_str(),
+                "npm_reported_cache" | "npm_logs" | "npm_npx" | "npm_other"
+            )
+        });
+        // Nearly all of this time is spent waiting for the tools to start, so all are asked at
+        // once. Each owns its budget: a slow Python/OSDK query cannot exhaust npm's inventory.
+        // Discovery is memoized within this invocation, never reused as configuration authority.
+        let (queries, npm_discovery) = std::thread::scope(|scope| {
+            let asked: Vec<_> = tools
+                .iter()
+                .map(|(key, tool)| {
+                    let mut runner = ProbeRunner::for_discovery(cancel.clone());
+                    let ask = move || {
                         let mut failure = None;
                         let root = tool.resolve_with_failure(&mut runner, &mut failure);
                         (root, failure)
-                    });
+                    };
+                    (*key, scope.spawn(ask))
+                })
+                .collect();
+            let npm = asks_npm.then(|| {
+                tool_installations::discover_npm_installations_with_limits(
+                    &mut ProbeRunner::for_discovery(cancel.clone()),
+                    tool_installations::ToolDiscoveryLimits::default(),
+                )
+            });
+            let answers: BTreeMap<_, _> = asked
+                .into_iter()
+                .map(|(key, asked)| {
+                    let failed = || (None, Some("probe_unavailable: query stopped".to_string()));
+                    (key, asked.join().unwrap_or_else(|_| failed()))
+                })
+                .collect();
+            (answers, npm)
+        });
+        for rule in rules {
+            let Some(tool) = tool_reported_root_for(&rule.root_kind) else {
+                continue;
+            };
+            if let Some((root, failure)) = queries.get(&(tool.program, tool.arguments)) {
                 reported.insert(rule.id.clone(), root.clone());
                 if let Some(failure) = failure {
                     query_failures.insert(rule.id.clone(), failure.clone());
                 }
             }
         }
-        let npm_discovery = if rules.iter().any(|rule| {
-            matches!(
-                rule.root_kind.as_str(),
-                "npm_reported_cache" | "npm_logs" | "npm_npx" | "npm_other"
-            )
-        }) {
-            let mut runner = ProbeRunner::for_discovery(cancel.clone());
-            Some(tool_installations::discover_npm_installations_with_limits(
-                &mut runner,
-                tool_installations::ToolDiscoveryLimits::default(),
-            ))
-        } else {
-            None
-        };
         let tool_discovery_failure = npm_discovery
             .as_ref()
             .and_then(|report| report.incomplete_reason);
@@ -709,7 +727,10 @@ fn represents_its_contents(rule: &PlatformJunkRule) -> bool {
     (rule.report_only && rule.match_kind == "verified_known_root")
         || matches!(
             rule.root_kind.as_str(),
-            "windows_developer_cache" | "windows_browser_cache" | "windows_app_cache"
+            "windows_developer_cache"
+                | "windows_browser_cache"
+                | "windows_app_cache"
+                | "linux_developer_cache"
         )
 }
 
@@ -986,6 +1007,23 @@ fn browser_base_dir(base: &str) -> Option<PathBuf> {
                     .filter(|path| path.is_absolute())
                     .map(|home| home.join(".cache"))
             }),
+        "xdg_data_home" => std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| {
+                user_home_dir()
+                    .filter(|path| path.is_absolute())
+                    .map(|home| home.join(".local/share"))
+            }),
+        #[cfg(windows)]
+        "user_recycle_bin" => {
+            let account = sweepx_cache::windows_state_security::current_user_sid_text().ok()?;
+            Some(
+                browser_base_dir("system_drive")?
+                    .join("$Recycle.Bin")
+                    .join(account),
+            )
+        }
         "windows_packages" => std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute())
@@ -2779,7 +2817,7 @@ mod tests {
     #[test]
     fn embedded_platform_junk_rules_are_narrow_and_evidence_bearing() {
         let rules = load_platform_junk_rules().unwrap();
-        assert_eq!(rules.len(), 52);
+        assert_eq!(rules.len(), 58);
         let osdk = rules
             .iter()
             .find(|rule| rule.id == "tool.osdk-data")
@@ -2844,7 +2882,10 @@ mod tests {
                 );
                 assert!(
                     rule.known_roots.iter().all(|known| known.base == "home"
-                        || (rule.platform == "linux" && known.base == "xdg_cache_home")
+                        || (rule.platform == "linux"
+                            && sweepx_catalog::junk::platform::is_linux_known_root_base(
+                                &known.base
+                            ))
                         || (rule.platform == "windows"
                             && sweepx_catalog::junk::platform::is_windows_known_root_base(
                                 &known.base

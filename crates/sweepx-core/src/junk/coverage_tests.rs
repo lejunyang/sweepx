@@ -416,6 +416,7 @@ fn windows_tool_and_app_caches_are_found_whole_and_their_neighbours_are_not() {
         "local/ms-playwright",
         "local/Microsoft/Windows/Explorer",
         "drive/Windows.old",
+        "drive/$Recycle.Bin/S-1-5-21-7",
         "drive/Windows/SoftwareDistribution/Download",
         "roaming/Code/CachedData",
         "roaming/Code/CachedExtensionVSIXs",
@@ -444,6 +445,7 @@ fn windows_tool_and_app_caches_are_found_whole_and_their_neighbours_are_not() {
         "roaming/Slack/IndexedDB",
         "roaming/Unlisted/Cache",
         "drive/Windows/SoftwareDistribution/DataStore",
+        "drive/$Recycle.Bin/S-1-5-21-8",
     ];
     for path in cleanable.iter().chain(&view_only).chain(&kept) {
         std::fs::create_dir_all(base.join(path)).unwrap();
@@ -492,6 +494,7 @@ fn windows_tool_and_app_caches_are_found_whole_and_their_neighbours_are_not() {
                 "gradle_user_home" => "gradle",
                 "system_drive" => "drive",
                 "windows_directory" => "drive/Windows",
+                "user_recycle_bin" => "drive/$Recycle.Bin/S-1-5-21-7",
                 _ => return None,
             };
             Some(base.join(path))
@@ -540,6 +543,110 @@ fn windows_tool_and_app_caches_are_found_whole_and_their_neighbours_are_not() {
         .collect();
     let own: PathBuf = own.join("__pycache__").components().collect();
     assert_eq!(projects, [own.to_string_lossy().into_owned()]);
+}
+
+/// The same for Linux, where the caches of these tools lie outside the user cache directory.
+#[test]
+fn linux_tool_caches_and_the_trash_are_found_whole() {
+    let owner = tempfile::tempdir().unwrap();
+    let base = fixture_root(&owner);
+    let cleanable = [
+        "cargo/registry/cache",
+        "cargo/registry/src",
+        "cargo/git/db",
+        "cargo/git/checkouts",
+        "gradle/caches",
+        "gradle/wrapper/dists",
+        "gradle/daemon",
+        "home/go/pkg/mod/cache/download",
+    ];
+    let view_only = ["home/.m2/repository", "data/Trash"];
+    let kept = [
+        "cargo/bin",
+        "cargo/registry/index",
+        "gradle/jdks",
+        "home/go/pkg/mod/example.com",
+        "data/applications",
+    ];
+    for path in cleanable.iter().chain(&view_only).chain(&kept) {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+        std::fs::write(base.join(path).join("payload"), b"data").unwrap();
+    }
+    // Something the user deleted is still theirs, whatever it is called.
+    let deleted = base.join("data/Trash/files/project");
+    std::fs::create_dir_all(deleted.join("node_modules")).unwrap();
+    std::fs::write(deleted.join("package.json"), b"{}").unwrap();
+    let mut rules: Vec<_> = load_platform_junk_rules()
+        .unwrap()
+        .into_iter()
+        .filter(|rule| {
+            rule.root_kind == "linux_developer_cache"
+                || matches!(rule.id.as_str(), "linux.maven-repository" | "linux.trash")
+        })
+        .collect();
+    for rule in &mut rules {
+        rule.platform = "any".into();
+    }
+    let evidence = PlatformJunkEvidence::precompute_with_layout(
+        &rules,
+        |_| None,
+        Vec::new(),
+        LayoutDiscoveryLimits::default(),
+        CancellationToken::new(),
+        |anchor| {
+            let path = match anchor {
+                "home" => "home",
+                "xdg_data_home" => "data",
+                "cargo_home" => "cargo",
+                "gradle_user_home" => "gradle",
+                _ => return None,
+            };
+            Some(base.join(path))
+        },
+    );
+    assert!(evidence.layout_failure().is_none());
+    let rows = scan(&base, &rules, &evidence);
+    let found = |policy| {
+        rows.iter()
+            .filter(|row| row.execution_policy == policy)
+            .map(|row| PathBuf::from(&row.path))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let expected = |paths: &[&str]| paths.iter().map(|path| base.join(path)).collect();
+    assert_eq!(
+        found(JunkExecutionPolicy::NativeRevalidationRequired),
+        expected(&cleanable)
+    );
+    assert_eq!(found(JunkExecutionPolicy::ReportOnly), expected(&view_only));
+    assert_eq!(rows.len(), cleanable.len() + view_only.len());
+}
+
+#[test]
+fn dotnet_output_is_recognized_only_beside_a_project_file() {
+    let owner = tempfile::tempdir().unwrap();
+    let base = fixture_root(&owner);
+    for path in [
+        "app/bin/Debug",
+        "app/obj",
+        "lib/bin",
+        "tools/bin",
+        "tools/obj",
+    ] {
+        std::fs::create_dir_all(base.join(path)).unwrap();
+        std::fs::write(base.join(path).join("payload"), b"data").unwrap();
+    }
+    std::fs::write(base.join("app/My App.csproj"), b"<Project/>").unwrap();
+    std::fs::write(base.join("lib/lib.fsproj"), b"<Project/>").unwrap();
+    std::fs::write(base.join("tools/csproj"), b"").unwrap();
+    std::fs::write(base.join("tools/old.csproj.bak"), b"").unwrap();
+    let rows = scan(&base, &[], &PlatformJunkEvidence::default());
+    let mut paths: Vec<_> = rows.iter().map(|row| PathBuf::from(&row.path)).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["app/bin", "app/obj", "lib/bin"].map(|path| base.join(path))
+    );
+    assert!(rows.iter().all(|row| row.rule_id == "dotnet.build-output"));
 }
 
 #[test]

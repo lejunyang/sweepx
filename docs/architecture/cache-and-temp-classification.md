@@ -13,6 +13,9 @@ and existing execution policies; they do not add a second filesystem traversal o
 | `windows.firefox-cache` | `cache2` and `startupCache` in each LocalAppData profile | `native_revalidation_required` |
 | `windows.desktop-app-cache` | `Cache`, `Code Cache` and `GPUCache` in the AppData directory of five named Electron applications | `native_revalidation_required` |
 | `windows.uv-cache`, `maven-repository`, `playwright-browsers`, `thumbnail-cache`, `update-leftovers`, `unconfirmed-cache` | Locations shown for their size | `report_only` |
+| `linux.cargo-cache`, `gradle-cache`, `go-cache` | The same caches below the tool homes; the Go build cache stays with `linux.xdg-user-cache` | `native_revalidation_required` |
+| `linux.maven-repository`, `linux.trash`, `windows.recycle-bin` | Locations shown for their size | `report_only` |
+| `dotnet.build-output` | `bin` and `obj` beside a `.csproj`, `.fsproj` or `.vbproj` file | `require_ownership_and_activity` |
 | `windows.crash-diagnostics` | Current Temp/wsl-crashes, LocalAppData CrashDumps and WER ReportArchive/ReportQueue | `require_user_data_selection` |
 | `windows.user-temp` | Current Windows temporary directory and direct workspaces with at least 16 MiB observed logical data | `require_user_data_selection` |
 | `windows.huggingface-cache` | Configured Hugging Face Hub root | `require_user_data_selection` |
@@ -57,6 +60,8 @@ parts of a view-only location for cleanup.
 | Desktop applications | [Electron `userData`](https://www.electronjs.org/docs/latest/api/app) names `Cache` and `GPUCache` as Chromium's own, [`Code Cache`](https://www.electronjs.org/docs/latest/api/session) is generated again |
 | uv, view only | [Cache safety](https://docs.astral.sh/uv/concepts/cache/): it is never safe to remove files directly |
 | Maven, view only | [`install`](https://maven.apache.org/plugins/maven-install-plugin/usage.html) puts the user's own artifacts there |
+| Recycle Bin and Trash, view only | [Windows](https://learn.microsoft.com/en-us/windows/win32/shell/manage) and [FreeDesktop](https://specifications.freedesktop.org/trash-spec/latest/) keep deleted files on the disk; the user may want them back. Only the user's own bin on the system drive is measured. macOS refuses terminals access to its Trash by default, so it has no rule |
+| .NET | [`dotnet clean`](https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-clean) removes what a build created in both directories. Other files there would go along, so `bin` and `obj` are generic names that need a finished Git check |
 | Playwright, view only | [Managing browsers](https://playwright.dev/docs/browsers): tests need them until reinstalled |
 | Windows Update, view only | [Previous version of Windows](https://support.microsoft.com/en-us/windows/deployment/install-upgrade/delete-your-previous-version-of-windows): removal cannot be undone |
 

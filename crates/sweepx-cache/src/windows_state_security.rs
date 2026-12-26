@@ -434,6 +434,11 @@ fn current_token_owner_sid() -> io::Result<OwnedSid> {
 }
 
 /// Reads the current process token's user SID into bounded owned storage.
+/// The account this process runs as, in its `S-1-...` form.
+pub fn current_user_sid_text() -> io::Result<String> {
+    sid_to_string(current_user_sid()?.as_ptr() as PSID)
+}
+
 fn current_user_sid() -> io::Result<OwnedSid> {
     use windows_sys::Win32::Security::{TOKEN_USER, TokenUser};
     let buffer = TokenBuffer::read(TokenUser)?;

@@ -2,7 +2,9 @@
 
 use super::candidate::JunkCandidate;
 use serde::Serialize;
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use sweepx_i18n::Locale;
 
 /// Stable top-level cleanup categories, independent of localized labels.
@@ -42,7 +44,7 @@ impl JunkCategory {
             Self::DeveloperTools => ("开发工具缓存", "Developer tool caches"),
             Self::Projects => ("项目构建与依赖", "Project builds and dependencies"),
             Self::Temporary => ("临时文件", "Temporary files"),
-            Self::Review => ("待单独核验", "Separate review required"),
+            Self::Review => ("需要你判断的", "For you to decide"),
         };
         if locale == Locale::ZhCn { zh } else { en }
     }
@@ -63,9 +65,92 @@ pub struct JunkOrganization {
     pub named_application: bool,
 }
 
-/// Organizes a candidate without reading the filesystem or altering its evidence or blockers.
+/// Organizes a candidate without altering its evidence or blockers.
+///
+/// Items of one project belong together, wherever they are inside it. Finding the project looks
+/// for a few well-known names in the directories above the item, once per directory.
 pub fn organize(candidate: &JunkCandidate) -> JunkOrganization {
-    organize_location(&candidate.rule_id, &candidate.path)
+    let mut place = organize_location(&candidate.rule_id, &candidate.path);
+    if place.category == JunkCategory::Projects
+        && let Some(project) = enclosing_project(Path::new(&place.owner_key))
+    {
+        place.owner_key = project.to_string_lossy().into_owned();
+        if let Some(name) = project.file_name() {
+            place.owner_label = name.to_string_lossy().into_owned();
+        }
+    }
+    place
+}
+
+/// What the names inside one directory say about it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectSign {
+    /// Holds a repository. Nothing above it belongs to the same project.
+    Repository,
+    /// Holds a project file. A repository further up still takes precedence.
+    Manifest,
+    Nothing,
+}
+
+const PROJECT_FILES: &[&str] = &[
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "setup.py",
+    "requirements.txt",
+    "pom.xml",
+    "go.mod",
+    "pubspec.yaml",
+];
+/// Directories above an item that are looked at, and remembered in total.
+const MAX_PROJECT_DEPTH: usize = 32;
+const MAX_REMEMBERED_DIRECTORIES: usize = 65_536;
+
+fn project_sign(directory: &Path) -> ProjectSign {
+    static SEEN: Mutex<Option<HashMap<PathBuf, ProjectSign>>> = Mutex::new(None);
+    let seen = || SEEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sign) = seen().get_or_insert_default().get(directory) {
+        return *sign;
+    }
+    // Not under the lock: a slow disk must not hold up a view asking for another directory.
+    let holds = |name: &str| std::fs::symlink_metadata(directory.join(name)).is_ok();
+    let sign = if holds(".git") {
+        ProjectSign::Repository
+    } else if PROJECT_FILES.iter().any(|name| holds(name)) {
+        ProjectSign::Manifest
+    } else {
+        ProjectSign::Nothing
+    };
+    let mut seen = seen();
+    let seen = seen.get_or_insert_default();
+    if seen.len() >= MAX_REMEMBERED_DIRECTORIES {
+        seen.clear();
+    }
+    seen.insert(directory.to_path_buf(), sign);
+    sign
+}
+
+/// The repository around `start`, or else the closest directory with a project file. The home
+/// directory and everything above it never count: files there describe no single project.
+fn enclosing_project(start: &Path) -> Option<PathBuf> {
+    if !start.is_absolute() {
+        return None;
+    }
+    let home = super::platform::user_home_dir();
+    let mut closest = None;
+    for directory in start.ancestors().take(MAX_PROJECT_DEPTH) {
+        if directory.parent().is_none() || home.as_deref() == Some(directory) {
+            break;
+        }
+        match project_sign(directory) {
+            ProjectSign::Repository => return Some(directory.to_path_buf()),
+            ProjectSign::Manifest => {
+                closest.get_or_insert(directory);
+            }
+            ProjectSign::Nothing => {}
+        }
+    }
+    closest.map(Path::to_path_buf)
 }
 
 /// Pure location projection shared by interactive and report presentations.
@@ -96,14 +181,16 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         // View-only locations keep their name, but never sit among caches that can be cleaned.
         "windows.uv-cache" | "macos.uv-cache" | "linux.uv-cache" => named(Review, "uv"),
         "macos.jetbrains-cache" | "linux.jetbrains-cache" => named(Review, "JetBrains"),
-        "windows.maven-repository" => named(Review, "Maven"),
+        "windows.maven-repository" | "linux.maven-repository" => named(Review, "Maven"),
+        "windows.recycle-bin" => named(Review, "Recycle Bin"),
+        "linux.trash" => named(Review, "Trash"),
         "windows.playwright-browsers" => named(Review, "Playwright"),
         "windows.thumbnail-cache" | "windows.update-leftovers" => named(Review, "Windows"),
         "windows.unconfirmed-cache" => location(Review, source),
-        "windows.cargo-cache" => named(DeveloperTools, "Cargo"),
-        "windows.gradle-cache" => named(DeveloperTools, "Gradle"),
+        "windows.cargo-cache" | "linux.cargo-cache" => named(DeveloperTools, "Cargo"),
+        "windows.gradle-cache" | "linux.gradle-cache" => named(DeveloperTools, "Gradle"),
         "windows.nuget-cache" => named(DeveloperTools, "NuGet"),
-        "windows.go-cache" => named(DeveloperTools, "Go"),
+        "windows.go-cache" | "linux.go-cache" => named(DeveloperTools, "Go"),
         "windows.yarn-cache" => named(DeveloperTools, "Yarn"),
         "windows.bun-cache" => named(DeveloperTools, "Bun"),
         "windows.firefox-cache" => named(Browsers, "Firefox"),
@@ -133,6 +220,7 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
             Some("chromium") => named(Browsers, "Chromium"),
             Some("vivaldi") => named(Browsers, "Vivaldi"),
             Some("mozilla") => named(Browsers, "Firefox"),
+            Some("go-build") => named(DeveloperTools, "Go"),
             _ => location(Applications, source),
         },
         "macos.user-caches" | "windows.packaged-app-cache" | "windows.packaged-app-local-cache" => {
@@ -185,6 +273,7 @@ pub fn organize_location(rule: &str, path: &str) -> JunkOrganization {
         | "rust.examples"
         | "rust.target-platform"
         | "maven.target"
+        | "dotnet.build-output"
         | "node.modules"
         | "node.vite-deps"
         | "node.sveltekit-output"
@@ -241,6 +330,34 @@ mod tests {
         assert_ne!(root.owner_key, other.owner_key);
         assert!(!root.named_application);
     }
+    #[test]
+    fn items_belong_to_the_repository_or_the_closest_project_file() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        for directory in [
+            "repo/.git",
+            "repo/web/src",
+            "plain/tool/pkg/deep",
+            "loose/x",
+        ] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        std::fs::write(root.join("repo/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("plain/tool/setup.py"), "").unwrap();
+        for (start, project) in [
+            ("repo/web/src", Some("repo")),
+            ("plain/tool/pkg/deep", Some("plain/tool")),
+            ("loose/x", None),
+        ] {
+            assert_eq!(
+                enclosing_project(&root.join(start)),
+                project.map(|project| root.join(project)),
+                "{start}"
+            );
+        }
+        assert_eq!(enclosing_project(Path::new("relative/dir")), None);
+    }
+
     #[test]
     fn unknown_sources_and_persistent_data_are_not_claimed_as_browser_caches() {
         assert_eq!(
