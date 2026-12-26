@@ -66,7 +66,7 @@ irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 
 ### 发布门禁
 
-普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；`main` 上的文档会独立部署 GitHub Pages。只有 HEAD commit message 包含字面量 `[publish]` 时，才会发布二进制和 crates.io 包。GitHub Release 与 Pages 使用仓库自带的 `GITHUB_TOKEN`；crates.io 需要在受保护的 `crates-io` environment 中配置 `CARGO_REGISTRY_TOKEN`。完整步骤见 [RELEASING.md](RELEASING.md)。
+普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；`main` 上的文档会独立部署 GitHub Pages。只有 HEAD commit message 包含字面量 `[publish]` 时，才会发布二进制和 crates.io 包。GitHub Release 与 Pages 使用仓库自带的 `GITHUB_TOKEN`；crates.io 通过 Trusted Publishing 发布，不需要存 token，任务在受保护的 `crates-io` environment 中运行。完整步骤见 [RELEASING.md](RELEASING.md)。
 
 ## 运行只读能力
 
