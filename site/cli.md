@@ -561,7 +561,7 @@ sweepx npx-cache --entry 0123456789abcdef --trash
 sweepx --format json npx-cache --root /absolute/npm-cache/_npx
 ```
 
-默认使用绝对路径 `NPM_CONFIG_CACHE/_npx`，否则 Unix 为 `~/.npm/_npx`、Windows 为 `%LOCALAPPDATA%/npm-cache/_npx`；也可指定 `--root`，无需启动 npm。没有 `--trash` 时只预览。`--older-versions` 保留每个包的最高已安装语义版本（不访问注册表），同版本及仅 build metadata 不同的版本都保留；未知版本、多包槽、覆盖不完整不进入自动计划；有未知或多包成员的版本组整体排除，已识别的其他工具组可独立计划。包过滤只选择直接依赖；回收单位是整个槽，不拆除共享依赖。执行前重新读取绑定原生身份的 manifest，macOS/Linux 检查当前用户的进程参数与打开文件；Windows 活动适配尚不支持回收。拒绝、部分失败和未完成分别返回结果；始终使用 OS 回收站。活动观察不是排他锁，新的启动与最终路径替换窗口仍存在。JSON `inventory` 保留完整根报告，`selection` 是本次计划，字段不随语言变化。
+默认使用绝对路径 `NPM_CONFIG_CACHE/_npx`，否则 Unix 为 `~/.npm/_npx`、Windows 为 `%LOCALAPPDATA%/npm-cache/_npx`；也可指定 `--root`，无需启动 npm。没有 `--trash` 时只预览。`--older-versions` 保留每个包的最高已安装语义版本（不访问注册表），同版本及仅 build metadata 不同的版本都保留；未知版本、多包槽、覆盖不完整不进入自动计划；有未知或多包成员的版本组整体排除，已识别的其他工具组可独立计划。包过滤只选择直接依赖；回收单位是整个槽，不拆除共享依赖。执行前重新读取绑定原生身份的 manifest，并检查当前用户的进程参数与打开文件；有程序正在使用时拒绝，Windows 上会写出程序名。拒绝、部分失败和未完成分别返回结果；始终使用 OS 回收站。活动观察不是排他锁，新的启动与最终路径替换窗口仍存在。JSON `inventory` 保留完整根报告，`selection` 是本次计划，字段不随语言变化。
 
 ## `browser-model`
 
@@ -614,7 +614,7 @@ sweepx pnpm-store --project /absolute/projects/app --trash
 
 OSDK 的行为独立：离线配置探查数据/缓存位置，`--root` / `--cache-root` 可重定向；下载缓存按 `--entry CURRENT_DOWNLOAD_ID --trash` 进入回收站，模型按 `--entry CURRENT_MODEL_ID --remove-models` 调用 OSDK 移除，**不进入回收站**。模型声明、锁文件和共享 CAS 保留，后续同步可能重新下载。TUI 的 `d` 只处理缓存，Enter 打开详情；OSDK 项目体积仍是整项目逻辑总量。
 
-JSON 库报告为 `sweepx.managed_cache.result/v1`，自动多库探查的结果在 `stores` 中；单库兼容顶层 `inventory`、`selection`、`results`、`blocked`。保留 `rulesDigest`、`projectDiscoveryComplete`、`indexComplete` 和 `eligible`。执行依赖 macOS/Linux 当前用户进程/打开文件检查；Windows 保持只读并拒绝执行。详见[原生库存约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/managed-cache-inventory.md)。
+JSON 库报告为 `sweepx.managed_cache.result/v1`，自动多库探查的结果在 `stores` 中；单库兼容顶层 `inventory`、`selection`、`results`、`blocked`。保留 `rulesDigest`、`projectDiscoveryComplete`、`indexComplete` 和 `eligible`。执行前检查当前用户的进程和打开的文件：macOS/Linux 列出打开的文件；Windows 核对进程命令行，并在移动每个 store 文件前询问哪些进程正打开它。详见[原生库存约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/managed-cache-inventory.md)。
 
 ### pnpm 项目专项清理
 
@@ -743,7 +743,7 @@ SweepX 已内置扩展和本地通信组件，安装入口见 [`browser-extensio
 
 普通列表和搜索结果都可用 `Space` 勾选原生目录，`a` 全选当前列表可选择项，`d` 打开整批清理确认，`Enter` 移入回收站，`Esc` 取消。不需要逐项审阅；`v` 保留为焦点目录的同一确认页快捷键。含 Git 已跟踪文件或嵌套仓库的项目目录始终保留，不能勾选，也不进入 `a` 全选；`build`、`dist` 等通用名称的输出目录在 Git 检查未完成时同样保留。这是范围确认，不是额外的内容分析；目录内全部内容都被选中，包括源码、模型和未读完的数据。分类/应用组也可人工选择这些目录，自动垃圾清理规则不变。按 `/` 搜索路径或规则（空格分隔的词匹配任意一个），`Enter` 应用，`Space` 勾选或 `a` 全选当前匹配项，`d` 一次预览并确认整批回收。每批最多 4,096 个目录，路径预览合计最多 1 MiB；历史和失效行不能选入。修改筛选会清除旧选择，`Esc` 清除筛选返回，筛选不触发扫描。模型版本及 npx/pnpm 的专用清理保持独立。
 
-选中数量只在顶部实时显示；提交成功的项立即转为清理中，不继续算作选中。取消确认或提交拒绝保留选择，其他选中项不变。详情区将路径和内容/覆盖说明分行，按键提示统一放在底部，`u 清空选中` 仅在有选择时显示。一批清理结束后，顶部显示清理了几项、共多大；有失败时按 `l` 逐项查看路径、原因和办法。
+选中数量只在顶部实时显示；提交成功的项立即转为清理中，不继续算作选中。取消确认或提交拒绝保留选择，其他选中项不变。详情区将路径和内容/覆盖说明分行，按键提示统一放在底部，`u 清空选中` 仅在有选择时显示。如果选中项目所属的浏览器或应用正在运行，确认页会写出名字并建议先退出；这只是提醒，仍可继续。一批清理结束后，顶部显示清理了几项、共多大；有失败时按 `l` 逐项查看路径、原因和办法，Windows 上还会写出正在使用里面文件的程序。
 
 回收在有界串行队列中运行；界面显示完成数量、当前目标、身份核验/系统回收阶段、耗时和可用的系统进度。可以浏览其他目录并确认后续任务，重叠目标拒绝重复排队；刷新扫描需等队列结束。`c` 请求取消，已经完成的回收不会自动恢复。Windows 通过专用 `ITransferSource::RecycleItem` 获取回收对象回执；容量不足会保留源目录，不调用通用 Shell 删除或永久删除降级。见[批量清理约定](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/junk-batch-cleanup.md)。 Windows NTFS 的回收前核验直接重开原生身份链，避免逐目标重复枚举宽父目录；其他文件系统保留原有核验，身份变化或权限失败不降级。
 
