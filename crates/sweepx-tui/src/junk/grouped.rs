@@ -78,6 +78,9 @@ impl GroupedView {
             _ => String::new(),
         }
     }
+    pub(super) fn total(&self, model: &JunkModel, keys: &[String]) -> ByteValue {
+        total(model, keys, &self.parents)
+    }
     pub(super) fn listed_keys(&self) -> Vec<String> {
         self.nodes
             .iter()
@@ -738,16 +741,7 @@ impl JunkModel {
                         .get(key)
                         .is_some_and(|row| row.row.allows_batch_review())
                 }) {
-                    let view = self.grouped.as_ref().unwrap();
-                    let selectable: Vec<_> = keys
-                        .into_iter()
-                        .filter(|key| self.selectable(key))
-                        .collect();
-                    let selectable = roots(&selectable, &view.parents)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    self.review_many(selectable, provider);
+                    self.review_selectable(keys, provider);
                     return true;
                 }
                 let eligible: Vec<_> = keys
@@ -789,6 +783,32 @@ impl JunkModel {
             _ => return false,
         }
         true
+    }
+
+    /// Opens the final confirmation for everything selected.
+    pub(super) fn review_marked<P: JunkProvider + ?Sized>(&mut self, provider: &mut P) {
+        if self.busy {
+            self.diagnostic = self
+                .text(
+                    "还在扫描，扫完才能清理。勾选会保留",
+                    "Still scanning. Clean when it finishes; the selection stays",
+                )
+                .into();
+            return;
+        }
+        self.review_selectable(self.marked.iter().cloned().collect(), provider);
+    }
+
+    /// Parents stand for their selected children, so nothing is confirmed twice.
+    fn review_selectable<P: JunkProvider + ?Sized>(
+        &mut self,
+        mut keys: Vec<String>,
+        provider: &mut P,
+    ) {
+        keys.retain(|key| self.selectable(key));
+        let view = self.grouped.as_ref().unwrap();
+        let keys = roots(&keys, &view.parents).into_iter().cloned().collect();
+        self.review_many(keys, provider);
     }
 }
 

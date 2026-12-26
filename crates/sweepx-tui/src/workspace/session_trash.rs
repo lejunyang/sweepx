@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use sweepx_i18n::Locale;
 use sweepx_model::HumanSizeUnit;
@@ -286,15 +285,6 @@ impl TrashPanel {
                 .block(Block::default().borders(Borders::ALL).title(title)),
             area,
         );
-    }
-
-    pub(super) fn render_notice(&self, frame: &mut Frame<'_>, area: Rect) {
-        if let Some(notice) = self.notice() {
-            frame.render_widget(
-                Paragraph::new(notice).style(Style::default().add_modifier(Modifier::BOLD)),
-                area,
-            );
-        }
     }
 
     /// Stops a removal under way. What is gone stays gone, the rest stays in the Trash.

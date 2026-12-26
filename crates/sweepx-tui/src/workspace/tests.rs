@@ -102,7 +102,7 @@ pub(crate) fn drive(
     pages: Vec<WorkspacePage>,
     events: VecDeque<Event>,
 ) -> (u8, Vec<String>, String) {
-    let mut workspace = Workspace::new(Locale::EnUs, pages).unwrap();
+    let mut workspace = Workspace::new(Locale::EnUs, HumanSizeUnit::Bytes, pages).unwrap();
     let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
     let code = run_loop(
         &mut workspace,
@@ -186,7 +186,12 @@ fn a_page_that_cannot_open_leaves_the_others_usable_and_can_be_retried() {
             self.0.poll_event(timeout)
         }
     }
-    let mut workspace = Workspace::new(Locale::EnUs, vec![broken, recorder("one", &log)]).unwrap();
+    let mut workspace = Workspace::new(
+        Locale::EnUs,
+        HumanSizeUnit::Bytes,
+        vec![broken, recorder("one", &log)],
+    )
+    .unwrap();
     let mut terminal = Terminal::new(TestBackend::new(100, 16)).unwrap();
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
@@ -248,6 +253,7 @@ fn an_outside_signal_ends_every_page_and_keeps_its_exit_code() {
     let log = Log::default();
     let mut workspace = Workspace::new(
         Locale::EnUs,
+        HumanSizeUnit::Bytes,
         vec![recorder("one", &log), recorder("two", &log).in_background()],
     )
     .unwrap();
@@ -281,7 +287,7 @@ fn another_page_can_be_shown_first() {
         recorder("two", &log),
         recorder("three", &log),
     ];
-    let mut workspace = Workspace::new(Locale::EnUs, pages).unwrap();
+    let mut workspace = Workspace::new(Locale::EnUs, HumanSizeUnit::Bytes, pages).unwrap();
     workspace.active = 1;
     let code = run_loop(
         &mut workspace,
@@ -307,6 +313,7 @@ fn page_surface_drops_text_covered_by_a_wide_character_and_follows_resizes() {
             size: Size::new(6, 1),
             ..Surface::default()
         }),
+        batch: Mutex::default(),
         visible: AtomicBool::new(true),
     });
     let mut terminal = Terminal::new(PageBackend {
@@ -346,12 +353,12 @@ fn page_surface_drops_text_covered_by_a_wide_character_and_follows_resizes() {
 
 #[test]
 fn page_count_is_limited_to_the_number_keys() {
-    assert!(Workspace::new(Locale::EnUs, Vec::new()).is_err());
+    assert!(Workspace::new(Locale::EnUs, HumanSizeUnit::Bytes, Vec::new()).is_err());
     let log = Log::default();
     let pages = (0..=MAX_WORKSPACE_PAGES)
         .map(|_| recorder("page", &log))
         .collect();
-    assert!(Workspace::new(Locale::EnUs, pages).is_err());
+    assert!(Workspace::new(Locale::EnUs, HumanSizeUnit::Bytes, pages).is_err());
 }
 
 #[test]
@@ -430,7 +437,12 @@ impl SessionTrash for Moved {
 
 fn drive_trash(moved: Arc<Moved>, events: VecDeque<Event>) -> (Vec<String>, String) {
     let log = Log::default();
-    let mut workspace = Workspace::new(Locale::EnUs, vec![recorder("one", &log)]).unwrap();
+    let mut workspace = Workspace::new(
+        Locale::EnUs,
+        HumanSizeUnit::Bytes,
+        vec![recorder("one", &log)],
+    )
+    .unwrap();
     workspace.trash = Some(TrashPanel::new(moved, Locale::EnUs, HumanSizeUnit::Bytes));
     let mut terminal = Terminal::new(TestBackend::new(110, 16)).unwrap();
     run_loop(
@@ -536,4 +548,155 @@ fn items_that_stay_are_explained_and_quitting_warns_while_removing() {
     assert_eq!(notes, ["one:", "one:"]);
     assert!(screen.contains("Cleanup is still running"), "{screen}");
     assert_eq!(trash.items.load(Ordering::SeqCst), 1);
+}
+
+/// A view with a selection that answers the steps of a cleanup over several pages. `stuck` never
+/// answers, like a page with another window open.
+fn picker(name: &'static str, items: usize, stuck: bool, log: &Log) -> WorkspacePage {
+    let log = Arc::clone(log);
+    WorkspacePage::new(name, move |host| {
+        let note = |text: String| log.lock().unwrap().push(format!("{name} {text}"));
+        let mut state = PageState {
+            selection: crate::Selection {
+                items,
+                bytes: 10 * items as u128,
+                partial_size: false,
+            },
+            ..PageState::default()
+        };
+        let mut ticks = 0;
+        loop {
+            if host.termination.termination_signal().is_some() {
+                return Ok(PageExit::default());
+            }
+            if state.cleaning {
+                ticks += 1;
+                if ticks == 3 {
+                    state.cleaning = false;
+                    state.cleaned += items as u64 - 1;
+                    state.failed += 1;
+                    note("done".into());
+                }
+            }
+            host.events.report(state.clone());
+            if !stuck && let Some(step) = host.events.batch_step() {
+                state.batch.answered += 1;
+                state.batch.part = None;
+                match step {
+                    BatchStep::Open { gone } => {
+                        note(format!("open {gone:?}"));
+                        state.batch.part = Some(Arc::new(crate::BatchPart {
+                            selection: state.selection,
+                            text: format!("list of {name}"),
+                            targets: vec![format!("/{name}")],
+                        }));
+                    }
+                    BatchStep::Confirm => {
+                        note("confirm".into());
+                        state.cleaning = true;
+                        state.selection = crate::Selection::default();
+                    }
+                    BatchStep::Dismiss => note("dismiss".into()),
+                }
+                continue;
+            }
+            if let Some(Event::Key(key)) = host
+                .events
+                .poll_event(Duration::from_millis(5))
+                .map_err(|error| error.to_string())?
+                && key.code == KeyCode::Char('q')
+            {
+                return Ok(PageExit::default());
+            }
+        }
+    })
+    .in_background()
+}
+
+#[test]
+fn one_answer_cleans_the_selections_of_all_pages_one_after_another() {
+    let log = Log::default();
+    let pages = |log| {
+        vec![
+            picker("one", 2, false, log),
+            picker("two", 3, false, log),
+            picker("none", 0, false, log),
+        ]
+    };
+    // Esc leaves every page's confirmation and cleans nothing.
+    let mut events = VecDeque::from([PAUSE]);
+    events.extend(keys("C"));
+    events.extend([PAUSE, PAUSE, press(KeyCode::Esc), PAUSE, PAUSE]);
+    events.extend(keys("q"));
+    let (_, _, screen) = drive(pages(&log), events);
+    let mut seen = std::mem::take(&mut *log.lock().unwrap());
+    assert_eq!(seen[..2], ["one open []", "two open [\"/one\"]"]);
+    seen[2..].sort();
+    assert_eq!(seen[2..], ["one dismiss", "two dismiss"]);
+    assert!(
+        screen.contains("Selected: one 2, 20 B; two 3, 30 B · C Clean together"),
+        "{screen}"
+    );
+
+    let mut events = VecDeque::from([PAUSE]);
+    events.extend(keys("C"));
+    // The script gets one turn of the frame for each event, and Enter means nothing before the
+    // whole question is on screen.
+    events.extend([PAUSE; 5]);
+    events.push_back(press(KeyCode::Enter));
+    // Pages out of sight work in slower steps.
+    events.extend([PAUSE; 14]);
+    events.extend(keys("q"));
+    let (code, _, screen) = drive(pages(&log), events);
+    assert_eq!(code, 0);
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "one open []",
+            "two open [\"/one\"]",
+            "one confirm",
+            "one done",
+            "two confirm",
+            "two done"
+        ]
+    );
+    assert!(
+        screen.contains("Cleaned together: 3 items moved to Trash, 2 failed"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_question_names_every_page_and_says_why_one_is_left_out() {
+    let log = Log::default();
+    let mut events = VecDeque::from([PAUSE]);
+    events.extend(keys("C"));
+    events.extend([PAUSE; 5]);
+    events.push_back(Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    let (code, _, screen) = drive(
+        vec![picker("one", 2, false, &log), picker("two", 3, true, &log)],
+        events,
+    );
+    assert_eq!(code, 130);
+    for text in [
+        "Move to Trash · 2 items, 20 B",
+        "[one] 2 items, 20 B",
+        "list of one",
+        "[two] Left out: Another window is open on this page",
+    ] {
+        assert!(screen.contains(text), "{text}: {screen}");
+    }
+    assert_eq!(*log.lock().unwrap(), ["one open []"]);
+}
+
+#[test]
+fn a_selection_on_the_visible_page_alone_needs_no_extra_line() {
+    let log = Log::default();
+    let mut events = VecDeque::from([PAUSE]);
+    events.extend(keys("q"));
+    let (_, _, screen) = drive(vec![picker("one", 2, false, &log)], events);
+    assert!(!screen.contains("Selected:"), "{screen}");
 }

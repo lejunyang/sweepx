@@ -1,7 +1,7 @@
 //! Live junk presentation. Native scanning and mutation remain provider-owned worker operations.
 
 use crate::{BrowserError, BrowserEventSource, TerminalGuard, TerminationFlag};
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Style};
@@ -12,7 +12,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 use sweepx_i18n::Locale;
-use sweepx_model::{ByteValue, EvidenceValue, HumanSizeUnit, ScanSort};
+use sweepx_model::{ByteValue, DecimalU128, EvidenceValue, HumanSizeUnit, ScanSort};
 
 const MAX_ROWS: usize = 16_384;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -33,6 +33,7 @@ pub enum ResultPresentation {
 }
 mod quarantine;
 use quarantine::QuarantineView;
+mod batch;
 mod cleanup_result;
 mod coverage;
 mod files;
@@ -413,6 +414,9 @@ pub struct JunkModel {
     cleaned: u64,
     cleanup_status: String,
     cleanup_result: cleanup_result::CleanupResult,
+    /// Failed cleanups of this view, like `cleaned` for the finished ones.
+    failed: u64,
+    batch: batch::Batch,
     outcome: Option<JunkOutcome>,
     phase: &'static str,
     progress: Option<u64>,
@@ -463,6 +467,8 @@ impl JunkModel {
             cleaned: 0,
             cleanup_status: String::new(),
             cleanup_result: Default::default(),
+            failed: 0,
+            batch: Default::default(),
             outcome: None,
             phase: "rules",
             progress: None,
@@ -613,6 +619,7 @@ impl JunkModel {
                 self.cleanup_status.clear();
             }
             if let Some(error) = error {
+                self.failed += 1;
                 if let Some(row) = self.rows.get_mut(&key) {
                     row.historical = true;
                     row.observed_partial = false;
@@ -938,7 +945,10 @@ impl JunkModel {
             cleaning: !self.trash_pending.is_empty()
                 || self.quarantine.as_ref().is_some_and(|view| view.executing),
             cleaned: self.cleaned,
+            failed: self.failed,
             summary: self.page_summary.clone(),
+            selection: self.selection(),
+            batch: self.batch.answer(),
         }
     }
 
@@ -1531,6 +1541,10 @@ pub fn run_junk_loop<
         {
             provider.forget_missing();
         }
+        if let Some(step) = events.batch_step() {
+            model.batch_step(step, provider);
+            continue;
+        }
         // A bounded producer can temporarily run out of queued events before this batch fills.
         // Give it another drain opportunity after any activity, while still checking keyboard
         // input each tick. The next empty batch restores the idle wait, avoiding a busy loop.
@@ -1553,6 +1567,7 @@ pub fn run_junk_loop<
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Ok(130);
         }
+        model.batch.abandon();
         let scan_query = model.submitted_search(key);
         if let Some(query) = &scan_query {
             match provider.open_directory_results(None, query) {

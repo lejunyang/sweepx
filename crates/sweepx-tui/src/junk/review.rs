@@ -353,6 +353,25 @@ fn caution(model: &JunkModel, preview: &JunkTrashReview) -> String {
     format!("{unread}{programs}{permanent}")
 }
 
+fn target_text(model: &JunkModel, view: &ReviewView) -> String {
+    targets::target_lines(
+        model,
+        &view.keys,
+        std::iter::once(&view.preview.path)
+            .chain(&view.preview.additional_paths)
+            .map(String::as_str),
+    )
+}
+
+/// What this confirmation adds to one question about several pages.
+pub(super) fn batch_text(model: &JunkModel, view: &ReviewView) -> String {
+    format!(
+        "{}\n{}",
+        caution(model, &view.preview),
+        target_text(model, view).trim_end()
+    )
+}
+
 pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
     let view = model.review.as_ref().unwrap();
     let preview = &view.preview;
@@ -460,13 +479,7 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
         })
         .collect()
     } else {
-        targets::target_lines(
-            model,
-            &view.keys,
-            std::iter::once(&preview.path)
-                .chain(&preview.additional_paths)
-                .map(String::as_str),
-        )
+        target_text(model, view)
     };
     let text = format!(
         "{title} · {} {}\n{}: {}\n\n{meaning}\n{}\n\n{actions}\n\n{paths}",
