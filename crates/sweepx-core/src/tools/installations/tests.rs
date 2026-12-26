@@ -1,6 +1,29 @@
 use super::*;
 use std::time::{Duration, UNIX_EPOCH};
 
+/// Writes a program that a test is about to launch.
+///
+/// Another process does the writing. Tests run side by side in this one, and a program that a
+/// neighbor starts meanwhile would inherit the open file for a moment: launching a file that
+/// someone still holds open for writing fails with "Text file busy".
+#[cfg(unix)]
+fn write_launcher(path: &Path, contents: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
 #[test]
 fn rfc3339_formats_a_fixed_instant() {
     // 2026-01-02T03:04:05Z.
@@ -441,7 +464,6 @@ fn discovery_is_self_consistent_on_this_host() {
 #[cfg(unix)]
 #[test]
 fn shared_cache_inventory_fits_one_enumeration_and_keeps_manager_precedence() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let cache = root.join("cache");
@@ -463,8 +485,7 @@ fn shared_cache_inventory_fits_one_enumeration_and_keeps_manager_precedence() {
     );
     let executables = [bin.join("tool-a"), bin.join("tool-b")];
     for executable in &executables {
-        std::fs::write(executable, &script).unwrap();
-        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_launcher(executable, &script);
     }
     std::os::unix::fs::symlink(&executables[0], bin.join("npm")).unwrap();
     let layouts = executables
@@ -637,23 +658,17 @@ fn version_inventory_ignores_host_files_without_inventing_a_broken_installation(
 #[cfg(unix)]
 #[test]
 fn npm_cache_probe_uses_its_sibling_node_instead_of_the_ambient_runtime() {
-    use std::os::unix::fs::PermissionsExt;
     let fixture = tempfile::tempdir().unwrap();
     let npm = fixture.path().join("npm");
     let node = fixture.path().join("node");
-    std::fs::write(
+    write_launcher(
         &npm,
-        b"#!/usr/bin/env node\nthis is deliberately not valid JavaScript\n",
-    )
-    .unwrap();
-    std::fs::write(
+        "#!/usr/bin/env node\nthis is deliberately not valid JavaScript\n",
+    );
+    write_launcher(
         &node,
-        b"#!/bin/sh\nprintf '%s\\n' '/fixture-matching-node-cache'\n",
-    )
-    .unwrap();
-    for path in [&npm, &node] {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+        "#!/bin/sh\nprintf '%s\\n' '/fixture-matching-node-cache'\n",
+    );
     let mut discovery = Discovery::new(ToolDiscoveryLimits::default());
     let answer = discovery.answer(&mut fresh_runner(), &npm, &["config", "get", "cache"], true);
     assert_eq!(answer.as_deref(), Some("/fixture-matching-node-cache"));
@@ -665,9 +680,7 @@ fn npm_cache_probe_uses_its_sibling_node_instead_of_the_ambient_runtime() {
 fn one_cache_query_timeout_preserves_its_command_and_allows_the_next_query() {
     let fixture = tempfile::tempdir().unwrap();
     let stalled = fixture.path().join("stalled-npm");
-    std::fs::write(&stalled, "#!/bin/sh\nexec /bin/sleep 5\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&stalled, std::fs::Permissions::from_mode(0o700)).unwrap();
+    write_launcher(&stalled, "#!/bin/sh\nexec /bin/sleep 5\n");
     let mut runner = ProbeRunner::new(
         super::super::ProbeLimits {
             total_timeout: Duration::from_secs(10),
