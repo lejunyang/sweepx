@@ -305,7 +305,7 @@ impl JunkModel {
             .collect();
         let fallback = JunkGrouping {
             category: "review".into(),
-            category_label: self.text("待单独核验", "Separate review required").into(),
+            category_label: self.text("需要你判断的", "For you to decide").into(),
             owner: "unknown".into(),
             owner_label: self.text("未识别来源", "Unidentified source").into(),
             named_application: false,
@@ -326,7 +326,7 @@ impl JunkModel {
                     ),
                 Location::Items(_, owner) => owner.clone(),
                 Location::Children(key) => self.rows.get(key).map_or_else(
-                    || self.text("候选已移除", "Candidate removed").into(),
+                    || self.text("这一项已经不在了", "No longer there").into(),
                     |row| row.row.path().into(),
                 ),
                 Location::Search => format!("{}: {}", self.text("筛选", "Filter"), view.query),

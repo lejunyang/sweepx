@@ -210,19 +210,19 @@ impl JunkRow for Row {
             reason
         } else if crate::trash_command::reviewed::retained_project_data(candidate) {
             (
-                "包含 Git 已跟踪的文件、嵌套仓库，或 Git 检查未完成，当前保留。",
-                "Retained: holds Git-tracked files or a nested repository, or the Git check did not finish.",
+                "里面有 Git 记录的文件或另一个仓库，或者 Git 没查完，所以不删。确认不要的话，请在项目里自己删。",
+                "Kept: holds files tracked by Git or another repository, or Git could not be checked. If you do not need it, delete it in the project yourself.",
             )
         } else if !self.row.complete() {
             if self.allows_reviewed_trash() {
                 (
-                    "部分内容未读完，大小未完整统计；清理范围包含整个目录。",
-                    "Some contents were not read; size is incomplete. Cleanup includes the entire directory.",
+                    "有些内容没读到，实际会更大。清理时整个目录都会移走。",
+                    "Some contents were not read, so it is larger than shown. Cleaning it moves the entire directory.",
                 )
             } else {
                 (
-                    "部分内容未能读取，统计不完整。",
-                    "Some contents could not be read; accounting is incomplete.",
+                    "有些内容没读到，先不能删。重新检查一次再试。",
+                    "Some contents could not be read, so it cannot be cleaned yet. Check it again and retry.",
                 )
             }
         } else if matches!(
@@ -230,45 +230,45 @@ impl JunkRow for Row {
             "tool.npm-npx" | "tool.pnpm-store"
         ) {
             (
-                "包含包、版本及引用信息，使用专用清理流程。",
-                "Contains package, version and reference information; uses a dedicated cleanup workflow.",
+                "要一个包一个包地清理：展开后挑出不再用的。",
+                "Cleaned package by package: expand it and pick the ones you no longer use.",
             )
         } else if let Some(effect) = cleanup_effect(&candidate.rule_id) {
             effect
         } else if candidate.rule_id == "tool.npm-other-data" {
             (
-                "npm 旧版或其他工具留下的数据，用途尚未确认。",
-                "Legacy npm or other tool data; purpose is unconfirmed.",
+                "npm 旧版或别的工具留下的，不确定还有没有用，所以不删。可以先看看里面的文件。",
+                "Left by an older npm or another tool. It may still be needed, so it is kept. Look at the files inside first.",
             )
         } else if candidate.rule_id.starts_with("tool.")
             && candidate.execution_policy != Policy::NativeRevalidationRequired
         {
             (
-                "部分内容的格式或用途尚未确认，当前保留。",
-                "Retained: the format or purpose of some contents is unconfirmed.",
+                "里面有些东西不确定还有没有用，所以不整个删。请用对应的工具清理。",
+                "Some contents may still be needed, so it is not removed as a whole. Clean it with the tool that owns it.",
             )
         } else {
             match candidate.execution_policy {
                 Policy::NativeRevalidationRequired => (
-                    "应用可能重新生成这些缓存。",
-                    "Applications may rebuild these caches.",
+                    "删掉后应用会重新生成，第一次打开可能慢一些。",
+                    "The application creates these again, so its next start may be slower.",
                 ),
                 Policy::NotChecked => ("尚未检查。", "Not checked yet."),
                 Policy::RequireUserDataSelection => (
                     if self.allows_reviewed_trash() {
-                        "包含应用或用户数据，确认的清理范围是整个目录。"
+                        "里面可能有还要用的数据，先看看里面的文件。清理时整个目录都会移走。"
                     } else {
-                        "包含应用或用户数据，尚不满足通用清理条件。"
+                        "里面有应用或你自己的数据，所以不整个删。请在对应的应用里清理。"
                     },
                     if self.allows_reviewed_trash() {
-                        "Contains application/user data; confirmation includes the entire directory."
+                        "May hold data you still need, so look at the files first. Cleaning it moves the entire directory."
                     } else {
-                        "Contains application or user data not admitted to generic cleanup."
+                        "Holds data of an application or your own, so it is not removed as a whole. Clean it in the application."
                     },
                 ),
                 Policy::ReportOnly | Policy::RequireProjectOwnershipAndActivity => (
-                    "项目可能仍需要这些内容，清理范围包含整个目录。",
-                    "The project may still need these contents; cleanup includes the entire directory.",
+                    "项目还要用的话，得重新构建或安装一次。清理时整个目录都会移走。",
+                    "If you still use the project, it has to be built or installed again. Cleaning it moves the entire directory.",
                 ),
             }
         };

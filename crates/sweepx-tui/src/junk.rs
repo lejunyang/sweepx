@@ -551,7 +551,7 @@ impl JunkModel {
             let waiting = total
                 .saturating_sub(*completed + usize::from(*phase != "queued" && completed < total));
             let phase = match *phase {
-                "validating" => self.text("核验目录身份", "Checking directory identity"),
+                "validating" => self.text("核对目录", "Checking directory identity"),
                 "system" => self.text("系统回收中", "System recycling"),
                 "deleting" => self.text("直接删除中", "Permanently deleting"),
                 _ => self.text("等待执行", "Queued"),
@@ -1003,8 +1003,8 @@ impl JunkModel {
                 .is_some_and(|row| !row.row.report_allows_trash())
         }) {
             self.text(
-                "此项暂不支持直接清理；Enter 可查看文件",
-                "This item cannot be cleaned directly. Enter opens files",
+                "这一项不能直接清理，原因见下方；Enter 查看里面的文件",
+                "This item cannot be cleaned directly, for the reason below. Enter opens files",
             )
         } else {
             self.text(
@@ -1021,13 +1021,13 @@ impl JunkModel {
                 .is_some_and(|row| !row.row.report_allows_trash())
         }) {
             self.text(
-                "所选项证据仅供报告，尚不满足回收条件",
-                "Selected evidence is report-only and does not meet Trash requirements",
+                "选中的里面有不能清理的，原因见下方",
+                "The selection holds something that cannot be cleaned, for the reason below",
             )
         } else {
             self.text(
-                "先完整刷新选中项，再移到回收站",
-                "Complete a refresh of selected rows before moving to Trash",
+                "选中的要先重新检查一次，再移到回收站",
+                "Check the selection again before moving it to the Trash",
             )
         }
     }
@@ -1035,21 +1035,21 @@ impl JunkModel {
     fn phase_label(&self) -> &str {
         match self.phase {
             "rules" => self.text("加载规则", "Loading rules"),
-            "cache" => self.text("读取与核验缓存", "Reading and validating cache"),
-            "cache_write" => self.text("保存扫描事实", "Saving scan facts"),
+            "cache" => self.text("读取上次的结果", "Reading earlier results"),
+            "cache_write" => self.text("保存结果", "Saving results"),
             "discovery" => self.text("查找缓存位置", "Finding cache locations"),
             "supplementary" => self.text(
                 "已检查已知位置，正在补充工具位置",
                 "Known locations checked; looking up additional locations",
             ),
             "traversal" => self.text("扫描", "Scanning"),
-            "formats" => self.text("核验项目文件格式", "Checking project file formats"),
+            "formats" => self.text("检查项目文件", "Checking project file formats"),
             "content" => self.text("比对文件内容", "Comparing file contents"),
             "temporary_objects" => self.text(
                 "核验临时对象与进程引用",
                 "Checking temporary objects and process references",
             ),
-            "git" => self.text("核验 Git", "Checking Git"),
+            "git" => self.text("检查 Git", "Checking Git"),
             "replacement" => self.text("更新结果", "Replacing results"),
             _ => self.phase,
         }
@@ -1131,7 +1131,7 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         // The file analyses have their own view.
         ResultPresentation::Junk
         | ResultPresentation::LargeFiles
-        | ResultPresentation::Duplicates => model.text("垃圾候选", "Junk candidates"),
+        | ResultPresentation::Duplicates => model.text("垃圾", "Junk"),
         ResultPresentation::ManagedCaches => model.text(
             "缓存逐项查看（项目引用与链接线索）",
             "Cache items (project references and link clues)",
@@ -1149,7 +1149,7 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         Paragraph::new(format!(
             "{title} · {} · {} {} · {} {} · {progress}\n{}",
             model.status(),
-            model.text("候选", "candidates"),
+            model.text("项", "items"),
             model.rows.len(),
             model.text("已选", "selected"),
             model.marked.len(),
@@ -1363,7 +1363,7 @@ fn rule_label(rule: &str, locale: Locale) -> &str {
         | "windows.chromium-shader-cache" => ("浏览器缓存目录", "Browser cache directory"),
         "linux.stale-temp-object" => ("临时对象", "Temporary object"),
         "macos.browser-state-diagnostics" | "tool.osdk-data" => {
-            ("用户数据：待单独核验", "User data: separate review")
+            ("用户数据：先看再决定", "User data: look first")
         }
         "tool.npm-other-data" => (
             "npm 旧版及其他数据：待确认",
