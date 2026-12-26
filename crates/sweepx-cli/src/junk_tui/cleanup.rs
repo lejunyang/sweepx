@@ -4,8 +4,9 @@ use crate::trash_command::progress::{Shared, Snapshot};
 use std::time::{Duration, Instant};
 
 pub(super) const MAX_QUEUED: usize = 4096;
-type Execute =
-    Box<dyn FnOnce(&JunkSessionCandidate, &CancellationToken) -> Result<(), String> + Send>;
+/// `None` stands for a move to Trash.
+pub(super) type Outcome = Result<Option<RemovedSpace>, String>;
+type Execute = Box<dyn FnOnce(&JunkSessionCandidate, &CancellationToken) -> Outcome + Send>;
 pub(super) struct Job {
     row: Arc<Row>,
     execute: Execute,
@@ -28,10 +29,7 @@ impl Provider {
     pub(super) fn queue_cleanup(
         &mut self,
         rows: Vec<Arc<Row>>,
-        execute: impl Fn(&JunkSessionCandidate, &CancellationToken) -> Result<(), String>
-        + Send
-        + Sync
-        + 'static,
+        execute: impl Fn(&JunkSessionCandidate, &CancellationToken) -> Outcome + Send + Sync + 'static,
         pause: JunkAutoRefreshPause,
     ) -> Result<(), String> {
         if self.trash_cancel.is_cancelled() && !self.cleanup_targets.is_empty() {
@@ -154,6 +152,7 @@ impl Provider {
             Err(error) => {
                 for key in std::mem::take(&mut self.cleanup_targets).into_keys() {
                     self.pending.push_back(JunkEvent::TrashResult {
+                        removed: None,
                         key,
                         error: Some(error.to_string()),
                     });

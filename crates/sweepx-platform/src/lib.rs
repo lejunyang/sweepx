@@ -45,6 +45,7 @@ pub mod directory_changes;
 /// Nonblocking native I/O admission shared by scanning and private storage.
 pub mod native_handles;
 pub mod privilege;
+pub mod removal;
 pub mod storage;
 
 pub use content::{RegularFileStreamRequest, RegularFileStreamResult, stream_bound_regular_file};

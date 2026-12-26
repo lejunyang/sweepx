@@ -1,4 +1,4 @@
-name: Probe the Recycle Bin on Windows
+name: Probe removal on Windows and macOS
 on:
   push:
     branches: ['probe/recycle-bin']
@@ -6,16 +6,22 @@ permissions:
   contents: read
 jobs:
   probe:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, feature: backend-windows }
+          - { os: macos-latest, feature: backend-macos }
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false }
-      - name: Platform
-        run: cargo test --locked -p sweepx-platform --features backend-windows activity -- --test-threads 1 --nocapture
-      - name: Core
+      - name: Removal
+        run: cargo test --locked -p sweepx-platform --features ${{ matrix.feature }} removal -- --test-threads 1 --nocapture
+      - name: Program tests
         if: always()
-        run: cargo test --locked -p sweepx-core --lib tools -- --test-threads 1 --nocapture
-      - name: Recycle Bin
+        run: cargo test --locked -p sweepx-cli --bin sweepx -- --test-threads 4
+      - name: Real Trash
         if: always()
-        run: cargo test --locked -p sweepx-cli --test recycle_bin -- --ignored --test-threads 1 --nocapture
+        run: cargo test --locked -p sweepx-cli --bin sweepx native_trash_gives -- --ignored --nocapture

@@ -3,16 +3,18 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use sweepx_core::{CoreContext, ScanRequest, scan_for_tui_with_store};
+use sweepx_core::{CancellationToken, CoreContext, ScanRequest, scan_for_tui_with_store};
 use sweepx_i18n::Locale;
 use sweepx_model::{HumanSizeUnit, ScanSort, ScannedEntry};
 use sweepx_tui::{
-    BrowserModel, BrowserTrash, BrowserTrashReview, PageExit, PageHost, ScopeAnswer, ScopeChoice,
-    ScopeFolder, WorkspacePage, run_browser_page, run_scope_picker, run_workspace,
+    BrowserModel, BrowserTrash, BrowserTrashReview, EmptiedItems, MovedItems, PageExit, PageHost,
+    ScopeAnswer, ScopeChoice, ScopeFolder, SessionTrash, WorkspacePage, run_browser_page,
+    run_scope_picker, run_workspace,
 };
 
-use crate::trash_command::{TrashCandidate, TrashError};
+use crate::trash_command::{TrashCandidate, TrashError, moved};
 use crate::{file_tui, junk_tui, tui_adapter::tui_detail_rescan_provider};
 
 /// Smallest file sizes on offer for duplicates, and the one to start with. Below it, comparing
@@ -90,11 +92,44 @@ pub(crate) fn run(
             duplicates(&context, &roots, opened, unit, sort, host)
         }),
     ];
-    match run_workspace(locale, pages, page) {
+    match run_workspace(locale, unit, pages, page, Arc::new(MovedToTrash)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("{error}");
             ExitCode::from(8)
+        }
+    }
+}
+
+/// Items that [`crate::trash_command`] moved in this process, on whichever page.
+struct MovedToTrash;
+
+impl SessionTrash for MovedToTrash {
+    fn moved(&self) -> MovedItems {
+        let summary = moved::summary();
+        MovedItems {
+            items: summary.items,
+            bytes: summary.bytes,
+            partial_size: summary.partial_size,
+        }
+    }
+
+    fn empty(&self, stop: &AtomicBool, done: &dyn Fn(usize)) -> EmptiedItems {
+        let cancel = CancellationToken::new();
+        let emptied = moved::empty(&cancel, |count| {
+            if stop.load(Ordering::Relaxed) {
+                cancel.cancel();
+            }
+            done(count);
+        });
+        EmptiedItems {
+            items: emptied.items,
+            freed: emptied.freed,
+            failures: emptied
+                .failures
+                .into_iter()
+                .map(|(path, reason)| (path.display().to_string(), reason))
+                .collect(),
         }
     }
 }

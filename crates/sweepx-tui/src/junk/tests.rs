@@ -686,6 +686,7 @@ impl JunkProvider for Provider {
         self.trashed.push(keys.to_vec());
         for key in keys {
             self.events.push_back(JunkEvent::TrashResult {
+                removed: None,
                 key: key.clone(),
                 error: None,
             });
@@ -1430,6 +1431,7 @@ fn failed_trash_retains_historical_row_and_requires_refresh() {
     }
     model.trash_pending.insert("a".into());
     model.apply(JunkEvent::TrashResult {
+        removed: None,
         key: "a".into(),
         error: Some("identity changed".into()),
     });

@@ -35,7 +35,7 @@ CLI 和 TUI 支持 `zh-CN` 与 `en-US`。它们会从 locale 环境自动选择�
 
 macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析统一纳入系统卷与数据卷，报告和 TUI 使用相同的卷准入规则。`/Users`、`/Applications` 等入口保留；系统 firmlink 映射中的重复入口经原生对象、文件系统和挂载身份核验后只统计一次，普通目录 TUI 标明“已从其他路径统计”。无权限、消失和其他卷的条目保留原因，缺少大小显示 `—`；其他卷仍需独立根准入。内容读取和回收继续逐项重验原生身份。普通浏览的子目录列表、大小和降序排列继续实时更新。详见[两卷扫描与去重设计](docs/architecture/scanner-and-cache.md)。
 
-npx 工具可用 `sweepx npx-cache` 查看实际版本与包含依赖的安装大小；`--package NAME --older-versions` 预览保留最高已安装版本的计划，加 `--trash` 放入回收站，也可用 `--entry ID` 选择整套安装。活动或原生校验不可用时拒绝回收；多包安装不能拆删。详见 [CLI 说明](site/cli.md#npx-cache)。
+npx 工具可用 `sweepx npx-cache` 查看实际版本与包含依赖的安装大小；`--package NAME --older-versions` 预览保留最高已安装版本的计划，加 `--trash` 放入回收站，也可用 `--entry ID` 选择整套安装。有程序正在使用或无法核对时拒绝回收，三个系统都支持；多包安装不能拆删。详见 [CLI 说明](site/cli.md#npx-cache)。
 
 Chrome 基础模型可用 `sweepx browser-model` 查看版本；`--trash` 在 Chrome 完全退出后回收已识别载荷，`--disable-download-config /absolute/new.mobileconfig` 导出专用禁用策略。该入口只生成配置文件，不自动写入或安装系统策略；安装后需在 `chrome://policy` 核验值为 1。
 
@@ -66,7 +66,7 @@ irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 
 ### 发布门禁
 
-普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；`main` 上的文档会独立部署 GitHub Pages。只有 HEAD commit message 包含字面量 `[publish]` 时，才会发布二进制和 crates.io 包。GitHub Release 与 Pages 使用仓库自带的 `GITHUB_TOKEN`；crates.io 需要在受保护的 `crates-io` environment 中配置 `CARGO_REGISTRY_TOKEN`。完整步骤见 [RELEASING.md](RELEASING.md)。
+普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；`main` 上的文档会独立部署 GitHub Pages。只有 HEAD commit message 包含字面量 `[publish]` 时，才会发布二进制和 crates.io 包。GitHub Release 与 Pages 使用仓库自带的 `GITHUB_TOKEN`；crates.io 通过 Trusted Publishing 发布，不需要存 token，任务在受保护的 `crates-io` environment 中运行。完整步骤见 [RELEASING.md](RELEASING.md)。
 
 ## 运行只读能力
 

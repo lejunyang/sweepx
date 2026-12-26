@@ -22,13 +22,21 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use sweepx_i18n::Locale;
+use sweepx_model::HumanSizeUnit;
 use unicode_width::UnicodeWidthStr;
 
 use crate::live::sanitize_terminal_text;
 use crate::{BrowserError, BrowserEventSource, PageState, TerminalGuard, TerminationFlag};
 
+mod session_trash;
+use session_trash::TrashPanel;
+pub use session_trash::{EmptiedItems, MovedItems, SessionTrash};
+
 /// Digits select pages, so a workspace never holds more than nine.
 pub const MAX_WORKSPACE_PAGES: usize = 9;
+
+/// Same key on every page, so no page uses it for itself.
+const EMPTY_TRASH: char = 'E';
 
 /// How often the frame looks for keys and repaints while nothing happens.
 const IDLE_WAIT: Duration = Duration::from_millis(50);
@@ -142,6 +150,8 @@ enum PageMessage {
     KeyTaken,
     /// The pending key selects another page.
     Switch(usize),
+    /// The pending key asks to remove for good what the session moved to the Trash.
+    EmptyTrash,
     Painted,
     Ended(Result<PageExit, String>),
 }
@@ -237,6 +247,10 @@ impl BrowserEventSource for PageEvents {
         };
         if let Some(target) = self.switch_target(&key) {
             self.outbox.send(PageMessage::Switch(target));
+            return Ok(None);
+        }
+        if key.code == KeyCode::Char(EMPTY_TRASH) && !self.typing {
+            self.outbox.send(PageMessage::EmptyTrash);
             return Ok(None);
         }
         self.outbox.send(PageMessage::KeyTaken);
@@ -406,6 +420,7 @@ struct Workspace {
     exit: Option<PageExit>,
     notes: Vec<String>,
     cleanups: Arc<Mutex<Cleanups>>,
+    trash: Option<TrashPanel>,
 }
 
 impl Workspace {
@@ -439,7 +454,17 @@ impl Workspace {
             exit: None,
             notes: Vec::new(),
             cleanups: Arc::default(),
+            trash: None,
         })
+    }
+
+    /// Room of a page below the page bar and, while there is one, the notice line.
+    fn page_area(&self, terminal: Size) -> Size {
+        let notice = self.trash.as_ref().and_then(TrashPanel::notice).is_some();
+        Size {
+            width: terminal.width,
+            height: terminal.height.saturating_sub(1 + u16::from(notice)),
+        }
     }
 
     fn text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
@@ -542,6 +567,10 @@ impl Workspace {
     }
 
     /// Another page still moving files to Trash; leaving now would stop it halfway.
+    fn emptying_trash(&self) -> bool {
+        self.trash.as_ref().is_some_and(TrashPanel::is_emptying)
+    }
+
     fn cleaning_elsewhere(&self, page: usize) -> Option<usize> {
         self.slots.iter().enumerate().position(|(index, slot)| {
             index != page && slot.running.is_some() && slot.shared.surface().state.cleaning
@@ -549,6 +578,12 @@ impl Workspace {
     }
 
     fn request_exit(&mut self, page: usize, exit: PageExit) {
+        if exit.code < 128 && !self.quit_warning && self.emptying_trash() {
+            self.notes.extend(exit.notes);
+            self.open(page);
+            self.quit_warning = true;
+            return;
+        }
         // Ctrl-C and termination always win; an ordinary quit first shows unfinished cleanup.
         if exit.code < 128
             && !self.quit_warning
@@ -577,6 +612,12 @@ impl Workspace {
                 self.waiting = Waiting::Nothing;
                 if page == self.active && target != self.active {
                     self.open(target);
+                }
+            }
+            PageMessage::EmptyTrash => {
+                self.waiting = Waiting::Nothing;
+                if let Some(trash) = &mut self.trash {
+                    trash.open();
                 }
             }
             PageMessage::Painted => {
@@ -626,6 +667,15 @@ impl Workspace {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if let Some(trash) = &mut self.trash {
+            if trash.is_open() && is_interrupt(&key) {
+                self.exit = Some(interrupted());
+                return;
+            }
+            if trash.key(&key) {
+                return;
+            }
+        }
         let Some(running) = &self.slots[self.active].running else {
             if is_interrupt(&key) {
                 self.exit = Some(interrupted());
@@ -641,6 +691,9 @@ impl Workspace {
     }
 
     fn close(&mut self) {
+        if let Some(trash) = &mut self.trash {
+            trash.close();
+        }
         for slot in &self.slots {
             if let Some(page) = &slot.running {
                 page.termination.0.store(CLOSE_PAGE, Ordering::Release);
@@ -666,9 +719,22 @@ impl Workspace {
     }
 
     fn render(&self, frame: &mut Frame<'_>) {
-        let [bar, body] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(frame.area());
+        let area = frame.area();
+        let page = self.page_area(area.as_size()).height;
+        let [bar, notice, body] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(page),
+        ])
+        .areas(area);
         self.render_bar(frame, bar);
+        if let Some(trash) = &self.trash {
+            trash.render_notice(frame, notice);
+            if trash.is_open() {
+                trash.render(frame, body);
+                return;
+            }
+        }
         let slot = &self.slots[self.active];
         if let Some(failure) = &slot.failure {
             frame.render_widget(
@@ -770,13 +836,6 @@ fn panic_text(panic: &(dyn Any + Send)) -> String {
     format!("internal error: {detail}")
 }
 
-fn page_area(size: Size) -> Size {
-    Size {
-        width: size.width,
-        height: size.height.saturating_sub(1),
-    }
-}
-
 /// Runs the workspace on an injected terminal until the user quits or a signal arrives.
 ///
 /// Pages are told to stop before this returns, but not waited for: [`run_workspace`] restores the
@@ -787,7 +846,7 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
     events: &mut E,
     termination: &T,
 ) -> Result<u8, BrowserError> {
-    workspace.resize(page_area(terminal.size()?));
+    workspace.resize(workspace.page_area(terminal.size()?));
     workspace.open(workspace.active);
     for index in 0..workspace.slots.len() {
         if index != workspace.active && workspace.slots[index].page.background {
@@ -805,7 +864,10 @@ fn run_loop<B: Backend, E: BrowserEventSource, T: TerminationFlag>(
             workspace.notes.extend(exit.notes);
             return Ok(exit.code);
         }
-        workspace.resize(page_area(terminal.size()?));
+        if let Some(trash) = &mut workspace.trash {
+            trash.update();
+        }
+        workspace.resize(workspace.page_area(terminal.size()?));
         // Keys are handed over one at a time. A key typed ahead after a page switch must reach
         // the newly opened page, never the one that was still on screen when it was typed.
         let wait = match workspace.waiting {
@@ -855,13 +917,17 @@ fn poll<E: BrowserEventSource, T: TerminationFlag>(
 /// Opens the pages on the current terminal and returns the process exit code.
 ///
 /// The first page is shown at once. Pages marked [`WorkspacePage::in_background`] start with it,
-/// the others when first opened. Number keys, Tab and Shift-Tab switch pages.
+/// the others when first opened. Number keys, Tab and Shift-Tab switch pages. `trash` knows what
+/// the pages move to the Trash, so that it can be removed for good from any of them.
 pub fn run_workspace(
     locale: Locale,
+    unit: HumanSizeUnit,
     pages: Vec<WorkspacePage>,
     first: usize,
+    trash: Arc<dyn SessionTrash>,
 ) -> Result<u8, BrowserError> {
     let mut workspace = Workspace::new(locale, pages)?;
+    workspace.trash = Some(TrashPanel::new(trash, locale, unit));
     workspace.active = first.min(workspace.slots.len() - 1);
     let result = (|| {
         #[cfg(unix)]

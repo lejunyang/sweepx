@@ -1,6 +1,8 @@
 //! Explicit directory removal through retained native handles, never pathname recursion.
 use crate::CancellationToken;
+use crate::EntryIdentity;
 use crate::native_handles::HandleLease;
+use crate::removal::PROTECTION_MARKER;
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -8,7 +10,7 @@ use std::mem::{MaybeUninit, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::path::{Component, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 use sweepx_model::{
     IdentityEvidence, NativeAbsolutePath, NativeName, NativePathComponent, ObjectType, ScannedEntry,
 };
@@ -39,7 +41,7 @@ const REFUSED: u32 =
     FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 const READ: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
-struct Held {
+pub(crate) struct Held {
     file: File,
     // Close the actual handle before refunding shared admission.
     _lease: HandleLease,
@@ -210,27 +212,9 @@ fn open_child(parent: &Held, name: &[u16], directory: bool, deleting: bool) -> i
     Ok(held)
 }
 
-fn source_root(
-    entry: &ScannedEntry,
-    cancel: &CancellationToken,
-    deleting: bool,
-) -> io::Result<(Held, u64)> {
-    check_cancel(cancel)?;
-    if entry.object_type != ObjectType::Directory
-        || !entry.coverage.complete
-        || entry.coverage.details_lost
-    {
-        return Err(error("current native directory observation required"));
-    }
-    let locator = entry
-        .executable_native_locator()
-        .map_err(|_| error("invalid native locator"))?
-        .ok_or_else(|| error("native locator unavailable"))?;
-    let Some(NativeAbsolutePath::WindowsUtf16(root)) = &locator.scan_root_absolute_path else {
-        return Err(error("Windows native root required"));
-    };
-    let root = PathBuf::from(std::ffi::OsString::from_wide(root));
-    let mut components = root.components();
+/// Splits an absolute path on a local drive into the drive letter and its component names.
+fn drive_components(path: &Path) -> io::Result<(u8, Vec<Vec<u16>>)> {
+    let mut components = path.components();
     let Some(Component::Prefix(prefix)) = components.next() else {
         return Err(error("drive root required"));
     };
@@ -249,16 +233,18 @@ fn source_root(
             _ => Err(error("invalid absolute root component")),
         })
         .collect::<io::Result<Vec<_>>>()?;
-    if names.is_empty() && locator.entry == locator.scan_root {
-        return Err(error("filesystem root deletion refused"));
-    }
+    Ok((drive, names))
+}
+
+/// Opens the root directory of a local NTFS drive and returns it with its volume serial number.
+fn open_drive(drive: u8) -> io::Result<(Held, u64)> {
     let lease = HandleLease::acquire_io()?;
     let file = OpenOptions::new()
         .access_mode(READ)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(format!("{}:\\", drive as char))?;
-    let mut current = Held {
+    let current = Held {
         file,
         _lease: lease,
     };
@@ -286,6 +272,59 @@ fn source_root(
             "native directory binding currently requires local NTFS",
         ));
     }
+    Ok((current, volume))
+}
+
+/// Opens `path` for removal, component by component and without entering links.
+pub(crate) fn open_for_removal(
+    path: &Path,
+    expected: &EntryIdentity,
+    cancel: &CancellationToken,
+) -> io::Result<(Held, u64)> {
+    let (drive, names) = drive_components(path)?;
+    let (mut current, volume) = open_drive(drive)?;
+    let Some((last, parents)) = names.split_last() else {
+        return Err(error("filesystem root deletion refused"));
+    };
+    for name in parents {
+        check_cancel(cancel)?;
+        current = open_child(&current, name, true, false)?;
+        observe(&current, Some(volume), true, false)?;
+    }
+    let selected = open_child(&current, last, false, true)?;
+    let id = observe(&selected, Some(volume), false, false)?.0;
+    if EntryIdentity::from_windows_file_id(id.VolumeSerialNumber, id.FileId.Identifier) != *expected
+    {
+        return Err(error("the object changed since it was selected"));
+    }
+    Ok((selected, volume))
+}
+
+fn source_root(
+    entry: &ScannedEntry,
+    cancel: &CancellationToken,
+    deleting: bool,
+) -> io::Result<(Held, u64)> {
+    check_cancel(cancel)?;
+    if entry.object_type != ObjectType::Directory
+        || !entry.coverage.complete
+        || entry.coverage.details_lost
+    {
+        return Err(error("current native directory observation required"));
+    }
+    let locator = entry
+        .executable_native_locator()
+        .map_err(|_| error("invalid native locator"))?
+        .ok_or_else(|| error("native locator unavailable"))?;
+    let Some(NativeAbsolutePath::WindowsUtf16(root)) = &locator.scan_root_absolute_path else {
+        return Err(error("Windows native root required"));
+    };
+    let root = PathBuf::from(std::ffi::OsString::from_wide(root));
+    let (drive, names) = drive_components(&root)?;
+    if names.is_empty() && locator.entry == locator.scan_root {
+        return Err(error("filesystem root deletion refused"));
+    }
+    let (mut current, volume) = open_drive(drive)?;
     for (index, name) in names.iter().enumerate() {
         check_cancel(cancel)?;
         current = open_child(
@@ -400,6 +439,10 @@ fn next_batch(
     }
 }
 
+fn is_protection_marker(name: &[u16]) -> bool {
+    String::from_utf16_lossy(name).eq_ignore_ascii_case(PROTECTION_MARKER)
+}
+
 struct Frame {
     held: Held,
     names: VecDeque<Vec<u16>>,
@@ -442,6 +485,23 @@ pub fn remove_selected_directory(
 ) -> io::Result<u64> {
     let (root, volume) = source_root(entry, cancel, true)
         .map_err(|cause| io::Error::new(cause.kind(), format!("native source binding: {cause}")))?;
+    remove_opened(root, volume, cancel, progress)
+}
+
+/// Removes an opened file or directory with everything below it. Same guarantees and partial
+/// outcomes as [`remove_selected_directory`].
+pub(crate) fn remove_opened(
+    root: Held,
+    volume: u64,
+    cancel: &CancellationToken,
+    progress: impl Fn(u64),
+) -> io::Result<u64> {
+    if observe(&root, Some(volume), false, false)?.1 & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        check_cancel(cancel)?;
+        dispose(root)?;
+        progress(1);
+        return Ok(1);
+    }
     let mut stack = vec![Frame {
         held: root,
         names: VecDeque::new(),
@@ -458,6 +518,12 @@ pub fn remove_selected_directory(
             parent.names = next_batch(&parent.held, buffer, cancel).map_err(|cause| {
                 io::Error::new(cause.kind(), format!("native enumeration: {cause}"))
             })?;
+            if parent.names.iter().any(|name| is_protection_marker(name)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "a .sweepx-protect file protects this directory",
+                ));
+            }
         }
         if let Some(name) = parent.names.pop_front() {
             let child = open_child(&parent.held, &name, false, true).map_err(|cause| {
