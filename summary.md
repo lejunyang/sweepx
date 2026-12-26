@@ -3,6 +3,8 @@
 Updated: 2026-08-27
 Branch: `main`
 
+> 2026-12-26: `cleaner`, `explain`, `status`, `cancel`, `cache` and `capabilities`, and the scan records they read, were removed. What follows is the August hand-off as written, not current behavior.
+
 ## Product constraints
 
 - Keep one executable entry point: `sweepx`; enter the interactive browser with `sweepx scan --tui`.

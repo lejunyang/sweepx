@@ -38,9 +38,7 @@ Accept exactly one JSON object on stdout for a bounded command:
 }
 ```
 
-Allow these v1 `kind` values: `scan.result`, `explanation.result`, `plan.result`, `execution.result`, `recovery.result`, `cancel.result`, `status.result`, `capabilities.result`, `cleaner.result`, `audit.result`, and `cache.status.result`. `approval.result` is an internal typed Broker response after trusted foreground input; it is not a JSON/NDJSON mode for `approve`. Allow these statuses: `ok`, `partial`, `blocked`, `authorization_required`, `stale`, `failed`, `needs_reconciliation`, `cancelled`, and `unsupported`.
-
-Validate `status.result.data`, `cancel.result.data`, and `cache.status.result.data` against their exact published branches. Status data is the complete public operation view. Cancel data contains `operationId`, `disposition`, `canCancel=false`, and nullable `operation`; `not_found` and `unsupported` require null, while `already_terminal` requires the complete view. Cache-status data contains only aggregate cache facts and typed health/warning/error values: never interpret `available` as live filesystem freshness, and never accept a cache entry, preview payload, or path as authority. Reject unknown data fields.
+Allow these v1 `kind` values: `scan.result`, `explanation.result`, `plan.result`, `execution.result`, `recovery.result`, and `audit.result`. `approval.result` is an internal typed Broker response after trusted foreground input; it is not a JSON/NDJSON mode for `approve`. Allow these statuses: `ok`, `partial`, `blocked`, `authorization_required`, `stale`, `failed`, `needs_reconciliation`, `cancelled`, and `unsupported`.
 
 Treat `/v1` as an additive-only major family. Allow unknown optional fields and preserve them when relaying signed/canonical artifacts. Reject an unknown required feature, schema major, or enum affecting identity, scope, risk, completeness, protection, action, or outcome. Never silently rewrite an immutable artifact. JSON output is not an executable plan import. Agent execution accepts only Core's internal `planId` and the Broker's opaque `approvalId`; although the product's separate `--dangerously-delete` authorization may run noninteractively, this Skill never invokes it.
 
@@ -48,7 +46,7 @@ Record CLI/Core version, host instance, current user, scanner semantics, safety-
 
 ## Streaming NDJSON
 
-The current CLI rejects `scan --format ndjson` before scanning because the scan still has no qualified live event sink. Linux can replay only an already-completed durable journal through `sweepx --format ndjson status --operation-id ID --watch [--after SXCUR1_CURSOR]`; it does not wait for progress, create a background operation, or support cancellation. Do not consume, emulate, or reinterpret the Core's internal in-memory progress vector as NDJSON. Use bounded `--format json` for current scans. `cache status --format ndjson` is always a usage error before state/cache access.
+The current CLI rejects `scan --format ndjson` before scanning because the scan still has no qualified live event sink. Do not consume, emulate, or reinterpret the Core's internal in-memory progress vector as NDJSON. Use bounded `--format json` for current scans.
 
 Accept one complete JSON object per line:
 
@@ -73,7 +71,7 @@ Accept a phase only from `detect|analyze|plan|authorize|revalidate|execute|recon
 
 Delivery is at least once. Deduplicate only byte/semantic-identical events by `(streamId, sequence)`, then require strictly increasing decimal-string sequences. Reject conflicting duplicates, unexplained gaps/regressions, malformed JSON, schema mismatch, early EOF, incompatible terminal envelopes, or a stream without exactly one durable `operation.terminal`. On `stream.reset_required`, read the referenced status snapshot and continue from its returned cursor; never interpret the missing interval as empty. Resume a watch only with the last verified durable opaque cursor; never construct one. Keep stderr diagnostic-only.
 
-Any incomplete or contradictory stream means effects are unknown: stop new mutation and query `status` or `recover`.
+Any incomplete or contradictory stream means effects are unknown: stop new mutation and query `recover`.
 
 ## Event vocabulary
 

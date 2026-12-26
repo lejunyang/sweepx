@@ -1,5 +1,7 @@
 # SweepX CLI、TUI 与 Cleaner 插件架构
 
+> 2026-12-26：诊断命令 `cleaner`、`explain`、`status`、`cancel`、`cache`、`capabilities` 和它们读取的扫描记录（SQLite journal、operation snapshot、preview cache）已经去掉，`scan` 只打印结果。本文写到它们的地方是当时的设计或历史记录，不是现在的行为；现在的命令见 [site/cli.md](../../site/cli.md)。
+
 状态：v1 设计稿。设计截点：2026-08-26。
 
 实现接缝更新（2026-10-01）：`sweepx-core` 已移除对终端浏览器的依赖，CLI 的 `tui_adapter` 模块连接现有 TUI provider 与 scanner 详情 API，保留身份复验、取消、有界进度和终态处理。没有命令或调用者的 core JSON 浏览封装已移除；TUI 库自己的只读 JSON 视图仍保留。这里的实现更新不意味着下文提出的通用计划执行链已交付。

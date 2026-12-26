@@ -16,29 +16,14 @@ SweepX 当前的安全性首先来自显式能力与类型边界：大部分表�
 | 用户选择根 | `scan` 只接受显式绝对路径 |
 | 遍历 | Linux 使用 metadata/no-follow 语义；macOS 使用 handle-bound traversal；Windows 使用 handle-relative traversal；三者都记录边界 |
 | 错误与不完整性 | 权限、挂载、链接和资源限制不会伪装成空或已完成 |
-| 导入输入 | `scan.result` JSON 必须是绝对路径并受 byte/row 上限约束 |
-| 导入可信度 | provenance 降级为 stale preview，coverage 强制 incomplete/not revalidated |
-| `cache status` | 只读检查现有 preview cache 结构与健康；缺失时返回 `absent`，且不创建目录 |
 | TUI | 导航之外仅允许 `d`/`Delete` 选择单项 Trash；退出全屏后确认并重验，symlink/reparse/root 禁止操作 |
-| Cleaner | 只读 metadata，兼容性失败关闭 |
 | 能力表达 | unsupported、degraded、report_only、disabled 分开报告 |
 
-当前 CLI 不请求提权，不调用清理管理器，也不因 read error 自动扩大范围。这里的“只读”针对扫描目标。Linux 可在 SweepX state directory 写 bounded SQLite event journal，并以单事务保存完整流与 terminal snapshot；macOS 与 Windows 写 legacy terminal snapshot，Windows state directory 强制 current-user-private DACL、owner 校验并拒绝任一路径组件为 reparse point。`scan --no-state` 可显式跳过三平台的 operation-state 写入，并与 `--state-dir` 冲突。Linux 的 Core status journal-first，并支持 degraded 的 `sweepx --format ndjson status --operation-id ID --watch [--after SXCUR1]` completed replay：它只重放已完成且已持久化的 stream，先做一次同 snapshot 全量校验，再按每页最多 1024 条事件续读；unknown 但语法有效的 cursor 返回 `stream.reset_required`，malformed cursor/usage 返回 usage error。`cache status` 则只读取现有 preview cache：检查范围限于 `preview-cache/current.json`、current generation、`generations/` 与 `quarantine/` 的浅层结构、近似字节数和健康状态；缺失 state/cache 返回 `absent` 且不创建目录，NDJSON 是 usage error。它不会触发 scan、repair、quarantine 或 rebuild，也不会暴露 cache 条目或 path 内容。由于事件仍在 scan 后批量构造，completed replay 不是 live，不等待新事件，不创建后台 operation，也不支持 cancel。这不代表 live sink、runtime qualification 或 mutation qualification；这些状态写入都不修改扫描目标。
+当前 CLI 不请求提权，不调用清理管理器，也不因 read error 自动扩大范围。扫描只读目标，结果打印出来就结束，不另存记录。
 
-## 导入报告为什么只能 report-only
+## 扫描报告不能用来删除
 
-一个 JSON 文件记录的是过去的观察，不能证明路径现在仍指向同一个对象。`explain` 与 TUI 在导入时主动丢弃 live 权威：
-
-```text
-scan.result JSON
-  -> bounded parse
-  -> stale preview provenance
-  -> incomplete + not revalidated coverage
-  -> explanation / view only
-  -> no executable candidate
-```
-
-这阻止了 `old report -> current delete`。即使 JSON 来自刚完成的本机扫描，导入边界仍按不可信执行输入处理。
+一个 JSON 文件记录的是过去的观察，不能证明路径现在仍指向同一个对象。没有命令会读取旧报告再去删除：每次清理都对着现在的文件重新核对。
 
 ## P3 library-only 安全模型
 

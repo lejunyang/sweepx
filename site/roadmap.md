@@ -4,6 +4,8 @@ title: 路线图
 
 # 路线图
 
+> 2026-12-26：诊断命令 `cleaner`、`explain`、`status`、`cancel`、`cache`、`capabilities` 和它们读取的扫描记录（SQLite journal、operation snapshot、preview cache）已经去掉，`scan` 只打印结果。本文写到它们的地方是当时的设计或历史记录，不是现在的行为；现在的命令见 [CLI](/cli)。
+
 路线图是能力与证据门槛，不是发布日期。代码可以先落地，阶段仍可能因为跨平台、基准、故障注入或安全证据不完整而未完成。
 
 > [!CAUTION]

@@ -16,29 +16,14 @@ SweepX safety starts with explicit capability and type boundaries. Scanning rema
 | User-selected roots | `scan` accepts explicit absolute paths only |
 | Traversal | Linux uses metadata/no-follow semantics, macOS uses handle-bound traversal, and Windows uses handle-relative traversal; all record boundaries |
 | Errors and incompleteness | Permission, mount, link, and resource limits do not masquerade as empty or complete |
-| Imported input | `scan.result` JSON must use an absolute path and stay within byte/row bounds |
-| Imported trust | Provenance becomes stale preview and coverage is forced incomplete/not revalidated |
 | TUI | `d` / `Delete` selects one item for Trash; full-screen mode exits before confirmation and live identity revalidation |
-| `cache status` | Reads existing preview-cache structure and health only; missing state/cache returns `absent` and creates nothing |
-| Cleaner | Metadata only, with fail-closed compatibility checks |
 | Capability language | unsupported, degraded, report_only, and disabled remain distinct |
 
-The current executable does not request elevation, invoke cleanup managers, or expand scope after a read error. Linux may write a bounded SQLite event journal under the SweepX state directory and persist the complete stream plus terminal snapshot in one transaction; macOS and Windows write legacy terminal snapshots, with a current-user-private DACL, ownership check, and per-component reparse-point rejection enforced for the Windows state directory. `scan --no-state` explicitly skips operation-state writes on all three platforms and conflicts with `--state-dir`. Linux Core status is journal-first and supports degraded completed replay through `sweepx --format ndjson status --operation-id ID --watch [--after SXCUR1]`: it replays only completed, persisted streams, performs one same-snapshot full validation, then returns pages of at most 1024 events; an unknown but syntactically valid cursor yields `stream.reset_required`, while malformed cursor usage remains a usage error. `cache status` only reads existing preview cache state: it inspects `preview-cache/current.json`, the pointer-selected current generation file, and the flat `generations/` and `quarantine/` directories for bounded structure, approximate bytes, and health signals; missing state/cache returns `absent` with exit 0 and does not create any directory, and `--format ndjson` is a usage error. It does not trigger scan, repair, quarantine, or rebuild, and it does not expose cached preview entries or path contents. Because events are still constructed after the scan, that replay is not live, does not wait for new events, does not create a background operation, and does not support cancel. None of this provides a live sink, runtime qualification, mutation qualification, or any change to a scanned target.
+The current executable does not request elevation, invoke cleanup managers, or expand scope after a read error. A scan only reads its target, prints the result and keeps no record of it.
 
-## Why imported reports are report-only
+## Reports are never grounds for deletion
 
-A JSON file records an earlier observation; it cannot prove that a path still names the same object. `explain` and TUI deliberately discard live authority on import:
-
-```text
-scan.result JSON
-  -> bounded parse
-  -> stale preview provenance
-  -> incomplete + not revalidated coverage
-  -> explanation / view only
-  -> no executable candidate
-```
-
-That blocks `old report -> current delete`. Even JSON written by a just-finished local scan crosses the import boundary as untrusted execution input.
+A JSON file records an earlier observation; it cannot prove that a path still names the same object. No command reads an old report in order to delete: every cleanup checks the files as they are now.
 
 ## P3 library-only safety model
 

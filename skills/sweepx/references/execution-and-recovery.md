@@ -59,7 +59,7 @@ Preserve every newly appeared or unauthorized child. If the authorized children 
 
 ## Cancellation
 
-Request cancellation only through `sweepx cancel`. Cancellation stops the next action that has not been submitted. It cannot undo a completed action.
+Request cancellation by interrupting the running command (Ctrl+C). Cancellation stops the next action that has not been submitted. It cannot undo a completed action.
 
 If an intent exists but the nonce/adapter fence proves no submission, Core may record `CANCELLED_BEFORE_ACTION` with source-unchanged evidence. If submission occurred or cannot be excluded, reconcile it; never relabel it cancelled or retry it. `accepted` and `already_requested` mean keep consuming status. `already_terminal` refers to the existing terminal result. `too_late_platform_submitted` requires reconciliation.
 
