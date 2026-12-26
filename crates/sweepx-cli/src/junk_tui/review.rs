@@ -1,13 +1,13 @@
 //! Explicit directory selection, native snapshots and one confirmation for a bounded batch.
 use super::*;
 use sweepx_model::{DecimalU128, EvidenceValue, ReasonCode};
-use sweepx_tui::junk::JunkTrashReview;
+use sweepx_tui::junk::{JunkReviewMode, JunkTrashReview};
 
 pub(super) struct PendingReview {
     pub(super) operation: u64,
     rows: Vec<Arc<Row>>,
     pause: JunkAutoRefreshPause,
-    permanent: bool,
+    mode: JunkReviewMode,
 }
 
 /// Names the running applications whose own caches are selected, to be quit first.
@@ -31,13 +31,13 @@ impl Provider {
     }
 
     pub(super) fn prepare_reviews(&mut self, keys: &[String]) -> Result<JunkTrashReview, String> {
-        self.prepare_reviews_mode(keys, false)
+        self.prepare_reviews_mode(keys, JunkReviewMode::Trash)
     }
 
     pub(super) fn prepare_reviews_mode(
         &mut self,
         keys: &[String],
-        permanent: bool,
+        mode: JunkReviewMode,
     ) -> Result<JunkTrashReview, String> {
         if self.busy || !self.review_ready || !self.pending.is_empty() {
             return Err("finish the current check before reviewing a directory".into());
@@ -49,8 +49,8 @@ impl Provider {
             return Err("select 1..4096 distinct native directories".into());
         }
         if self.review_preview.as_ref().is_some_and(|previous| {
-            !permanent
-                || previous.permanent
+            mode == JunkReviewMode::Trash
+                || previous.mode != JunkReviewMode::Trash
                 || previous.rows.iter().map(|row| &row.key).ne(keys.iter())
         }) {
             return Err("dismiss the previous confirmation first".into());
@@ -76,7 +76,7 @@ impl Provider {
                 || self.historical.contains(&row.key)
                 || !row.allows_reviewed_trash()
                 || self.cleanup_overlaps(row)
-                || (permanent && !row.allows_permanent_delete())
+                || (mode == JunkReviewMode::RemoveAll && !row.allows_permanent_delete())
                 || (rows.len() > 1 && !row.allows_batch_review())
             {
                 return Err(
@@ -137,7 +137,7 @@ impl Provider {
         let mut paths = paths.into_iter().map(|(_, spelling)| spelling);
         let preview = JunkTrashReview {
             operation,
-            permanent,
+            mode,
             path: paths.next().expect("nonempty review"),
             additional_paths: paths.collect(),
             bytes: if !known {
@@ -161,7 +161,7 @@ impl Provider {
             operation,
             rows,
             pause,
-            permanent,
+            mode,
         });
         self.review_operation = operation;
         Ok(preview)
@@ -185,7 +185,7 @@ impl Provider {
                     || row.preview
                     || self.historical.contains(&row.key)
                     || !row.allows_reviewed_trash()
-                    || (preview.permanent && !row.allows_permanent_delete())
+                    || (preview.mode == JunkReviewMode::RemoveAll && !row.allows_permanent_delete())
                     || self.cleanup_overlaps(row)
                     || !self
                         .rows
@@ -200,10 +200,14 @@ impl Provider {
 
     pub(super) fn confirm_reviews(&mut self, operation: u64) -> Result<(), String> {
         let preview = self.take_review(operation)?;
-        let execute = if preview.permanent {
-            crate::trash_command::reviewed::delete_reviewed_candidate
-        } else {
-            crate::trash_command::reviewed::trash_reviewed_candidate
+        use crate::trash_command::reviewed;
+        let mode = preview.mode;
+        let execute = move |row: &JunkSessionCandidate, cancel: &CancellationToken| match mode {
+            JunkReviewMode::RemoveAll => reviewed::delete_reviewed_candidate(row, cancel).map(Some),
+            JunkReviewMode::RemoveCaches if reviewed::rebuilds_itself(&row.candidate) => {
+                reviewed::remove_cache(row, cancel).map(Some)
+            }
+            _ => reviewed::trash_reviewed_candidate(row, cancel).map(|()| None),
         };
         self.queue_cleanup(preview.rows, execute, preview.pause)
     }
@@ -218,7 +222,11 @@ impl Provider {
         + 'static,
     ) -> Result<(), String> {
         let preview = self.take_review(operation)?;
-        self.queue_cleanup(preview.rows, execute, preview.pause)
+        self.queue_cleanup(
+            preview.rows,
+            move |row, cancel| execute(row, cancel).map(|()| None),
+            preview.pause,
+        )
     }
 
     #[cfg(test)]
@@ -233,6 +241,10 @@ impl Provider {
         if preview.rows.len() != 1 {
             return Err("single fixture executor requires one row".into());
         }
-        self.queue_one(preview.rows.remove(0), Box::new(execute), preview.pause)
+        self.queue_one(
+            preview.rows.remove(0),
+            Box::new(move |row, cancel| execute(row, cancel).map(|()| None)),
+            preview.pause,
+        )
     }
 }

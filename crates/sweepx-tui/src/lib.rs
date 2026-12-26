@@ -31,8 +31,8 @@ pub use browse_page::{BrowserTrash, BrowserTrashReview, run_browser_page};
 pub use scope_page::{ScopeAnswer, ScopeChoice, ScopeFolder, run_scope_picker};
 pub use terminal_input::TerminalEventSource;
 pub use workspace::{
-    MAX_WORKSPACE_PAGES, PageBackend, PageEvents, PageExit, PageHost, PageTerminal,
-    PageTermination, WorkspacePage, run_workspace,
+    EmptiedItems, MAX_WORKSPACE_PAGES, MovedItems, PageBackend, PageEvents, PageExit, PageHost,
+    PageTerminal, PageTermination, SessionTrash, WorkspacePage, run_workspace,
 };
 
 pub use live::{

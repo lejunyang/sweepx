@@ -105,10 +105,36 @@ References: [RecycleItem](https://learn.microsoft.com/en-us/windows/win32/api/sh
 [PostDeleteItem receipt](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperationprogresssink-postdeleteitem),
 [Shell deletion flags](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifileoperation-setoperationflags).
 
+## Freeing space at once
+
+A move to Trash frees nothing until the Trash is emptied. Two separately confirmed actions do.
+Neither is ever a fallback after a failed, denied or cancelled move.
+
+**Caches that rebuild themselves.** `rebuilds_itself` lists the rules whose owner regenerates or
+downloads the contents again. Generic cache folders count only when their name identifies a
+browser; project output, user data, temporary files and specialized tool inventories never do.
+When a selection contains such rows, `p` in the confirmation requests a new preview in the
+`RemoveCaches` mode with a fresh operation ID. It names both groups: these rows are removed, the
+others move to Trash. One `Enter` confirms it, because losing such a cache costs time, not data.
+
+**What this session moved.** Every successful move records the item's place in the Trash together
+with the native identity it had before. Linux finds it by the FreeDesktop naming rule, macOS and
+Windows report it. An item whose identity cannot be confirmed there is not recorded. `E` in the
+workspace asks once, then removes exactly the recorded items and the Trash's own records about
+them (`.trashinfo`, `$I…`). Nothing is read from or listed in the Trash, so other contents can
+never be selected. The list lives in memory only and ends with the process.
+
+Both use `sweepx_platform::removal`. It compares the identity of the opened object with the
+expected one, reaches everything below through open directories, unlinks links without following
+them, refuses another device or mount, stops at a `.sweepx-protect` entry and at the first error,
+and reports how many entries were removed. Read-only directories of the current user are made
+writable first, because Go stores its module cache that way. Free space is read before and after
+on the volumes concerned; the difference is what the interface reports.
+
 ## Separately confirmed Windows direct deletion
 
-Recycling is the default. On a current native directory confirmation, `p` can request a new
-irreversible preview, with a new opaque operation ID bound to the same exact selected rows.
+This covers the remaining manually reviewed directories. Recycling is the default. On a current
+native directory confirmation without rebuildable caches, `p` can request a new irreversible preview, with a new opaque operation ID bound to the same exact selected rows.
 An old recycle ID cannot authorize the new operation. The user must type `DELETE` and press
 `Enter`; Enter alone and typing alone never execute. The view displays mode and irreversible
 scope before the path list. This option exists only for manually reviewed Windows directories;

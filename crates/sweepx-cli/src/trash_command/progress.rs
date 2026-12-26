@@ -69,7 +69,6 @@ pub(crate) fn cancelled() -> bool {
     })
 }
 
-#[cfg(windows)]
 pub(crate) fn deleted_objects(count: u64) {
     CURRENT.with(|slot| {
         if let Some((_, shared)) = &*slot.borrow()

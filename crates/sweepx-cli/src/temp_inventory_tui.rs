@@ -616,6 +616,7 @@ impl Worker {
                                         &row,
                                         &work_cancel,
                                     )
+                                    .map(|_| ())
                                 } else {
                                     crate::trash_command::reviewed::trash_reviewed_candidate(
                                         &row,
