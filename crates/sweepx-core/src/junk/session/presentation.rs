@@ -68,6 +68,8 @@ impl PresentationIndex {
             path,
             directory: row.directory_aggregate().is_some(),
         };
+        // Looks for the project here, so that no view has to wait for the filesystem.
+        crate::junk::organization::organize(&row.candidate);
         let inserted = if let Some(previous) = self.paths.get(&key) {
             if previous.path != path.path || previous.directory != path.directory {
                 return Err(JunkSessionFailure::new(
