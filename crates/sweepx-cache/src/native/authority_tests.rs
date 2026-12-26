@@ -77,15 +77,6 @@ fn run_oracle() {
     refused(root.lock());
     refused(Directory::open(&parent.join("must-not-create-root"), true));
     refused(sweep_state(&root));
-    let cache = crate::AtomicGenerationStore::new(&path);
-    assert!(matches!(
-        cache.load_current(),
-        Err(crate::CacheError::ResourceLimit { .. })
-    ));
-    assert!(matches!(
-        cache.begin_write(),
-        Err(crate::CacheError::ResourceLimit { .. })
-    ));
     assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
     assert!(!parent.join("must-not-create-root").exists());
 

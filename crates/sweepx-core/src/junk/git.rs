@@ -1030,7 +1030,6 @@ mod tests {
                 roots: vec![root.to_path_buf()],
             },
             &service,
-            None,
         )
         .unwrap();
         let aggregates = scan

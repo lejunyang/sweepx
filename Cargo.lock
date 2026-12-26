@@ -1192,8 +1192,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
- "sweepx-model",
  "sweepx-platform",
  "tempfile",
  "thiserror",

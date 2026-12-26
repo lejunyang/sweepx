@@ -1124,15 +1124,6 @@ mod backend {
     }
 
     impl PlatformScanner for MacosPlatformScanner {
-        fn monitor_directory(
-            &self,
-            _directory: &Self::DirectoryHandle,
-            _path: &Path,
-            _root: bool,
-            _monitor: &crate::change_monitor::ChangeMonitor,
-        ) {
-            // The one session stream is installed for all roots before traversal starts.
-        }
         type DirectoryHandle = OpenDirectory;
 
         fn platform_name(&self) -> &'static str {
@@ -1337,15 +1328,6 @@ mod backend {
                 file_name: child.file_name.clone(),
                 logical_bytes,
             })
-        }
-
-        fn confirms_cached_file(
-            &self,
-            parent: &Self::DirectoryHandle,
-            child: &DirectoryEntryRecord,
-            logical_bytes: u128,
-        ) -> bool {
-            Self::current_bulk_file_length(parent, child) == Some(logical_bytes)
         }
 
         fn inspect_child_with_directory_admission(
@@ -2454,16 +2436,6 @@ mod tests {
                     assert_eq!(observed.path, child.path);
                     assert_eq!(observed.file_name, child.file_name);
                     assert_eq!(observed.logical_bytes, metadata.len() as u128);
-                    assert!(scanner.confirms_cached_file(
-                        &admission.directory,
-                        child,
-                        metadata.len() as u128
-                    ));
-                    assert!(!scanner.confirms_cached_file(
-                        &admission.directory,
-                        child,
-                        metadata.len() as u128 + 1
-                    ));
                     first.get_or_insert_with(|| child.clone());
                 }
                 if batch.end_of_directory {
@@ -2484,11 +2456,6 @@ mod tests {
             );
             fs::write(&old.path, b"a changed length after enumeration").unwrap();
             let metadata = fs::symlink_metadata(&old.path).unwrap();
-            assert!(!scanner.confirms_cached_file(
-                &admission.directory,
-                &old,
-                metadata.len() as u128
-            ));
             let WalkEntry::File(observed) = scanner
                 .inspect_child(&admission.directory, &old, &cancel)
                 .unwrap()
@@ -2504,7 +2471,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_file_confirmation_requires_current_regular_file_and_valid_binding() {
+    fn length_observation_requires_a_current_regular_file_and_valid_binding() {
         let temp = TempDir::new("cached-type-proof");
         fs::write(temp.path().join("file"), b"hello").unwrap();
         fs::create_dir(temp.path().join("directory")).unwrap();
@@ -2532,10 +2499,6 @@ mod tests {
             if let Some(observed) = observed {
                 assert_eq!(observed.logical_bytes, metadata.len() as u128);
             }
-            assert_eq!(
-                scanner.confirms_cached_file(&admission.directory, child, metadata.len() as u128),
-                metadata.is_file()
-            );
             let mut forged = child.clone();
             forged.path = temp.path().join("other");
             assert!(
@@ -2543,17 +2506,7 @@ mod tests {
                     .observe_file_length(&admission.directory, &forged)
                     .is_none()
             );
-            assert!(!scanner.confirms_cached_file(
-                &admission.directory,
-                &forged,
-                metadata.len() as u128
-            ));
         }
-        assert!(!scanner.confirms_cached_file(
-            &admission.directory,
-            &child_record(temp.path(), b"absent"),
-            0
-        ));
         assert!(
             scanner
                 .observe_file_length(&admission.directory, &child_record(temp.path(), b"absent"))

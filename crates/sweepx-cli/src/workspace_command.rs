@@ -39,7 +39,7 @@ pub(crate) struct Start {
     pub(crate) folders: Vec<PathBuf>,
     /// The page shown first.
     pub(crate) page: usize,
-    pub(crate) cache_state_root: Option<PathBuf>,
+    pub(crate) state_root: Option<PathBuf>,
 }
 
 /// Opens the workspace on an interactive terminal and returns when the user leaves it.
@@ -53,7 +53,7 @@ pub(crate) fn run(
     let Start {
         folders,
         page,
-        cache_state_root,
+        state_root,
     } = start;
     let roots = if folders.is_empty() {
         crate::default_full_scan_roots()
@@ -68,7 +68,7 @@ pub(crate) fn run(
     let pages = vec![
         WorkspacePage::new(text("浏览", "Browse"), {
             let (context, roots) = (context.clone(), roots.clone());
-            let saved_sizes = cache_state_root.as_deref().and_then(saved_sizes_directory);
+            let saved_sizes = state_root.as_deref().and_then(saved_sizes_directory);
             move |host| {
                 let saved_sizes = saved_sizes.clone();
                 browse(&context, roots.clone(), unit, sort, saved_sizes, host)
@@ -76,7 +76,7 @@ pub(crate) fn run(
         }),
         // Known cache locations are few, so their result is usually ready before it is opened.
         WorkspacePage::new(text("垃圾", "Junk"), move |host| {
-            let cache = cache_state_root.clone();
+            let cache = state_root.clone();
             junk_tui::run_page(folders.clone(), locale, unit, sort, cache, host)
         })
         .in_background(),

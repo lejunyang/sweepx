@@ -61,13 +61,6 @@ pub use sweepx_platform::windows::{
     read_volume_journal_bounds,
 };
 
-/// FSEvents change-log query, re-exported through the scanner edge so consumers (the junk cache)
-/// do not take a second dependency on the macOS platform crate.
-#[cfg(all(target_os = "macos", feature = "platform-macos"))]
-pub use sweepx_platform::macos::fsevents::{
-    ChangeEvent, ChangeLog, EventId as FsEventId, current_event_id, events_since,
-};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannerOptions {
     pub scan_id: ScanId,
@@ -78,11 +71,6 @@ pub struct ScannerOptions {
     /// Disable when the consumer does not display these progress events: qualification and
     /// preview read the whole volume even when the requested root is a tiny subtree.
     pub accelerated_preview: bool,
-    /// Retains optional ordinary-file names and lengths for a later file-cache generation.
-    /// Directory coverage, native root observations and required classification markers remain
-    /// available when disabled. Callers with current native length observations can avoid building
-    /// an unused per-file index; the default preserves cache publication for existing consumers.
-    pub retain_file_index: bool,
     /// Retain coverage and child lineage for every directory in a classified scan. When false,
     /// retain candidate coverage and native `.git` rows instead; Git consumers can recover
     /// repository ancestry from those rows' validated locators. Local rule markers still remain
@@ -97,7 +85,6 @@ impl Default for ScannerOptions {
             resource_limits: ScanResourceLimits::default(),
             max_workers: 4,
             accelerated_preview: true,
-            retain_file_index: true,
             retain_directory_index: true,
         }
     }
@@ -355,50 +342,6 @@ pub trait ScanSink {
     }
 }
 
-/// The children of one directory captured during a scan, for file-level reuse.
-///
-/// Known lengths may be proposed for reuse; current backend facts must still establish ordinary
-/// file type and length. The legacy `dirs` slot is empty in new scans.
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct DirListing {
-    /// Observed regular file basenames with known logical lengths, subject to the optional index budget.
-    pub files: BTreeMap<String, u128>,
-    /// Legacy directory-name slot; new scans keep directory lineage in `directory_markers` only.
-    /// Reuse always enumerates current children and does not need a second copy of directory names.
-    pub dirs: BTreeSet<String>,
-}
-
-/// One enumerated child about to be inspected, resolved against the cache before any syscall.
-#[derive(Debug)]
-pub enum PlannedEntry {
-    /// A proposed unchanged regular file. Current backend facts must confirm its type and length;
-    /// otherwise the scanner inspects it normally, regardless of the persisted cache claim.
-    ReuseFile(sweepx_platform::CachedFileEntry),
-    /// The child must be inspected normally (a directory, a changed/new file, or unknown type).
-    Inspect(sweepx_platform::DirectoryEntryRecord),
-}
-
-/// Supplies validated file metadata while directories remain live-enumerated.
-///
-/// Whole-subtree skipping cannot use candidate rows alone: it would lose ancestor accounting,
-/// current scan identities and parent markers needed by classification.
-pub trait SubtreeReuse: Sync {
-    /// Plans the inspection of a directory's enumerated children before any are stated.
-    ///
-    /// Returns a vector aligned entry-for-entry with `children`: each is reused from cache (only
-    /// unchanged regular files) or inspected. `None` means no plan is available for this
-    /// directory, so the scanner states every child — the safe fallback. Implementors must not
-    /// reuse a file unless the directory was recorded as fully covered and file-level evidence
-    /// proves that exact file unchanged. The scanner also requires current backend confirmation
-    /// of the ordinary-file type and logical length before accepting a proposed reuse.
-    fn plan_entries(
-        &self,
-        _dir_path: &Path,
-        _children: &[sweepx_platform::DirectoryEntryRecord],
-    ) -> Option<Vec<PlannedEntry>> {
-        None
-    }
-}
 /// Classifies observed directories using one loaded rule service.
 ///
 /// The collecting sink evaluates directories after the marker observations they depend on.
@@ -566,10 +509,6 @@ pub struct ClassifiedScan {
     /// reach coverage reporting and all observations below it to be complete. Shallow
     /// ancestors are excluded; classification/resource diagnostics remain separate.
     pub subtree_coverage_complete: Option<bool>,
-    /// Optional native root observations for cache publication, including non-candidate roots.
-    /// Charged to the shared metadata budget and evictable; absent evidence forbids publication.
-    /// These rows do not enter the candidate summary or machine output.
-    pub observed_roots: Vec<ScannedEntry>,
     /// Candidate summary with sparse `.git` file rows; compact mode also retains `.git`
     /// directory rows, whose native locators preserve repository ancestry.
     pub summary: ScanSummary,
@@ -584,10 +523,6 @@ pub struct ClassifiedScan {
     /// Git checks consume candidate coverage in either mode. Full-index callers may also
     /// inspect non-candidate coverage without retaining those directories' aggregates.
     pub coverages: BTreeMap<ScanEntryId, Coverage>,
-    /// Canonical path → whether the directory was fully covered, for every directory scanned.
-    pub covered_paths: BTreeMap<String, bool>,
-    /// Canonical directory path → its captured file/directory children, for file-level reuse.
-    pub dir_listings: BTreeMap<String, DirListing>,
 }
 
 // Manual `Debug`: the classifier trait object intentionally carries no Debug bound.
@@ -604,7 +539,6 @@ impl std::fmt::Debug for CollectingScanSink<'_> {
 }
 struct CollectingScanSink<'a> {
     summary: ScanSummary,
-    observed_roots: Vec<ScannedEntry>,
     limits: ScanResourceLimits,
     overflowed_roots: BTreeSet<PathBuf>,
     overflow_count: usize,
@@ -640,21 +574,13 @@ struct CollectingScanSink<'a> {
     directory_markers: BTreeMap<ScanEntryId, BTreeMap<String, ScanEntryId>>,
     /// Coverage per completed directory, retained for every directory and returned with the scan.
     coverages: BTreeMap<ScanEntryId, Coverage>,
-    /// Canonical path of every fully covered directory, even non-candidates, for the reuse index.
-    covered_paths: BTreeMap<String, bool>,
-    /// Captured file/directory children keyed by canonical directory path, for file-level reuse.
-    dir_listings: BTreeMap<String, DirListing>,
-    /// Optional file-index retention is independent of required marker and directory evidence.
-    retain_file_index: bool,
     retain_directory_index: bool,
     /// Rule id chosen per classified directory, returned with the finished scan.
     decisions: BTreeMap<ScanEntryId, String>,
-    // One budget spans required facts and optional reuse indexes. Per-root counters reset only
+    // One budget for retained classification facts. Per-root counters reset only
     // when sequential root admission begins; global retained storage remains charged.
     metadata_bytes: usize,
     root_metadata_bytes: usize,
-    reuse_bytes: usize,
-    root_reuse_bytes: usize,
     active_root: PathBuf,
     metadata_lost: bool,
     scoped: bool,
@@ -676,7 +602,6 @@ impl<'a> CollectingScanSink<'a> {
                 progress: Vec::new(),
             },
             limits,
-            observed_roots: Vec::new(),
             overflowed_roots: BTreeSet::new(),
             overflow_count: 0,
             detail_overflowed_roots: BTreeSet::new(),
@@ -692,15 +617,10 @@ impl<'a> CollectingScanSink<'a> {
             file_markers: BTreeMap::new(),
             directory_markers: BTreeMap::new(),
             coverages: BTreeMap::new(),
-            covered_paths: BTreeMap::new(),
-            dir_listings: BTreeMap::new(),
-            retain_file_index: true,
             retain_directory_index: true,
             decisions: BTreeMap::new(),
             metadata_bytes: 0,
             root_metadata_bytes: 0,
-            reuse_bytes: 0,
-            root_reuse_bytes: 0,
             active_root: PathBuf::new(),
             metadata_lost: false,
             scoped: false,
@@ -732,20 +652,17 @@ impl<'a> CollectingScanSink<'a> {
             subtree_coverage_complete: self.selected_paths.map(|_| {
                 self.selected_coverage_complete && self.selected_seen.iter().all(|seen| *seen)
             }),
-            observed_roots: self.observed_roots,
             summary: self.summary,
             decisions: self.decisions,
             directory_markers: self.directory_markers,
             coverages: self.coverages,
-            covered_paths: self.covered_paths,
-            dir_listings: self.dir_listings,
         }
     }
 
-    /// Admits retained metadata, evicting optional indexes before losing classification facts.
+    /// Admits retained classification facts, or reports that some were lost.
     /// These estimates include owned strings and fixed container allowances; they do
-    /// not claim to measure allocator RSS. Optional index omissions only force fresh metadata.
-    fn admit_metadata(&mut self, bytes: usize, required: bool) -> bool {
+    /// not claim to measure allocator RSS.
+    fn admit_metadata(&mut self, bytes: usize) -> bool {
         let fits = |global: usize, root: usize| {
             global
                 .checked_add(bytes)
@@ -754,33 +671,14 @@ impl<'a> CollectingScanSink<'a> {
                     .checked_add(bytes)
                     .is_some_and(|next| next <= self.limits.max_classified_root_metadata_bytes)
         };
-        if required && !fits(self.metadata_bytes, self.root_metadata_bytes) {
-            self.dir_listings.clear();
-            self.covered_paths.clear();
-            self.observed_roots = Vec::new();
-            self.metadata_bytes -= self.reuse_bytes;
-            self.root_metadata_bytes -= self.root_reuse_bytes;
-            self.reuse_bytes = 0;
-            self.root_reuse_bytes = 0;
-        }
         if !fits(self.metadata_bytes, self.root_metadata_bytes) {
-            if required {
-                self.metadata_lost = true;
-                let root = self.active_root.clone();
-                self.mark_detail_overflow(
-                    &root,
-                    &root,
-                    "classified metadata byte budget exhausted",
-                );
-            }
+            self.metadata_lost = true;
+            let root = self.active_root.clone();
+            self.mark_detail_overflow(&root, &root, "classified metadata byte budget exhausted");
             return false;
         }
         self.metadata_bytes += bytes;
         self.root_metadata_bytes += bytes;
-        if !required {
-            self.reuse_bytes += bytes;
-            self.root_reuse_bytes += bytes;
-        }
         true
     }
 
@@ -796,61 +694,30 @@ impl<'a> CollectingScanSink<'a> {
             )
     }
 
-    fn record_file(
-        &mut self,
-        parent_id: &ScanEntryId,
-        name: &NativeName,
-        path: &Path,
-        size: Option<u128>,
-    ) {
+    fn record_marker(&mut self, parent_id: &ScanEntryId, name: &NativeName) {
         let needs_marker = self
             .classifier
             .is_some_and(|classifier| classifier.needs_file_marker(name));
-        if !self.retain_file_index && !needs_marker {
+        if !needs_marker {
             return;
         }
         let Some(marker) = native_basename_marker(name) else {
             return;
         };
-        if needs_marker
-            && !self
-                .file_markers
-                .get(parent_id)
-                .is_some_and(|markers| markers.contains(&marker))
+        if !self
+            .file_markers
+            .get(parent_id)
+            .is_some_and(|markers| markers.contains(&marker))
             && self.admit_metadata(
                 256usize
                     .saturating_add(marker.capacity())
                     .saturating_add(parent_id.as_str().len()),
-                true,
             )
         {
             self.file_markers
                 .entry(parent_id.clone())
                 .or_default()
                 .insert(marker.clone());
-        }
-        if self.retain_file_index
-            && let Some(parent) = path.parent().and_then(Path::to_str)
-            && let Some(size) = size
-        {
-            let parent = parent.to_string();
-            if !self
-                .dir_listings
-                .get(&parent)
-                .is_some_and(|listing| listing.files.contains_key(&marker))
-                && self.admit_metadata(
-                    256usize
-                        .saturating_add(parent.capacity())
-                        .saturating_add(marker.capacity()),
-                    false,
-                )
-            {
-                self.dir_listings
-                    .entry(parent)
-                    .or_default()
-                    .files
-                    .insert(marker, size);
-            }
         }
     }
 
@@ -891,8 +758,8 @@ impl<'a> CollectingScanSink<'a> {
                     &self.directory_markers,
                 )
         };
-        let Some(rule_id) = decision
-            .filter(|rule| self.admit_metadata(128usize.saturating_add(rule.capacity()), true))
+        let Some(rule_id) =
+            decision.filter(|rule| self.admit_metadata(128usize.saturating_add(rule.capacity())))
         else {
             if !self.retain_directory_index
                 && native_basename_marker(&entry.native_basename).as_deref() == Some(".git")
@@ -1003,19 +870,11 @@ impl ScanSink for CollectingScanSink<'_> {
             };
             self.active_root = root.to_path_buf();
             self.root_metadata_bytes = 0;
-            self.root_reuse_bytes = 0;
             self.metadata_lost = false;
-            if !self.admit_metadata(Self::row_cost(&entry), true) {
+            if !self.admit_metadata(Self::row_cost(&entry)) {
                 return Ok(());
             }
             let id = identity.entry_id.clone();
-            if self.observed_roots.len() < self.limits.max_retained_entries
-                && self.admit_metadata(Self::row_cost(&entry).saturating_mul(2), false)
-            {
-                // Optional copies cannot displace required classification facts. Double the
-                // estimate to cover spare Vec capacity; pressure evicts them with file indexes.
-                self.observed_roots.push(entry.clone());
-            }
             self.pending_root_ids.insert(id.clone());
             self.pending_directories.insert(id, entry);
             return Ok(());
@@ -1049,7 +908,6 @@ impl ScanSink for CollectingScanSink<'_> {
                                 .saturating_add(name.capacity())
                                 .saturating_add(identity.entry_id.as_str().len())
                                 .saturating_add(parent_id.as_str().len()),
-                            true,
                         )
                     {
                         self.directory_markers
@@ -1057,7 +915,7 @@ impl ScanSink for CollectingScanSink<'_> {
                             .or_default()
                             .insert(name, identity.entry_id.clone());
                     }
-                    if self.admit_metadata(Self::row_cost(&entry), true) {
+                    if self.admit_metadata(Self::row_cost(&entry)) {
                         self.pending_directories
                             .insert(identity.entry_id.clone(), entry);
                     }
@@ -1068,12 +926,7 @@ impl ScanSink for CollectingScanSink<'_> {
                     else {
                         return Ok(());
                     };
-                    self.record_file(
-                        parent_id,
-                        &entry.native_basename,
-                        Path::new(&entry.display_path),
-                        extract_known_u128(&entry.logical_bytes),
-                    );
+                    self.record_marker(parent_id, &entry.native_basename);
                     // A gitfile is a repository boundary (worktree/submodule), not an ordinary
                     // project marker. Preserve its native parent lineage without retaining every
                     // file row; loss consumes the same required-evidence budget as directories.
@@ -1081,7 +934,7 @@ impl ScanSink for CollectingScanSink<'_> {
                         && self
                             .classifier
                             .is_some_and(|classifier| classifier.needs_repository_evidence(&entry))
-                        && self.admit_metadata(Self::row_cost(&entry), true)
+                        && self.admit_metadata(Self::row_cost(&entry))
                     {
                         self.summary.entries.push(entry);
                     }
@@ -1189,7 +1042,6 @@ impl ScanSink for CollectingScanSink<'_> {
                             .len()
                             .saturating_mul(std::mem::size_of::<ReasonCode>()),
                     ),
-                    true,
                 )
             {
                 self.coverages
@@ -1349,7 +1201,7 @@ impl ScanSink for CollectingScanSink<'_> {
         if let Some(observer) = self.observer.as_deref_mut() {
             observer.on_directory_enumerated(id);
         }
-        if self.scoped && self.admit_metadata(128usize.saturating_add(id.as_str().len()), true) {
+        if self.scoped && self.admit_metadata(128usize.saturating_add(id.as_str().len())) {
             self.enumerated_directories.insert(id.clone());
         }
     }
@@ -1383,15 +1235,6 @@ impl ScanSink for CollectingScanSink<'_> {
                 }
             }
         }
-        if self.classifier.is_some()
-            && !self.metadata_lost
-            && let Some(path) = path.to_str()
-        {
-            let path = path.to_string();
-            if self.admit_metadata(256usize.saturating_add(path.capacity()), false) {
-                self.covered_paths.insert(path, coverage.complete);
-            }
-        }
     }
 
     fn note_cached_file(
@@ -1400,14 +1243,7 @@ impl ScanSink for CollectingScanSink<'_> {
         file: &sweepx_platform::CachedFileEntry,
     ) {
         if self.classifier.is_some() {
-            // Validated lengths are carried into the next generation under the same optional
-            // budget as fresh files. Missing listings force inspection on subsequent scans.
-            self.record_file(
-                parent_id,
-                &file.file_name,
-                &file.path,
-                Some(file.logical_bytes),
-            );
+            self.record_marker(parent_id, &file.file_name);
         }
     }
 }
@@ -1415,7 +1251,6 @@ impl ScanSink for CollectingScanSink<'_> {
 pub struct Scanner<P> {
     platform: P,
     options: ScannerOptions,
-    monitor: Option<Arc<sweepx_platform::change_monitor::ChangeMonitor>>,
     #[cfg(test)]
     scope_override: Option<volume_scope::VolumeScope>,
 }
@@ -1597,7 +1432,6 @@ fn prepare_directory_task<P: PlatformScanner + ?Sized>(
     task: DirectoryTask<P::DirectoryHandle>,
     cancel: &CancellationToken,
     limits: ScanResourceLimits,
-    reuse: Option<&dyn SubtreeReuse>,
     allow_file_lengths: bool,
     scope: TraversalScope<'_>,
 ) -> DirectoryTaskResult<P::DirectoryHandle> {
@@ -1739,10 +1573,6 @@ fn prepare_directory_task<P: PlatformScanner + ?Sized>(
         };
     }
     current.started = true;
-    // File-level reuse plan, obtained before any child is stated and aligned to batch entries.
-    // `None` for the directory (no cache/coverage) means every child is inspected.
-    let plan: Option<Vec<PlannedEntry>> =
-        reuse.and_then(|provider| provider.plan_entries(&path, &batch.entries));
     let end_of_directory = batch.end_of_directory;
     let directory_limit_blocks_continuation = !end_of_directory
         && (current.consumed_entries >= limits.max_directory_entries
@@ -1801,24 +1631,6 @@ fn prepare_directory_task<P: PlatformScanner + ?Sized>(
             && observed.file_name == directory_entry.file_name
         {
             inspected.push(WalkEntry::CachedFile(observed));
-            continue;
-        }
-        // History validates old facts, but cannot replace current type evidence. A stale or
-        // misaligned plan must not suppress directory traversal or turn a link into a file.
-        if let Some(PlannedEntry::ReuseFile(cached)) =
-            plan.as_ref().and_then(|entries| entries.get(index))
-            && !volume_scope.tracks_entrance(&directory_entry.path)
-            && cached.path == directory_entry.path
-            && cached.file_name == directory_entry.file_name
-            // Keep gitfile native lineage available to post-scan boundary interpretation.
-            && native_basename_marker(&directory_entry.file_name).as_deref() != Some(".git")
-            && platform.confirms_cached_file(
-                &current.handle,
-                &directory_entry,
-                cached.logical_bytes,
-            )
-        {
-            inspected.push(WalkEntry::CachedFile(cached.clone()));
             continue;
         }
         let expected_entrance = volume_scope.entrance_expectation(&directory_entry);
@@ -1909,20 +1721,9 @@ where
         Self {
             platform,
             options,
-            monitor: None,
             #[cfg(test)]
             scope_override: None,
         }
-    }
-
-    /// Attaches a session's advisory listener. Directories are registered from retained native
-    /// handles before enumeration; listener failure never weakens ordinary scan boundaries.
-    pub fn with_change_monitor(
-        mut self,
-        monitor: Arc<sweepx_platform::change_monitor::ChangeMonitor>,
-    ) -> Self {
-        self.monitor = Some(monitor);
-        self
     }
 
     pub fn scan(
@@ -1931,7 +1732,7 @@ where
         cancel: &CancellationToken,
     ) -> Result<ScanSummary, ScanError> {
         let mut sink = CollectingScanSink::new(self.options.resource_limits);
-        self.scan_with_sink(roots, cancel, None, &mut sink)?;
+        self.scan_with_sink(roots, cancel, &mut sink)?;
         Ok(sink.finish())
     }
 
@@ -1949,7 +1750,7 @@ where
         let mut sink = CollectingScanSink::new(self.options.resource_limits);
         sink.streaming_file_analysis = observer.streams_directory_coverage();
         sink.observer = Some(observer);
-        self.scan_with_sink(roots, cancel, None, &mut sink)?;
+        self.scan_with_sink(roots, cancel, &mut sink)?;
         Ok(sink.summary)
     }
 
@@ -1963,13 +1764,11 @@ where
         roots: &[ScanRoot],
         cancel: &CancellationToken,
         classifier: &dyn JunkClassifier,
-        reuse: Option<&dyn SubtreeReuse>,
     ) -> Result<ClassifiedScan, ScanError> {
         let mut sink = CollectingScanSink::new_classified(self.options.resource_limits, classifier);
-        sink.retain_file_index = self.options.retain_file_index;
         sink.retain_directory_index =
             self.options.retain_directory_index || !classifier.uses_only_local_markers();
-        self.scan_with_sink(roots, cancel, reuse, &mut sink)?;
+        self.scan_with_sink(roots, cancel, &mut sink)?;
         Ok(sink.finish_classified())
     }
 
@@ -1984,15 +1783,13 @@ where
         roots: &[ScanRoot],
         cancel: &CancellationToken,
         classifier: &dyn JunkClassifier,
-        reuse: Option<&dyn SubtreeReuse>,
         observer: &mut dyn ClassifiedScanObserver,
     ) -> Result<ClassifiedScan, ScanError> {
         let mut sink = CollectingScanSink::new_classified(self.options.resource_limits, classifier);
-        sink.retain_file_index = self.options.retain_file_index;
         sink.retain_directory_index =
             self.options.retain_directory_index || !classifier.uses_only_local_markers();
         sink.observer = Some(observer);
-        self.scan_with_sink(roots, cancel, reuse, &mut sink)?;
+        self.scan_with_sink(roots, cancel, &mut sink)?;
         Ok(sink.finish_classified())
     }
 
@@ -2009,7 +1806,6 @@ where
         roots: &[ScanRoot],
         cancel: &CancellationToken,
         classifier: &(dyn JunkClassifier + Sync),
-        reuse: Option<&dyn SubtreeReuse>,
         subtrees: &[PathBuf],
         observer: &mut dyn ClassifiedScanObserver,
     ) -> Result<ClassifiedScan, ScanError> {
@@ -2027,7 +1823,6 @@ where
             ));
         }
         let mut sink = CollectingScanSink::new_classified(self.options.resource_limits, classifier);
-        sink.retain_file_index = self.options.retain_file_index;
         sink.retain_directory_index =
             self.options.retain_directory_index || !classifier.uses_only_local_markers();
         sink.scoped = true;
@@ -2037,7 +1832,6 @@ where
         self.scan_with_sink_scoped(
             roots,
             cancel,
-            reuse,
             Some(SubtreeScope {
                 paths: subtrees,
                 classifier,
@@ -2137,17 +1931,15 @@ where
         &self,
         roots: &[ScanRoot],
         cancel: &CancellationToken,
-        reuse: Option<&dyn SubtreeReuse>,
         sink: &mut S,
     ) -> Result<(), ScanError> {
-        self.scan_with_sink_scoped(roots, cancel, reuse, None, sink)
+        self.scan_with_sink_scoped(roots, cancel, None, sink)
     }
 
     fn scan_with_sink_scoped<S: ScanSink>(
         &self,
         roots: &[ScanRoot],
         cancel: &CancellationToken,
-        reuse: Option<&dyn SubtreeReuse>,
         subtree_scope: Option<SubtreeScope<'_>>,
         sink: &mut S,
     ) -> Result<(), ScanError> {
@@ -2302,7 +2094,6 @@ where
                 &mut next_entry_ordinal,
                 cancel,
                 overflow_count_before,
-                reuse,
                 subtree_scope,
                 sink,
             )?;
@@ -2323,7 +2114,6 @@ where
         next_entry_ordinal: &mut Option<u128>,
         cancel: &CancellationToken,
         overflow_count_before: usize,
-        reuse: Option<&dyn SubtreeReuse>,
         subtree_scope: Option<SubtreeScope<'_>>,
         sink: &mut S,
     ) -> Result<(), ScanError> {
@@ -2364,21 +2154,6 @@ where
             Err(error) => return Err(error.into_platform_error(&root_path).into()),
         };
 
-        if let Some(monitor) = &self.monitor
-            && monitor.is_available()
-        {
-            self.platform
-                .monitor_directory(&directory, &root_path, true, monitor);
-        }
-
-        // Logical-length reuse has no current allocation or file identity observation to
-        // deliver. File analyses request the ordinary backend inspection, never fabricated
-        // entry facts. Existing junk-only/cache paths keep their original fast behavior.
-        let reuse = if sink.wants_file_observations() {
-            None
-        } else {
-            reuse
-        };
         let allow_file_lengths = sink.accepts_file_lengths()
             && !sink.wants_file_observations()
             && self.platform.supports_file_length_observation();
@@ -2478,7 +2253,6 @@ where
                 let platform = &self.platform;
                 let limits = self.options.resource_limits;
                 let native_scope = &volume_scope;
-                // `reuse` is `Copy` (an optional shared reference) and is captured per worker.
                 scope.spawn(move || {
                     loop {
                         let task = {
@@ -2499,7 +2273,6 @@ where
                                 task,
                                 cancel,
                                 limits,
-                                reuse,
                                 allow_file_lengths,
                                 TraversalScope {
                                     subtree: subtree_scope,
@@ -2955,16 +2728,6 @@ where
                                 sink.push_entry(&root_path, scanned)?;
                                 if !descend {
                                     continue;
-                                }
-                                if let Some(monitor) = &self.monitor
-                                    && monitor.is_available()
-                                {
-                                    self.platform.monitor_directory(
-                                        &opened.handle,
-                                        &metadata.path,
-                                        false,
-                                        monitor,
-                                    );
                                 }
                                 let mut child_state = DirectoryState::new(
                                     metadata.path.clone(),
@@ -4182,7 +3945,6 @@ mod tests {
             &[ScanRoot::new(root).unwrap()],
             &CancellationToken::new(),
             &BranchOnly,
-            None,
         )
         .unwrap();
 
@@ -4347,16 +4109,10 @@ mod tests {
                 &[ScanRoot::new(root.clone()).unwrap()],
                 &CancellationToken::new(),
                 &RootCandidate,
-                None,
                 &mut observer,
             )
             .unwrap();
             assert!(result.summary.boundaries.is_empty());
-            assert!(!result.covered_paths.is_empty());
-            assert!(
-                result.covered_paths.values().all(|complete| !complete),
-                "retained cache evidence remains conservative"
-            );
             assert!(
                 result
                     .summary
@@ -4387,7 +4143,7 @@ mod tests {
         let roots = [ScanRoot::new(platform.root.clone()).unwrap()];
         let scanner = Scanner::new(platform, fixture_scanner_options());
         let ordinary = scanner
-            .scan_classified(&roots, &CancellationToken::new(), &ObservedBranches, None)
+            .scan_classified(&roots, &CancellationToken::new(), &ObservedBranches)
             .unwrap();
         let mut observed = ObservationLog::default();
         let live = scanner
@@ -4395,7 +4151,6 @@ mod tests {
                 &roots,
                 &CancellationToken::new(),
                 &ObservedBranches,
-                None,
                 &mut observed,
             )
             .unwrap();
@@ -4403,10 +4158,6 @@ mod tests {
         assert_eq!(ordinary.decisions, live.decisions);
         assert_eq!(ordinary.directory_markers, live.directory_markers);
         assert_eq!(ordinary.coverages, live.coverages);
-        assert_eq!(ordinary.covered_paths, live.covered_paths);
-        assert_eq!(ordinary.dir_listings, live.dir_listings);
-        assert_eq!(ordinary.observed_roots, live.observed_roots);
-        assert_eq!(live.observed_roots.len(), 1);
         assert!(
             live.summary.roots.is_empty(),
             "a non-candidate root is not junk"
@@ -4443,7 +4194,7 @@ mod tests {
                 ..fixture_scanner_options()
             },
         )
-        .scan_classified_with_observer(&roots, &cancel, &ObservedBranches, None, &mut observed)
+        .scan_classified_with_observer(&roots, &cancel, &ObservedBranches, &mut observed)
         .unwrap();
         assert!(cancel.is_cancelled());
         assert_eq!(observed.statistics.len(), 1);
@@ -4474,7 +4225,7 @@ mod tests {
         let platform = NestedFanOutPlatform::new(8);
         let roots = [ScanRoot::new(platform.root.clone()).unwrap()];
         let ordinary = Scanner::new(platform, fixture_scanner_options())
-            .scan_classified(&roots, &CancellationToken::new(), &ObservedBranches, None)
+            .scan_classified(&roots, &CancellationToken::new(), &ObservedBranches)
             .unwrap();
         for cap in [0, 1, 4] {
             let mut observed = ObservationLog::default();
@@ -4492,7 +4243,6 @@ mod tests {
                 &roots,
                 &CancellationToken::new(),
                 &ObservedBranches,
-                None,
                 &mut observed,
             )
             .unwrap();
@@ -4612,7 +4362,6 @@ mod tests {
             &[ScanRoot::new(root).unwrap()],
             &CancellationToken::new(),
             &ObservedBranches,
-            None,
             &mut observed,
         )
         .unwrap();
@@ -4656,7 +4405,6 @@ mod tests {
             &[ScanRoot::new(root.clone()).unwrap()],
             &CancellationToken::new(),
             &ObservedBranches,
-            None,
             &mut observed,
         )
         .unwrap();
@@ -4711,7 +4459,6 @@ mod tests {
             &[ScanRoot::new(root).unwrap()],
             &CancellationToken::new(),
             &classifier,
-            None,
         )
         .unwrap();
         assert_eq!(
@@ -4720,7 +4467,6 @@ mod tests {
             "no evaluator may see falsely complete missing facts"
         );
         assert!(result.decisions.is_empty());
-        assert!(result.covered_paths.is_empty());
         assert!(
             result
                 .summary
@@ -4735,99 +4481,6 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, ProgressEvent::EntryObserved { .. })),
             "metadata retention must not stop the filesystem walk"
-        );
-    }
-
-    #[test]
-    fn required_evidence_evicts_optional_root_observations_and_releases_their_vector() {
-        let platform = NestedFanOutPlatform::new(0);
-        let root = platform.root.clone();
-        let source = Scanner::new(platform, fixture_scanner_options())
-            .scan(
-                &[ScanRoot::new(root.clone()).unwrap()],
-                &CancellationToken::new(),
-            )
-            .unwrap()
-            .roots
-            .remove(0);
-        let mut sink =
-            CollectingScanSink::new_classified(ScanResourceLimits::default(), &ObservedBranches);
-        sink.push_root(&root, source).unwrap();
-        assert_eq!(sink.observed_roots.len(), 1);
-        sink.limits.max_classified_metadata_bytes = sink.metadata_bytes;
-        // Fill the current admission budget, then request one required evidence byte. Optional
-        // publication facts must be discarded before required classification becomes partial.
-        assert!(sink.admit_metadata(1, true));
-        assert!(sink.observed_roots.is_empty());
-        assert_eq!(sink.observed_roots.capacity(), 0);
-        assert!(!sink.metadata_lost);
-    }
-
-    #[test]
-    fn required_marker_evicts_optional_file_indexes_within_the_shared_budget() {
-        let expected_marker = if cfg!(windows) {
-            "cargo.toml"
-        } else {
-            "Cargo.toml"
-        };
-        struct MarkerOnly;
-        impl JunkClassifier for MarkerOnly {
-            fn needs_file_marker(&self, name: &NativeName) -> bool {
-                name == &test_native_name("Cargo.toml")
-            }
-            fn classify(
-                &self,
-                _: &ScannedEntry,
-                _: &BTreeMap<ScanEntryId, BTreeSet<String>>,
-            ) -> Option<String> {
-                None
-            }
-        }
-        let mut sink = CollectingScanSink::new_classified(
-            ScanResourceLimits {
-                max_classified_metadata_bytes: 1024,
-                max_classified_root_metadata_bytes: 1024,
-                ..ScanResourceLimits::default()
-            },
-            &MarkerOnly,
-        );
-        let parent = ScanEntryId::from_loaded("parent".into());
-        let root = test_path("root");
-        for index in 0..20 {
-            let name = format!("payload-{index:03}");
-            sink.note_cached_file(
-                &parent,
-                &sweepx_platform::CachedFileEntry {
-                    path: root.join(&name),
-                    file_name: test_native_name(&name),
-                    logical_bytes: 7,
-                },
-            );
-            assert!(sink.metadata_bytes <= 1024);
-            assert!(sink.root_metadata_bytes <= 1024);
-        }
-        assert!(sink.reuse_bytes > 0);
-        assert!(sink.file_markers.is_empty());
-        sink.note_cached_file(
-            &parent,
-            &sweepx_platform::CachedFileEntry {
-                path: root.join("Cargo.toml"),
-                file_name: test_native_name("Cargo.toml"),
-                logical_bytes: 123,
-            },
-        );
-        assert!(sink.file_markers[&parent].contains(expected_marker));
-        assert!(
-            !sink.metadata_lost,
-            "optional cache pressure must not lose required evidence"
-        );
-        assert_eq!(sink.detail_overflow_count(), 0);
-        assert!(sink.metadata_bytes <= 1024);
-        assert!(
-            sink.dir_listings
-                .values()
-                .flat_map(|listing| listing.files.keys())
-                .all(|name| name == expected_marker)
         );
     }
 
@@ -5729,152 +5382,7 @@ mod tests {
     }
 
     #[test]
-    fn cached_plan_without_current_backend_evidence_is_inspected() {
-        struct StalePlan;
-        impl SubtreeReuse for StalePlan {
-            fn plan_entries(
-                &self,
-                _: &Path,
-                children: &[DirectoryEntryRecord],
-            ) -> Option<Vec<PlannedEntry>> {
-                Some(
-                    children
-                        .iter()
-                        .map(|child| {
-                            PlannedEntry::ReuseFile(sweepx_platform::CachedFileEntry {
-                                path: child.path.clone(),
-                                file_name: child.file_name.clone(),
-                                logical_bytes: 999,
-                            })
-                        })
-                        .collect(),
-                )
-            }
-        }
-        let root = test_path("root");
-        let file = root.join("file");
-        let mut metadata = test_metadata(file.clone(), "file", EntryKind::File, Some(1));
-        metadata.logical_bytes = known_u128(7);
-        let scanner = Scanner::new(
-            FakePlatform::new(
-                root.clone(),
-                vec![test_entry(&root, "file")],
-                BTreeMap::from([(file, WalkEntry::File(metadata))]),
-            ),
-            fixture_scanner_options(),
-        );
-        let mut sink = CollectingScanSink::new(ScanResourceLimits::default());
-        scanner
-            .scan_with_sink(
-                &[ScanRoot::new(root.clone()).unwrap()],
-                &CancellationToken::new(),
-                Some(&StalePlan),
-                &mut sink,
-            )
-            .unwrap();
-        let result = sink.finish();
-        assert_eq!(
-            aggregate_for_path(&result, &root).apparent_logical_bytes,
-            known_u128(7)
-        );
-        assert_eq!(result.entries.len(), 1);
-    }
-
-    #[cfg(all(target_os = "macos", feature = "platform-macos"))]
-    #[test]
-    fn cached_plans_cannot_hide_current_directories_links_lengths_or_child_bindings() {
-        use std::fs;
-        struct StalePlan;
-        impl SubtreeReuse for StalePlan {
-            fn plan_entries(
-                &self,
-                dir: &Path,
-                children: &[DirectoryEntryRecord],
-            ) -> Option<Vec<PlannedEntry>> {
-                Some(
-                    children
-                        .iter()
-                        .map(|child| {
-                            let path = if child.path.file_name().unwrap() == "misaligned" {
-                                dir.join("same")
-                            } else {
-                                child.path.clone()
-                            };
-                            PlannedEntry::ReuseFile(sweepx_platform::CachedFileEntry {
-                                path,
-                                file_name: child.file_name.clone(),
-                                logical_bytes: 7,
-                            })
-                        })
-                        .collect(),
-                )
-            }
-        }
-        let temp = tempfile::TempDir::new().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        fs::write(root.join("same"), b"1234567").unwrap();
-        fs::write(root.join("misaligned"), b"1234567").unwrap();
-        fs::write(root.join("resized"), b"123456789").unwrap();
-        fs::create_dir(root.join("directory")).unwrap();
-        fs::write(root.join("directory/payload"), b"12345").unwrap();
-        std::os::unix::fs::symlink("same", root.join("link")).unwrap();
-        fn ordinary_file_total(path: &Path) -> u128 {
-            std::fs::read_dir(path)
-                .unwrap()
-                .map(|entry| {
-                    let entry = entry.unwrap();
-                    let metadata = std::fs::symlink_metadata(entry.path()).unwrap();
-                    if metadata.is_dir() {
-                        ordinary_file_total(&entry.path())
-                    } else if metadata.is_file() {
-                        metadata.len() as u128
-                    } else {
-                        0
-                    }
-                })
-                .sum()
-        }
-        let expected = ordinary_file_total(&root);
-        let scanner = Scanner::new(
-            HostPlatformScanner::new(),
-            ScannerOptions {
-                resource_limits: ScanResourceLimits {
-                    max_directory_batch_entries: 2,
-                    ..ScanResourceLimits::default()
-                },
-                ..fixture_scanner_options()
-            },
-        );
-        let mut sink = CollectingScanSink::new(ScanResourceLimits::default());
-        scanner
-            .scan_with_sink(
-                &[ScanRoot::new(root.clone()).unwrap()],
-                &CancellationToken::new(),
-                Some(&StalePlan),
-                &mut sink,
-            )
-            .unwrap();
-        let result = sink.finish();
-        let aggregate = aggregate_for_path(&result, &root);
-        assert_eq!(aggregate.apparent_logical_bytes, known_u128(expected));
-        assert!(aggregate.coverage.complete);
-        let row = |name: &str| {
-            result
-                .entries
-                .iter()
-                .find(|entry| entry.display_path == root.join(name).display().to_string())
-        };
-        // A genuinely confirmed unchanged file uses the shortcut; rejected proposals retain live rows.
-        assert!(row("same").is_none());
-        assert!(row("misaligned").is_some());
-        assert!(row("resized").is_some());
-        assert!(row("directory/payload").is_some());
-        assert_eq!(row("directory").unwrap().object_type, ObjectType::Directory);
-        assert_eq!(row("link").unwrap().object_type, ObjectType::Symlink);
-    }
-
-    #[test]
-    fn cached_files_keep_markers_and_survive_the_next_generation() {
+    fn files_seen_only_by_length_keep_their_markers() {
         let expected_marker = if cfg!(windows) {
             "cargo.toml"
         } else {
@@ -5901,56 +5409,6 @@ mod tests {
         };
         sink.note_cached_file(&parent, &file);
         assert!(sink.file_markers[&parent].contains(expected_marker));
-        assert_eq!(
-            sink.finish_classified().dir_listings[&root.display().to_string()].files
-                [expected_marker],
-            123
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn ambiguous_display_paths_are_not_file_cache_keys() {
-        use std::os::unix::ffi::OsStringExt;
-        struct NoCandidates;
-        impl JunkClassifier for NoCandidates {
-            fn classify(
-                &self,
-                _: &ScannedEntry,
-                _: &BTreeMap<ScanEntryId, BTreeSet<String>>,
-            ) -> Option<String> {
-                None
-            }
-        }
-        let mut sink =
-            CollectingScanSink::new_classified(ScanResourceLimits::default(), &NoCandidates);
-        let left = PathBuf::from(std::ffi::OsString::from_vec(b"/root/a\xff".to_vec()));
-        let right = PathBuf::from(std::ffi::OsString::from_vec(b"/root/a\xfe".to_vec()));
-        assert_ne!(left, right);
-        assert_eq!(
-            left.display().to_string(),
-            right.display().to_string(),
-            "independent lossy-path collision"
-        );
-        let coverage = complete_coverage();
-        for (path, parent) in [(left, "left"), (right, "right")] {
-            let parent = ScanEntryId::from_loaded(parent.into());
-            sink.note_cached_file(
-                &parent,
-                &sweepx_platform::CachedFileEntry {
-                    path: path.join("Cargo.toml"),
-                    file_name: test_native_name("Cargo.toml"),
-                    logical_bytes: 7,
-                },
-            );
-            sink.note_directory_coverage(&path, &coverage);
-            assert!(
-                sink.file_markers[&parent].contains("Cargo.toml"),
-                "native marker evidence remains available"
-            );
-        }
-        assert!(sink.dir_listings.is_empty());
-        assert!(sink.covered_paths.is_empty());
     }
 
     #[test]

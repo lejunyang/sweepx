@@ -71,7 +71,6 @@ impl Provider {
         let mut path_bytes = 0usize;
         for row in &rows {
             if !row.current
-                || row.preview
                 || row.revision != self.revision
                 || self.historical.contains(&row.key)
                 || !row.allows_reviewed_trash()
@@ -182,7 +181,6 @@ impl Provider {
             || preview.rows.iter().any(|row| {
                 row.revision != self.revision
                     || !row.current
-                    || row.preview
                     || self.historical.contains(&row.key)
                     || !row.allows_reviewed_trash()
                     || (preview.mode == JunkReviewMode::RemoveAll && !row.allows_permanent_delete())

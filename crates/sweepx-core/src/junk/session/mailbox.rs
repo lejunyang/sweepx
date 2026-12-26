@@ -195,65 +195,7 @@ impl Shared {
         state.auto_pauses = state.auto_pauses.saturating_sub(1);
         self.available.notify_all();
     }
-    /// Timed worker wait permits native changes to trigger work while retaining the existing
-    /// mailbox admission barrier: no revision can overtake an undrained terminal or result.
-    pub fn next_job_timeout(&self, timeout: Duration) -> Option<Job> {
-        let mut state = self.lock();
-        if !state.closed && state.job.is_none() {
-            state = self
-                .available
-                .wait_timeout(state, timeout)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-        state.job.take()
-    }
 
-    pub fn watch_job(
-        &self,
-        monitor: &sweepx_platform::change_monitor::ChangeMonitor,
-        scan_roots: &[PathBuf],
-    ) -> Option<(Job, Option<String>)> {
-        let mut state = self.lock();
-        if state.closed
-            || !state.idle
-            || state.auto_pauses > 0
-            || state.job.is_some()
-            || !state.queue.is_empty()
-            || state.progress.is_some()
-            || state.statistics.is_some()
-            || state.terminal.is_some()
-            || state.cancel.is_cancelled()
-        {
-            return None;
-        }
-        let changes = monitor.drain_ready()?;
-        let scope_cost = changes.directories.iter().fold(512usize, |sum, path| {
-            sum.saturating_add(path.capacity())
-                .saturating_add(std::mem::size_of::<PathBuf>())
-        });
-        let full_scan = changes.full_scan
-            || changes.directories.len() > 256
-            || scope_cost > self.limits.max_event_bytes;
-        let paths = (!full_scan).then_some(changes.directories);
-        #[cfg(target_os = "macos")]
-        let paths = watch_paths_for_macos_aliases(scan_roots, paths);
-        #[cfg(not(target_os = "macos"))]
-        let _ = scan_roots;
-        let revision = JunkSessionRevision(state.revision.0.checked_add(1)?);
-        state.revision = revision;
-        state.cancel = CancellationToken::new();
-        state.idle = false;
-        Some((
-            Job {
-                revision,
-                selected: None,
-                paths,
-                cancel: state.cancel.clone(),
-            },
-            changes.unavailable,
-        ))
-    }
     pub fn close(&self) {
         let mut state = self.lock();
         state.closed = true;
@@ -283,31 +225,6 @@ impl Shared {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         Ok(true)
-    }
-}
-
-/// A root watch may report a physical Data spelling for a logical firmlink candidate. Coalesced
-/// ancestors also cover that Data subtree without covering its logical entrances. Without
-/// a freshly verified alias map, scoped replacement could leave that logical row current and
-/// publish a second physical row. Promote the entire revision before Started is emitted so all
-/// previous rows become historical. This costs a full scan only for macOS root watches; explicit
-/// Data and project roots keep ordinary scoped refresh. Notification paths never grant authority.
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn watch_paths_for_macos_aliases(
-    scan_roots: &[PathBuf],
-    paths: Option<Vec<PathBuf>>,
-) -> Option<Vec<PathBuf>> {
-    if scan_roots.iter().any(|root| root == Path::new("/"))
-        && paths.as_ref().is_some_and(|paths| {
-            paths.iter().any(|path| {
-                let data = Path::new("/System/Volumes/Data");
-                path.starts_with(data) || data.starts_with(path)
-            })
-        })
-    {
-        None
-    } else {
-        paths
     }
 }
 
@@ -507,10 +424,9 @@ fn event_cost(kind: &JunkSessionEventKind) -> usize {
             .capacity()
             .saturating_add(boundary.detail.capacity())
             .saturating_add(std::mem::size_of::<sweepx_platform::BoundaryRecord>()),
-        JunkSessionEventKind::Error(failure)
-        | JunkSessionEventKind::ToolQueryWarning(failure)
-        | JunkSessionEventKind::CacheWarning(failure)
-        | JunkSessionEventKind::WatchWarning(failure) => failure.detail.capacity(),
+        JunkSessionEventKind::Error(failure) | JunkSessionEventKind::ToolQueryWarning(failure) => {
+            failure.detail.capacity()
+        }
         _ => 0,
     })
 }

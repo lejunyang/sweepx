@@ -167,7 +167,7 @@ pub enum JunkEvent {
     Candidate {
         revision: u64,
         current: bool,
-        /// Cached preview; fresh observations clear this independently of interpretation state.
+        /// Observed before a move changed its contents or parents; a fresh check clears this.
         historical: bool,
         row: Arc<dyn JunkRow>,
     },
@@ -291,10 +291,6 @@ pub trait JunkProvider {
     /// A system provider rediscovers its roots for full refresh.
     /// Stale/unknown selected bindings fail on the worker.
     fn refresh(&mut self, keys: &[String]) -> Result<(), String>;
-    /// Explicitly update recorded changed locations; unavailable evidence falls back to full scan.
-    fn refresh_changed(&mut self) -> Result<(), String> {
-        self.refresh(&[])
-    }
     /// Retry one location previously supplied by this provider; a display path is not authority.
     fn retry_location(&mut self, _key: &str) -> Result<(), String> {
         Err("Location retry unavailable".into())
@@ -1063,8 +1059,6 @@ impl JunkModel {
     fn phase_label(&self) -> &str {
         match self.phase {
             "rules" => self.text("加载规则", "Loading rules"),
-            "cache" => self.text("读取上次的结果", "Reading earlier results"),
-            "cache_write" => self.text("保存结果", "Saving results"),
             "discovery" => self.text("查找缓存位置", "Finding cache locations"),
             "supplementary" => self.text(
                 "已检查已知位置，正在补充工具位置",
@@ -1197,7 +1191,7 @@ pub fn render_junk(frame: &mut Frame<'_>, model: &JunkModel) {
         let state = if model.trash_pending.contains(key) {
             model.text("回收中", "Moving")
         } else if row.historical {
-            model.text("历史/不完整", "Historical/partial")
+            model.text("需重新检查", "Check again")
         } else if model.presentation != ResultPresentation::Junk && !row.row.complete() {
             model.text("暂定", "Provisional")
         } else if row.current {
@@ -1894,12 +1888,6 @@ pub fn run_junk_loop<
                         }
                         Err(error) => model.diagnostic(error),
                     }
-                }
-            }
-            KeyCode::Char('f') if !model.busy && model.trash_pending.is_empty() => {
-                match provider.refresh_changed() {
-                    Ok(()) => model.busy = true,
-                    Err(error) => model.diagnostic(error),
                 }
             }
             KeyCode::Char('r' | 'R') if model.busy => {

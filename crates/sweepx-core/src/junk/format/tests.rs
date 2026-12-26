@@ -1,7 +1,5 @@
 use super::*;
-use crate::junk::{
-    JunkService, candidate::refresh_candidate_interpretation, platform::PlatformJunkEvidence,
-};
+use crate::junk::{JunkService, platform::PlatformJunkEvidence};
 use sweepx_platform::ScanRoot;
 use sweepx_scanner::{Scanner, ScannerOptions};
 
@@ -230,18 +228,6 @@ fn captured_format_reobserves_body_and_resets_cache_interpretation() {
         vec![b'x'; PUB.len()],
     )
     .unwrap();
-    let service = JunkService::built_in().unwrap();
-    candidate = refresh_candidate_interpretation(
-        candidate,
-        service.project_rules(),
-        &[],
-        &PlatformJunkEvidence::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        candidate.project_format.as_ref().unwrap().status,
-        ProjectFormatStatus::NotChecked
-    );
     let mut next =
         ProjectFormatSession::new(ProjectFormatLimits::default(), CancellationToken::new());
     next.refresh(&mut candidate);
@@ -485,47 +471,6 @@ fn linked_config_is_unknown_without_reading_external_payload() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
-fn filesystem_cache_omits_content_answers_and_reconstructs_current_requirements() {
-    let (_owner, root, mut candidate) = fixture();
-    ProjectFormatSession::new(Default::default(), CancellationToken::new()).refresh(&mut candidate);
-    assert_eq!(
-        candidate.project_format.as_ref().unwrap().status,
-        ProjectFormatStatus::Recognized
-    );
-    let stored = crate::junk::cache::StoredJunkCandidate::from_candidate(&candidate);
-    let json = serde_json::to_value(&stored).unwrap();
-    assert!(json.get("projectFormat").is_none());
-    assert!(json.get("project_format").is_none());
-    let stored: crate::junk::cache::StoredJunkCandidate = serde_json::from_value(json).unwrap();
-    std::fs::write(
-        root.join(".dart_tool/package_config.json"),
-        vec![b'x'; PUB.len()],
-    )
-    .unwrap();
-    let restored = stored.into_candidate();
-    assert!(restored.project_format.is_none());
-    let service = JunkService::built_in().unwrap();
-    let mut rebuilt = refresh_candidate_interpretation(
-        restored,
-        service.project_rules(),
-        &[],
-        &PlatformJunkEvidence::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        rebuilt.project_format.as_ref().unwrap().status,
-        ProjectFormatStatus::NotChecked
-    );
-    assert!(rebuilt.project_execution_blocker().is_some());
-    ProjectFormatSession::new(Default::default(), CancellationToken::new()).refresh(&mut rebuilt);
-    assert_eq!(
-        rebuilt.project_format.as_ref().unwrap().status,
-        ProjectFormatStatus::Invalid
-    );
-}
-
-#[test]
 fn excessive_json_depth_is_resource_unknown_instead_of_malformed() {
     let mut bytes = br#"{"configVersion":2,"packages":[],"extension":"#.to_vec();
     bytes.extend(std::iter::repeat_n(b'[', 140));
@@ -616,7 +561,6 @@ fn scan_recorded_project(root: &std::path::Path) -> (JunkService, Vec<JunkCandid
             roots: vec![root.to_path_buf()],
         },
         &service,
-        None,
     )
     .unwrap();
     let aggregates = scan
@@ -693,47 +637,6 @@ fn recorded_sdk_project_with_personal_payload_remains_report_only_and_reobserves
             std::fs::read(root.join(".svelte-kit/personal-notes")).unwrap(),
             b"keep these user notes"
         );
-        #[cfg(target_os = "macos")]
-        {
-            let stored = crate::junk::cache::StoredJunkCandidate::from_candidate(candidate);
-            let serialized = serde_json::to_value(&stored).unwrap();
-            assert!(serialized.get("projectFormat").is_none());
-            assert!(serialized.get("project_format").is_none());
-            let mut restored = refresh_candidate_interpretation(
-                stored.into_candidate(),
-                _service.project_rules(),
-                &[],
-                &PlatformJunkEvidence::default(),
-            )
-            .unwrap();
-            assert_eq!(
-                restored.project_format.as_ref().unwrap().status,
-                ProjectFormatStatus::NotChecked
-            );
-            let mut edited: serde_json::Value =
-                serde_json::from_slice(recorded_file(recording, "generated-tsconfig.json"))
-                    .unwrap();
-            edited["compilerOptions"]["moduleResolution"] = serde_json::json!("custom");
-            std::fs::write(
-                root.join(".svelte-kit/tsconfig.json"),
-                serde_json::to_vec(&edited).unwrap(),
-            )
-            .unwrap();
-            ProjectFormatSession::new(ProjectFormatLimits::default(), CancellationToken::new())
-                .refresh(&mut restored);
-            assert_eq!(
-                restored.project_format.as_ref().unwrap().status,
-                ProjectFormatStatus::Unknown
-            );
-            assert_eq!(
-                restored.project_execution_blocker(),
-                Some("project_ownership_not_verified")
-            );
-            assert_eq!(
-                std::fs::read(root.join(".svelte-kit/personal-notes")).unwrap(),
-                b"keep these user notes"
-            );
-        }
     }
 }
 

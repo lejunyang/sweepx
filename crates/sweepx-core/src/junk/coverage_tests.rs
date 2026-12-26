@@ -2,9 +2,7 @@
 
 use super::*;
 use crate::CancellationToken;
-use crate::junk::candidate::{
-    JunkCandidate, JunkExecutionPolicy, refresh_candidate_interpretation,
-};
+use crate::junk::candidate::{JunkCandidate, JunkExecutionPolicy};
 use crate::junk::format::{ProjectFormatLimits, ProjectFormatSession, ProjectFormatStatus};
 use std::path::{Path, PathBuf};
 
@@ -74,7 +72,6 @@ fn scan(
             roots: vec![root.to_path_buf()],
         },
         &project.with_platform(rules, evidence),
-        None,
     )
     .unwrap();
     let aggregates = result
@@ -186,27 +183,6 @@ fn known_windows_caches_and_review_containers_use_native_roots_and_preserve_guar
                 JunkExecutionPolicy::RequireUserDataSelection
             }
         );
-        if !is_cache {
-            let mut stale = candidate.clone();
-            stale.execution_policy = JunkExecutionPolicy::NativeRevalidationRequired;
-            stale.blockers.clear();
-            let project = JunkService::built_in().unwrap();
-            let current =
-                refresh_candidate_interpretation(stale, project.project_rules(), &rules, &evidence)
-                    .unwrap();
-            assert_eq!(
-                current.project_execution_blocker(),
-                Some("user_data_requires_explicit_selection")
-            );
-            assert_eq!(
-                current
-                    .blockers
-                    .iter()
-                    .filter(|b| b.as_str() == "user_data_requires_explicit_selection")
-                    .count(),
-                1
-            );
-        }
     }
     // A retained old directory prevents file-ID reuse from masking replacement of the root.
     std::fs::rename(&dx, local.join("old-shader-cache")).unwrap();
@@ -694,14 +670,7 @@ fn custom_cargo_outputs_need_own_ordinary_markers_and_refresh_content_after_reus
         b"user content, not a cache tag",
     )
     .unwrap();
-    let service = JunkService::built_in().unwrap();
-    let mut cached =
-        refresh_candidate_interpretation(candidate, service.project_rules(), &[], &evidence)
-            .unwrap();
-    assert_eq!(
-        cached.project_format.as_ref().unwrap().status,
-        ProjectFormatStatus::NotChecked
-    );
+    let mut cached = candidate;
     ProjectFormatSession::new(ProjectFormatLimits::default(), CancellationToken::new())
         .refresh(&mut cached);
     assert_eq!(

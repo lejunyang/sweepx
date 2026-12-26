@@ -18,7 +18,6 @@ pub fn scan_duplicates(
         crate::large_files::scanner_options(),
         None,
         None,
-        None,
         Some(FileAnalysisObservation {
             options: FileAnalysisOptions::Duplicates(options),
             cancel,

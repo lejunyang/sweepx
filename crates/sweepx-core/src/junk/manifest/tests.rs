@@ -1,7 +1,6 @@
 use super::*;
 use crate::junk::{
     JunkService,
-    candidate::refresh_candidate_interpretation,
     format::{ProjectFormatLimits, ProjectFormatSession},
     platform::PlatformJunkEvidence,
 };
@@ -94,7 +93,7 @@ pub(super) fn fixture() -> (
     std::fs::write(project.join("Cargo.toml"), b"[workspace]\nmembers=['a']\n").unwrap();
     std::fs::write(project.join("target/personal"), b"preserved").unwrap();
     let service = JunkService::built_in().unwrap();
-    let scan = crate::scan_junk(&crate::ScanRequest { roots: vec![root] }, &service, None).unwrap();
+    let scan = crate::scan_junk(&crate::ScanRequest { roots: vec![root] }, &service).unwrap();
     let aggregates = scan
         .scan
         .summary
@@ -142,18 +141,7 @@ fn native_context_reobserves_each_invocation_without_granting_project_trash() {
     std::fs::write(project.join("Cargo.toml"), changed).unwrap();
     session.refresh(&mut candidate);
     assert_eq!(candidate.project_context.unwrap(), first); // Invocation-only deduplication.
-    let service = JunkService::built_in().unwrap();
-    let mut refreshed = refresh_candidate_interpretation(
-        candidate.clone(),
-        service.project_rules(),
-        &[],
-        &PlatformJunkEvidence::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        refreshed.project_context.unwrap().status,
-        ProjectContextStatus::NotChecked
-    );
+    let mut refreshed = candidate.clone();
     ProjectFormatSession::new(Default::default(), CancellationToken::new()).refresh(&mut refreshed);
     let current = refreshed.project_context.unwrap();
     assert_eq!(current.status, ProjectContextStatus::Observed);
@@ -174,16 +162,6 @@ fn native_context_reobserves_each_invocation_without_granting_project_trash() {
         std::fs::read(project.join("target/personal")).unwrap(),
         b"preserved"
     );
-    #[cfg(target_os = "macos")]
-    {
-        let stored = crate::junk::cache::StoredJunkCandidate::from_candidate(&refreshed);
-        let value = serde_json::to_value(&stored).unwrap();
-        assert!(value.get("projectContext").is_none());
-        assert!(value.get("project_context").is_none());
-        let restored = stored.into_candidate();
-        assert!(restored.project_context.is_none());
-        assert!(restored.project_execution_blocker().is_some());
-    }
 }
 
 #[test]

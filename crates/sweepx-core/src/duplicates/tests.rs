@@ -35,7 +35,6 @@ fn scan(
         },
         None,
         None,
-        None,
         Some(FileAnalysisObservation {
             options: FileAnalysisOptions::Duplicates(options),
             cancel,

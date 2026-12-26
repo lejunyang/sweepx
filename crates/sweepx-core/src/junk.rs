@@ -3,16 +3,11 @@
 //! Rules live in the catalog and their predicates use the existing cleaner VM. The service does
 //! no filesystem I/O and starts no subprocesses. Platform root discovery remains a separate input.
 
-/// Bounded historical caches on Linux/macOS, with separately validated macOS file reuse.
-/// Historical reports never establish current classification or execution authority.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub mod cache;
 /// Candidate report types and interpretation over captured facts.
 pub mod candidate;
-mod context;
 /// Current bounded project-content observations, independent of filesystem cache and execution.
 pub mod format;
-/// Current Git interpretation shared by fresh scans and validated candidate-cache hits.
+/// Current Git interpretation shared by the report and the session.
 pub mod git;
 pub(crate) mod layout;
 /// Native Linux temporary-object discovery shared with cleanup preparation.
@@ -53,8 +48,6 @@ pub use sweepx_catalog::junk::{
 
 /// Read-only project classification using one validated catalog and compiled predicates.
 pub struct JunkService {
-    // Digest the admitted source bytes, including edits that preserve the parsed predicates.
-    rule_bytes_digest: [u8; 32],
     rules: Vec<ProjectJunkRule>,
     predicates: Vec<Predicate>,
     // Immutable indexes preserve catalog order for overlapping names while avoiding repeated
@@ -210,10 +203,6 @@ impl JunkService {
                 .enumerate()
                 .filter_map(|(index, rule)| rule.name_pattern.map(|_| index))
                 .collect(),
-            rule_bytes_digest: {
-                use sha2::Digest;
-                sha2::Sha256::digest(bytes).into()
-            },
             rules,
             predicates,
             by_name,
@@ -616,7 +605,6 @@ mod tests {
         let edited = JunkService::from_rule_bytes(&serde_json::to_vec(&rules).unwrap()).unwrap();
         assert!(edited.needs_project_marker(&name("replacement.json")));
         assert!(!edited.needs_project_marker(&name("package_config.json")));
-        assert_ne!(service.rule_bytes_digest, edited.rule_bytes_digest);
     }
 
     #[test]
@@ -704,7 +692,6 @@ mod tests {
                     roots: vec![case_root.clone()],
                 },
                 &service,
-                None,
             )
             .unwrap();
             assert!(result.scan.summary.progress.iter().all(|event| !matches!(

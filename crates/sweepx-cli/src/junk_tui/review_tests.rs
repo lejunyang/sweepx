@@ -62,7 +62,6 @@ fn row_context_reports_data_and_coverage_without_repeating_keyboard_shortcuts() 
             native_key: row.native_key,
             revision: row.revision,
             current: true,
-            preview: false,
             row: Arc::new(observed),
         };
         for locale in [Locale::ZhCn, Locale::EnUs] {

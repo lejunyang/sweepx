@@ -1172,7 +1172,6 @@ pub(super) fn render(frame: &mut Frame<'_>, model: &JunkModel) {
             model.text("/ 搜名字", "/ Search names"),
             model.text("i 看里面的文件", "i Show files"),
             model.text("e 没检查的位置", "e Unchecked places"),
-            model.text("f 只更新有变动的", "f Update what changed"),
             model.text("r 重新检查", "r Check again"),
             model.text("R 全部重扫", "R Scan everything"),
         ]);

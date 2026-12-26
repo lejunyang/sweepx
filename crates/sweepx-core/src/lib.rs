@@ -48,12 +48,8 @@ use sweepx_protocol::{
     ProtocolMessage,
 };
 pub use sweepx_scanner::ScanSummary;
-pub use sweepx_scanner::SubtreeReuse;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use sweepx_scanner::{ClassifiedScanObserver, JunkClassifier};
-pub use sweepx_scanner::{DirListing, PlannedEntry};
-#[cfg(target_os = "macos")]
-pub use sweepx_scanner::{FsEventId, current_event_id, events_since};
 use sweepx_scanner::{ProgressEvent, ScanError};
 use thiserror::Error;
 
@@ -206,7 +202,6 @@ pub fn scan_for_output(
         },
         None,
         None,
-        None,
         analysis.map(|options| large_files::FileAnalysisObservation {
             options,
             cancel,
@@ -228,7 +223,6 @@ pub fn scan_for_output(
 pub fn scan_junk(
     request: &ScanRequest,
     classifier: &dyn JunkClassifier,
-    reuse: Option<&dyn sweepx_scanner::SubtreeReuse>,
 ) -> Result<JunkScanSuccess, CoreError> {
     run_scan(
         request,
@@ -236,14 +230,9 @@ pub fn scan_junk(
             accelerated_preview: false,
             resource_limits: junk::scan_limits(),
             retain_directory_index: false,
-            retain_file_index: reuse.is_some()
-                || !sweepx_platform::PlatformScanner::supports_file_length_observation(
-                    &HostPlatformScanner::new(),
-                ),
             ..ScannerOptions::default()
         },
         Some(classifier),
-        reuse,
         None,
         None,
         ScanProjection::Materialized,
@@ -262,7 +251,6 @@ pub fn scan_junk(
 pub fn scan_junk_with_observer(
     request: &ScanRequest,
     classifier: &dyn JunkClassifier,
-    reuse: Option<&dyn sweepx_scanner::SubtreeReuse>,
     cancel: &CancellationToken,
     observer: &mut dyn ClassifiedScanObserver,
 ) -> Result<JunkScanSuccess, CoreError> {
@@ -271,14 +259,9 @@ pub fn scan_junk_with_observer(
         ScannerOptions {
             resource_limits: junk::scan_limits(),
             retain_directory_index: false,
-            retain_file_index: reuse.is_some()
-                || !sweepx_platform::PlatformScanner::supports_file_length_observation(
-                    &HostPlatformScanner::new(),
-                ),
             ..ScannerOptions::default()
         },
         Some(classifier),
-        reuse,
         Some(JunkScanObservation { cancel, observer }),
         None,
         ScanProjection::Materialized,
@@ -289,9 +272,6 @@ pub fn scan_junk_with_observer(
 /// Result of a junk scan: the scan output and the per-entry rule decisions.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub struct JunkScanSuccess {
-    /// Optional bounded native root observations, independent of junk candidacy. Missing facts
-    /// disable cache publication for that root; these rows do not enter the output envelope.
-    pub observed_roots: Vec<sweepx_model::ScannedEntry>,
     /// Scan envelope, snapshot and pruned summary (candidate rows and sparse `.git` facts).
     pub scan: ScanSuccess,
     /// Rule id returned per entry, for candidate assembly.
@@ -301,10 +281,6 @@ pub struct JunkScanSuccess {
     pub directory_markers: DirectoryMarkers,
     /// Candidate coverage for compact local scans; global evaluators retain all directory coverage.
     pub coverages: std::collections::BTreeMap<sweepx_model::ScanEntryId, Coverage>,
-    /// Canonical path → fully covered for every directory scanned, for building the reuse index.
-    pub covered_paths: std::collections::BTreeMap<String, bool>,
-    /// Captured child listings of every directory scanned, for file-level reuse.
-    pub dir_listings: std::collections::BTreeMap<String, sweepx_scanner::DirListing>,
 }
 
 /// Builds the lightweight first TUI screen by admitting roots without enumerating descendants.
@@ -382,13 +358,7 @@ type DirectoryMarkers = std::collections::BTreeMap<
 
 /// Per-entry-id coverage of every directory a classified walk completed.
 type DirectoryCoverageMap = std::collections::BTreeMap<sweepx_model::ScanEntryId, Coverage>;
-/// Canonical path → whether the directory was fully covered.
-type CoveredPathMap = std::collections::BTreeMap<String, bool>;
-
-/// Canonical path → captured child listing of a directory.
-type DirListingMap = std::collections::BTreeMap<String, sweepx_scanner::DirListing>;
-
-/// Internal scan facts, including optional roots kept outside the candidate envelope.
+/// Internal scan facts.
 struct ScanWorkResult {
     scan: ScanSuccess,
     // Only observer-only analysis keeps finite gap names; full report rows have reached the sink.
@@ -396,9 +366,6 @@ struct ScanWorkResult {
     decisions: JunkDecisions,
     directory_markers: DirectoryMarkers,
     coverages: DirectoryCoverageMap,
-    covered_paths: CoveredPathMap,
-    dir_listings: DirListingMap,
-    observed_roots: Vec<sweepx_model::ScannedEntry>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -409,9 +376,6 @@ impl From<ScanWorkResult> for JunkScanSuccess {
             decisions: result.decisions,
             directory_markers: result.directory_markers,
             coverages: result.coverages,
-            covered_paths: result.covered_paths,
-            dir_listings: result.dir_listings,
-            observed_roots: result.observed_roots,
         }
     }
 }
@@ -436,7 +400,6 @@ fn run_scan<'a>(
     request: &ScanRequest,
     scanner_options: ScannerOptions,
     classifier: Option<&dyn JunkClassifier>,
-    reuse: Option<&dyn sweepx_scanner::SubtreeReuse>,
     live: Option<JunkScanObservation<'a>>,
     large_files: Option<large_files::FileAnalysisObservation<'a>>,
     projection: ScanProjection<'a>,
@@ -475,9 +438,6 @@ fn run_scan<'a>(
             decisions: std::collections::BTreeMap::new(),
             directory_markers: std::collections::BTreeMap::new(),
             coverages: std::collections::BTreeMap::new(),
-            covered_paths: std::collections::BTreeMap::new(),
-            dir_listings: std::collections::BTreeMap::new(),
-            observed_roots: Vec::new(),
         })
     }
 
@@ -521,30 +481,18 @@ fn run_scan<'a>(
                 live.as_mut().map(|live| &mut *live.observer)
             };
         // In junk mode classify during the walk; otherwise retain every row as before.
-        let (
-            summary,
-            decisions,
-            directory_markers,
-            coverages,
-            covered_paths,
-            dir_listings,
-            observed_roots,
-        ) = match classifier {
+        let (summary, decisions, directory_markers, coverages) = match classifier {
             Some(classifier) => {
                 let classified = match observer {
-                    Some(observer) => scanner.scan_classified_with_observer(
-                        &roots, cancel, classifier, reuse, observer,
-                    )?,
-                    None => scanner.scan_classified(&roots, cancel, classifier, reuse)?,
+                    Some(observer) => scanner
+                        .scan_classified_with_observer(&roots, cancel, classifier, observer)?,
+                    None => scanner.scan_classified(&roots, cancel, classifier)?,
                 };
                 (
                     classified.summary,
                     classified.decisions,
                     classified.directory_markers,
                     classified.coverages,
-                    classified.covered_paths,
-                    classified.dir_listings,
-                    classified.observed_roots,
                 )
             }
             None => (
@@ -555,9 +503,6 @@ fn run_scan<'a>(
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeMap::new(),
                 std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::new(),
-                std::collections::BTreeMap::new(),
-                Vec::new(),
             ),
         };
         // A bounded progress log is not a reliable cancellation flag: its final marker can
@@ -649,9 +594,6 @@ fn run_scan<'a>(
             decisions,
             directory_markers,
             coverages,
-            covered_paths,
-            dir_listings,
-            observed_roots,
         })
     }
 }
@@ -1894,14 +1836,9 @@ mod tests {
         let request = ScanRequest { roots: vec![root] };
         let service = junk::JunkService::built_in().unwrap();
         let mut observed = Observer::default();
-        let result = scan_junk_with_observer(
-            &request,
-            &service,
-            None,
-            &CancellationToken::new(),
-            &mut observed,
-        )
-        .unwrap();
+        let result =
+            scan_junk_with_observer(&request, &service, &CancellationToken::new(), &mut observed)
+                .unwrap();
         assert!(observed.finished && observed.batches > 0);
         assert_eq!(observed.candidates.len(), 1);
         let (entry, rule, aggregate) = &observed.candidates[0];
@@ -1931,7 +1868,7 @@ mod tests {
             ..Observer::default()
         };
         let cancelled =
-            scan_junk_with_observer(&request, &service, None, &cancel, &mut observed).unwrap();
+            scan_junk_with_observer(&request, &service, &cancel, &mut observed).unwrap();
         assert!(cancel.is_cancelled() && observed.finished);
         assert_eq!(cancelled.scan.output.status, OutputStatus::Cancelled);
         assert_eq!(cancelled.scan.output.exit_code, ExitCode::Cancelled);
@@ -1948,7 +1885,7 @@ mod tests {
         cancel.cancel();
         let mut observed = Observer::default();
         let before_admission =
-            scan_junk_with_observer(&request, &service, None, &cancel, &mut observed).unwrap();
+            scan_junk_with_observer(&request, &service, &cancel, &mut observed).unwrap();
         assert_eq!(before_admission.scan.output.status, OutputStatus::Cancelled);
         assert!(observed.finished && observed.batches == 0 && observed.candidates.is_empty());
     }

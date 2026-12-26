@@ -109,7 +109,6 @@ fn native_closed_candidate_reaches_session_mailbox_before_unrelated_subtree() {
         &[ScanRoot::new(root).unwrap()],
         &cancel,
         &service.with_platform(&platform.rules, &platform.evidence),
-        None,
         &mut probe,
     )
     .unwrap();
@@ -388,11 +387,6 @@ fn controlled_worker(root: &Path) -> Worker {
         current: Rows::new(),
         presentations: PresentationIndex::default(),
         scan_roots: Vec::new(),
-        monitor: None,
-        watch_disabled: false,
-        watch_warning: None,
-        watch_roots: Vec::new(),
-        watch_checked: std::time::Instant::now(),
     }
 }
 
@@ -672,7 +666,7 @@ fn controlled_scope_revision(
 }
 
 #[test]
-fn physical_data_watch_fallback_refreshes_existing_logical_row_without_a_second_current_row() {
+fn a_full_refresh_updates_the_row_in_place() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture_root(&fixture);
     let target = project(&root, "logical-project", b"old payload");
@@ -683,18 +677,11 @@ fn physical_data_watch_fallback_refreshes_existing_logical_row_without_a_second_
     assert_eq!(first[&key].observed_native_path(), Some(target.clone()));
     fs::write(
         target.join("payload"),
-        b"fresh changed payload after the physical notification",
+        b"fresh changed payload after the first scan",
     )
     .unwrap();
 
-    // The synthetic notification models a root watch's alternate Data spelling. Only its
-    // scheduling policy is injected; the existing logical row, traversal, interpretation and
-    // replacement are real native observations in this isolated fixture, never a full / scan.
-    let physical = PathBuf::from("/System/Volumes/Data/Users/person/logical-project/target");
-    let paths =
-        mailbox::watch_paths_for_macos_aliases(&[PathBuf::from("/")], Some(vec![physical.clone()]));
-    assert!(paths.is_none());
-    let events = controlled_scope_revision(&mut worker, 2, None, paths);
+    let events = controlled_scope_revision(&mut worker, 2, None, None);
     assert!(matches!(
         events.first().unwrap().kind,
         JunkSessionEventKind::Started {
@@ -716,11 +703,6 @@ fn physical_data_watch_fallback_refreshes_existing_logical_row_without_a_second_
         vec![key]
     );
     assert_eq!(fresh[&key].observed_native_path(), Some(target.clone()));
-    assert!(
-        fresh
-            .values()
-            .all(|row| row.observed_native_path() != Some(physical.clone()))
-    );
     let expected = fs::read_dir(&target)
         .unwrap()
         .map(|entry| u128::from(fs::symlink_metadata(entry.unwrap().path()).unwrap().len()))
@@ -854,7 +836,7 @@ fn cancelled_published_base_is_removed_by_a_complete_native_refresh() {
 }
 
 #[test]
-fn selected_native_replacement_removes_base_and_history_without_erasing_siblings() {
+fn selected_native_replacement_removes_unbound_rows_without_erasing_siblings() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture_root(&fixture);
     fs::write(root.join("Cargo.toml"), b"[workspace]\nmembers=[]\n").unwrap();
@@ -892,16 +874,8 @@ fn selected_native_replacement_removes_base_and_history_without_erasing_siblings
             JunkSessionCandidateState::Current,
         ),
         (base_key, base_row, JunkSessionCandidateState::Base),
-        (
-            history_key,
-            history_row,
-            JunkSessionCandidateState::Historical,
-        ),
-        (
-            sibling_key,
-            sibling_row,
-            JunkSessionCandidateState::Historical,
-        ),
+        (history_key, history_row, JunkSessionCandidateState::Base),
+        (sibling_key, sibling_row, JunkSessionCandidateState::Base),
     ] {
         worker
             .presentations
@@ -1170,7 +1144,7 @@ fn discovered_root_admission_is_bounded_and_preserves_link_sensitive_spelling() 
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[test]
-fn system_refresh_rediscovers_scope_and_previews_only_the_latest_prior_generation() {
+fn a_full_system_refresh_rediscovers_its_scope() {
     let _serial = SESSION_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1178,26 +1152,15 @@ fn system_refresh_rediscovers_scope_and_previews_only_the_latest_prior_generatio
     let base = fixture_root(&fixture);
     let a = project(&base, "a", b"a-payload");
     let b = project(&base, "b", b"b-larger-payload");
-    let cache = base.join("cache");
-    let request = || {
-        let mut request = JunkSessionRequest::system();
-        request.cache_dir = Some(cache.clone());
-        request
-    };
-    let new_worker = || Worker {
-        request: request(),
+    let mut worker = Worker {
+        request: JunkSessionRequest::system(),
         session_id: "controlled-system-session".into(),
         current: Rows::new(),
         presentations: PresentationIndex::default(),
         scan_roots: Vec::new(),
-        monitor: None,
-        watch_disabled: false,
-        watch_warning: None,
-        watch_roots: Vec::new(),
-        watch_checked: std::time::Instant::now(),
     };
     let run = |worker: &mut Worker, revision, root: PathBuf| {
-        // Inject only discovery inventory; native traversal, interpretation, cache publication
+        // Inject only discovery inventory; native traversal, interpretation
         // and replacement are real. No process-global HOME or tool configuration is mutated.
         let shared = Arc::new(Shared::new(worker.request.limits));
         let job = Job {
@@ -1217,7 +1180,6 @@ fn system_refresh_rediscovers_scope_and_previews_only_the_latest_prior_generatio
         session.close();
         events
     };
-    let mut worker = new_worker();
     let first = run(&mut worker, 1, a.parent().unwrap().to_path_buf());
     let rows = current(&first);
     let (&a_key, a_row) = rows.first_key_value().unwrap();
@@ -1244,593 +1206,13 @@ fn system_refresh_rediscovers_scope_and_previews_only_the_latest_prior_generatio
     );
     assert_eq!(worker.scan_roots, vec![b.parent().unwrap().to_path_buf()]);
     assert!(!worker.current.contains_key(&a_key));
-    let mut warm = new_worker();
-    let events = run(&mut warm, 1, b.parent().unwrap().to_path_buf());
-    let history: Vec<_> = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            JunkSessionEventKind::Candidate {
-                state: JunkSessionCandidateState::Historical,
-                row,
-                ..
-            } => row.observed_native_path(),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(history, vec![b]);
-    let position = |predicate: fn(&JunkSessionEventKind) -> bool| {
-        events
-            .iter()
-            .position(|event| predicate(&event.kind))
-            .unwrap()
-    };
-    assert!(
-        position(|kind| matches!(
-            kind,
-            JunkSessionEventKind::Candidate {
-                state: JunkSessionCandidateState::Historical,
-                ..
-            }
-        )) < position(|kind| matches!(
-            kind,
-            JunkSessionEventKind::Phase(JunkSessionPhase::Discovery)
-        ))
-    );
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
-        }
-    ));
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-#[test]
-fn cached_session_shows_history_before_discovery_then_replaces_with_new_scan_id() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture_root(&fixture);
-    let root = base.join("projects");
-    fs::create_dir(&root).unwrap();
-    let target = project(&root, "a", b"initial-payload");
-    let cache = base.join("cache");
-    let request = || {
-        let mut request = JunkSessionRequest::new(vec![root.clone()]);
-        request.cache_dir = Some(cache.clone());
-        request.limits.max_events = 1;
-        request
-    };
-    let cold = JunkSession::start(request()).unwrap();
-    let rows = current(&drain(&cold, JunkSessionRevision(1)));
-    let (&key, original) = rows.first_key_value().unwrap();
-    shutdown(&cold);
-    #[cfg(target_os = "macos")]
-    assert!(
-        crate::junk::cache::CacheReader::new(&cache)
-            .index(&root)
-            .is_none()
-    );
-    fs::write(
-        target.join("payload"),
-        b"changed-and-larger-current-payload",
-    )
-    .unwrap();
-    let warm = JunkSession::start(request()).unwrap();
-    let events = drain(&warm, JunkSessionRevision(1));
-    let preview_position = events
-        .iter()
-        .position(|event| {
-            matches!(
-                event.kind,
-                JunkSessionEventKind::Candidate {
-                    state: JunkSessionCandidateState::Historical,
-                    ..
-                }
-            )
-        })
-        .unwrap();
-    let discovery_position = events
-        .iter()
-        .position(|event| {
-            matches!(
-                event.kind,
-                JunkSessionEventKind::Phase(JunkSessionPhase::Discovery)
-            )
-        })
-        .unwrap();
-    assert!(preview_position < discovery_position);
-    let current_rows = current(&events);
-    let refreshed = &current_rows[&key];
-    assert_ne!(
-        original.directory_aggregate().unwrap().scan_id,
-        refreshed.directory_aggregate().unwrap().scan_id
-    );
-    assert_eq!(
-        refreshed
-            .directory_aggregate()
-            .unwrap()
-            .apparent_logical_bytes,
-        sweepx_model::ByteValue::Known {
-            value: sweepx_model::DecimalU128::new(
-                fs::symlink_metadata(target.join("payload"))
-                    .unwrap()
-                    .len()
-                    .into()
-            )
-        }
-    );
-    assert!(
-        !refreshed
-            .candidate
-            .blockers
-            .iter()
-            .any(|blocker| blocker == "historical_cache")
-    );
-    fs::remove_file(root.join("a/Cargo.toml")).unwrap();
-    let revision = warm.refresh_all().unwrap();
-    let removed = drain(&warm, revision);
-    assert!(matches!(
-        removed.first().unwrap().kind,
-        JunkSessionEventKind::Started {
-            scope: JunkSessionScope::All
-        }
-    ));
-    assert!(removed.iter().any(|event| matches!(event.kind,
-        JunkSessionEventKind::Removed { key: old } if old == key)));
-    shutdown(&warm);
-    let last = JunkSession::start(request()).unwrap();
-    let final_events = drain(&last, JunkSessionRevision(1));
-    assert!(!final_events.iter().any(|event| matches!(
-        event.kind,
-        JunkSessionEventKind::Candidate {
-            state: JunkSessionCandidateState::Historical,
-            ..
-        }
-    )));
-    #[cfg(target_os = "macos")]
-    assert!(
-        crate::junk::cache::CacheReader::new(&cache)
-            .index(&root)
-            .is_none()
-    );
-    shutdown(&last);
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-#[test]
-fn state_quota_cache_warning_preserves_complete_current_scan_and_old_history() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture_root(&fixture);
-    let root = base.join("projects");
-    fs::create_dir(&root).unwrap();
-    let target = project(&root, "a", b"initial-payload");
-    let state_path = base.join("state");
-    let request = || {
-        let mut request = JunkSessionRequest::new(vec![root.clone()]);
-        request.include_platform_rules = false;
-        request.set_state_cache(state_path.clone());
-        request.limits.max_events = 1;
-        request
-    };
-    let cold = JunkSession::start(request()).unwrap();
-    let original = current(&drain(&cold, JunkSessionRevision(1)));
-    let (&key, original) = original.first_key_value().unwrap();
-    shutdown(&cold);
-    let cache = state_path.join("junk-cache");
-    let files = || {
-        fs::read_dir(&cache)
-            .unwrap()
-            .map(|entry| {
-                let entry = entry.unwrap();
-                (entry.file_name(), fs::read(entry.path()).unwrap())
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let previous = files();
-    assert!(previous.keys().any(|name| name != ".lock"));
-    let state = sweepx_cache::native::Directory::open(&state_path, false).unwrap();
-    state
-        .write_synced_bytes("protected-record", b"keep", 4)
-        .unwrap();
-    let accounted = sweepx_cache::state_directory::StateWriteSession::capture(&state)
-        .unwrap()
-        .usage()
-        .bytes;
-    // A sparse ordinary file supplies an independent total-length oracle without allocating
-    // hundreds of MiB. Cache growth must preserve the terminal-record reserve at this boundary.
-    let protected_length = 503_316_480 - (accounted - 4);
-    fs::OpenOptions::new()
-        .write(true)
-        .open(state_path.join("protected-record"))
-        .unwrap()
-        .set_len(protected_length)
-        .unwrap();
-    fs::write(target.join("payload"), b"a larger fresh payload").unwrap();
-    let warm = JunkSession::start(request()).unwrap();
-    let events = drain(&warm, JunkSessionRevision(1));
-    shutdown(&warm);
-    assert!(events.iter().any(|event| matches!(
-        &event.kind,
-        JunkSessionEventKind::CacheWarning(failure) if failure.code == "cache_write_failed"
-    )));
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
-        }
-    ));
-    let refreshed = current(&events);
-    let refreshed = &refreshed[&key];
-    assert!(refreshed.complete());
-    assert_ne!(
-        original.directory_aggregate().unwrap().scan_id,
-        refreshed.directory_aggregate().unwrap().scan_id
-    );
-    let length: u128 = fs::read_dir(&target)
-        .unwrap()
-        .map(|entry| u128::from(fs::symlink_metadata(entry.unwrap().path()).unwrap().len()))
-        .sum();
-    assert_eq!(
-        refreshed.logical_bytes(),
-        &sweepx_platform::known_u128(length)
-    );
-    assert_eq!(files(), previous);
-    assert_eq!(
-        fs::metadata(state_path.join("protected-record"))
-            .unwrap()
-            .len(),
-        protected_length
-    );
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn selected_refresh_publishes_fragments_as_history_and_restarts_with_current_facts() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture_root(&fixture);
-    let root = base.join("projects");
-    fs::create_dir(&root).unwrap();
-    let a = project(&root, "a", b"before");
-    let b = project(&root, "b", b"unchanged-sibling");
-    let cache = base.join("cache");
-    let mut request = JunkSessionRequest::new(vec![root.clone()]);
-    request.cache_dir = Some(cache.clone());
-    let session = JunkSession::start(request).unwrap();
-    let first = current(&drain(&session, JunkSessionRevision(1)));
-    assert_eq!(first.len(), 2);
-    let key = *first
-        .iter()
-        .find(|(_, row)| row.observed_native_path().as_ref() == Some(&a))
-        .unwrap()
-        .0;
-    assert!(
-        crate::junk::cache::CacheReader::new(&cache)
-            .index(&root)
-            .is_none()
-    );
-    // Seed the actual managed file before corrupting it. A malformed legacy index must
-    // neither prevent historical candidate merges nor be overwritten by them.
-    let legacy =
-        crate::junk::cache::StoredSubtreeIndex::new(&root, 42, BTreeMap::new(), BTreeMap::new())
-            .unwrap();
-    crate::junk::cache::write_subtree_index(&cache, &legacy).unwrap();
-    let legacy_path = fs::read_dir(&cache)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("f-")
-        })
-        .unwrap();
-    fs::write(&legacy_path, b"invalid").unwrap();
-    fs::write(a.join("payload"), b"larger-current-payload").unwrap();
-    let revision = session.refresh_selected(&[key]).unwrap();
-    let events = drain(&session, revision);
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
-        }
-    ));
-    assert_eq!(current(&events).len(), 1);
-    assert!(
-        crate::junk::cache::CacheReader::new(&cache)
-            .index(&root)
-            .is_none()
-    );
-    assert_eq!(fs::read(&legacy_path).unwrap(), b"invalid");
-    let preview = crate::junk::cache::CacheReader::new(&cache)
-        .historical_roots(std::slice::from_ref(&root))[0]
-        .take()
-        .unwrap();
-    let preview = serde_json::to_value(preview).unwrap();
-    assert_eq!(preview["preview_only"], true);
-    assert!(preview["since_event_id"].is_null());
-    assert_eq!(preview["candidates"].as_array().unwrap().len(), 2);
-    assert!(
-        crate::junk::cache::CacheReader::new(&cache)
-            .roots(std::slice::from_ref(&root), Some(&[0; 32]))[0]
-            .is_none()
-    );
-    shutdown(&session);
-
-    // A new process/session first displays the mixed generation strictly as history, then
-    // reobserves both roots. This does not assert an immediate native event cache hit.
-    let mut request = JunkSessionRequest::new(vec![root.clone()]);
-    request.cache_dir = Some(cache.clone());
-    let session = JunkSession::start(request).unwrap();
-    let events = drain(&session, JunkSessionRevision(1));
-    let history: Vec<_> = events
-        .iter()
-        .filter_map(|event| match &event.kind {
-            JunkSessionEventKind::Candidate {
-                state: JunkSessionCandidateState::Historical,
-                row,
-                ..
-            } => Some(row),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(history.len(), 2);
-    assert!(
-        history.iter().all(|row| matches!(
-            row.directory_aggregate().unwrap().coverage.provenance,
-            sweepx_model::FieldProvenance::StalePreview { .. }
-        ) && row.candidate.execution_policy
-            == crate::junk::candidate::JunkExecutionPolicy::NotChecked
-            && row
-                .candidate
-                .blockers
-                .iter()
-                .any(|blocker| blocker == "historical_cache")),
-        "old coverage stays historical and cannot restore execution interpretation"
-    );
-    let historical_a = history
-        .iter()
-        .find(|row| row.observed_native_path().as_ref() == Some(&a))
-        .unwrap();
-    assert_eq!(
-        historical_a.logical_bytes(),
-        &sweepx_platform::known_u128(u128::from(fs::metadata(a.join("payload")).unwrap().len()))
-    );
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
-        }
-    ));
-    let fresh = current(&events);
-    assert_eq!(fresh.len(), 2);
-    assert!(
-        fresh
-            .values()
-            .all(|row| row.candidate.project_execution_blocker().is_some())
-    );
-    assert!(
-        crate::junk::cache::CacheReader::new(&cache)
-            .index(&root)
-            .is_none()
-    );
-    let complete = crate::junk::cache::CacheReader::new(&cache)
-        .historical_roots(std::slice::from_ref(&root))[0]
-        .take()
-        .unwrap();
-    let complete = serde_json::to_value(complete).unwrap();
-    assert_eq!(complete["preview_only"], true);
-    assert!(complete["since_event_id"].is_null());
-    assert_eq!(complete["candidates"].as_array().unwrap().len(), 2);
-    for path in [&a, &b] {
-        let row = fresh
-            .values()
-            .find(|row| row.observed_native_path().as_ref() == Some(path))
-            .unwrap();
-        let expected: u128 = fs::read_dir(path)
-            .unwrap()
-            .map(|entry| u128::from(fs::symlink_metadata(entry.unwrap().path()).unwrap().len()))
-            .sum();
-        assert_eq!(row.logical_bytes(), &sweepx_platform::known_u128(expected));
-    }
-    shutdown(&session);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn cancelled_selected_refresh_keeps_the_published_generation() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture_root(&fixture);
-    let root = base.join("projects");
-    fs::create_dir(&root).unwrap();
-    let target = project(&root, "a", b"old generation");
-    let cache = base.join("cache");
-    let mut request = JunkSessionRequest::new(vec![root]);
-    request.cache_dir = Some(cache.clone());
-    request.limits.max_events = 1;
-    let session = JunkSession::start(request).unwrap();
-    let first = drain(&session, JunkSessionRevision(1));
-    let key = *current(&first).keys().next().unwrap();
-    let before = published_cache(&cache);
-    assert_eq!(before.len(), 1);
-    fs::write(target.join("payload"), b"fresh longer generation").unwrap();
-    let revision = session.refresh_selected(&[key]).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "selected traversal never started"
-        );
-        let Some(event) = session
-            .next_event_timeout(Duration::from_millis(100))
-            .unwrap()
-        else {
-            continue;
-        };
-        if matches!(
-            event.kind,
-            JunkSessionEventKind::Phase(JunkSessionPhase::Traversal)
-        ) {
-            // The one-slot reliable queue forces later phases to await consumption; cancel
-            // while traversal is admitted, rather than depending on timing or fixture size.
-            session.cancel();
-            break;
-        }
-        assert!(!matches!(
-            event.kind,
-            JunkSessionEventKind::Completed { .. }
-        ));
-    }
-    let events = drain(&session, revision);
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Cancelled,
-            replaced: false,
-            ..
-        }
-    ));
-    assert_eq!(published_cache(&cache), before);
-    assert_eq!(
-        fs::read(target.join("payload")).unwrap(),
-        b"fresh longer generation"
-    );
-    shutdown(&session);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn preview_cancellation_preserves_history_until_complete_full_refresh() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture_root(&fixture);
-    let root = base.join("projects");
-    fs::create_dir(&root).unwrap();
-    project(&root, "a", b"payload");
-    let cache = base.join("cache");
-    let request = || {
-        let mut request = JunkSessionRequest::new(vec![root.clone()]);
-        request.cache_dir = Some(cache.clone());
-        request.limits.max_events = 1;
-        request
-    };
-    let cold = JunkSession::start(request()).unwrap();
-    drain(&cold, JunkSessionRevision(1));
-    shutdown(&cold);
-    fs::remove_file(root.join("a/Cargo.toml")).unwrap();
-    let session = JunkSession::start(request()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let key = loop {
-        assert!(Instant::now() < deadline);
-        if let Some(event) = session
-            .next_event_timeout(Duration::from_millis(100))
-            .unwrap()
-        {
-            match event.kind {
-                JunkSessionEventKind::Candidate {
-                    key,
-                    state: JunkSessionCandidateState::Historical,
-                    ..
-                } => {
-                    session.cancel();
-                    break key;
-                }
-                JunkSessionEventKind::Completed { .. } => panic!("history missing"),
-                _ => {}
-            }
-        }
-    };
-    let cancelled = drain(&session, JunkSessionRevision(1));
-    assert!(matches!(
-        cancelled.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Cancelled,
-            replaced: false,
-            ..
-        }
-    ));
-    assert!(
-        !cancelled
-            .iter()
-            .any(|event| matches!(event.kind, JunkSessionEventKind::Removed { .. }))
-    );
-    let revision = session.refresh_all().unwrap();
-    let refreshed = drain(&session, revision);
-    assert!(refreshed.iter().any(|event| matches!(event.kind,
-        JunkSessionEventKind::Removed { key: old } if old == key)));
-    shutdown(&session);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn cache_publication_failure_keeps_fresh_scan_complete() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let base = fixture_root(&fixture);
-    let root = base.join("projects");
-    fs::create_dir(&root).unwrap();
-    project(&root, "a", b"payload");
-    let cache = base.join("cache-file");
-    fs::write(&cache, b"not a directory").unwrap();
-    let mut request = JunkSessionRequest::new(vec![root]);
-    request.cache_dir = Some(cache.clone());
-    let session = JunkSession::start(request).unwrap();
-    let events = drain(&session, JunkSessionRevision(1));
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event.kind, JunkSessionEventKind::CacheWarning(_)))
-    );
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            error_count: 0,
-            ..
-        }
-    ));
-    assert_eq!(fs::read(cache).unwrap(), b"not a directory");
-    shutdown(&session);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn warm_large_directory_finishes_with_fresh_identity_and_independent_logical_total() {
-    check_warm_directory(8192);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn progress_log_cap_does_not_make_large_cold_or_cached_directory_partial() {
+fn the_progress_log_cap_does_not_make_a_large_directory_partial() {
     // Exceeds the production progress cap without changing production resource limits.
-    check_warm_directory(32768);
-}
-
-#[cfg(target_os = "macos")]
-fn check_warm_directory(file_count: usize) {
+    let file_count = 32768;
     let _serial = SESSION_TESTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1847,12 +1229,7 @@ fn check_warm_directory(file_count: usize) {
         .map(|entry| u128::from(fs::symlink_metadata(entry.unwrap().path()).unwrap().len()))
         .collect();
     let expected: u128 = lengths.iter().sum();
-    let request = || {
-        let mut request = JunkSessionRequest::new(vec![root.clone()]);
-        request.cache_dir = Some(base.join("cache"));
-        request
-    };
-    let cold = JunkSession::start(request()).unwrap();
+    let cold = JunkSession::start(JunkSessionRequest::new(vec![root.clone()])).unwrap();
     let cold_events = drain(&cold, JunkSessionRevision(1));
     assert!(matches!(
         cold_events.last().unwrap().kind,
@@ -1884,40 +1261,6 @@ fn check_warm_directory(file_count: usize) {
         }
     );
     shutdown(&cold);
-    let warm = JunkSession::start(request()).unwrap();
-    let events = drain(&warm, JunkSessionRevision(1));
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
-        }
-    ));
-    assert!(events.iter().any(|event| matches!(
-        event.kind,
-        JunkSessionEventKind::Candidate {
-            state: JunkSessionCandidateState::Historical,
-            ..
-        }
-    )));
-    let refreshed = current(&events);
-    assert_eq!(
-        initial.keys().collect::<Vec<_>>(),
-        refreshed.keys().collect::<Vec<_>>()
-    );
-    let (&key, row) = refreshed.first_key_value().unwrap();
-    assert_ne!(
-        initial[&key].directory_aggregate().unwrap().scan_id,
-        row.directory_aggregate().unwrap().scan_id
-    );
-    assert_eq!(
-        row.directory_aggregate().unwrap().apparent_logical_bytes,
-        sweepx_model::ByteValue::Known {
-            value: sweepx_model::DecimalU128::new(expected)
-        }
-    );
-    shutdown(&warm);
 }
 
 fn fixture_root(fixture: &tempfile::TempDir) -> PathBuf {
@@ -1931,23 +1274,6 @@ fn fixture_root(fixture: &tempfile::TempDir) -> PathBuf {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn published_cache(cache: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
-    fs::read_dir(cache)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "json")
-        })
-        .map(|path| {
-            (
-                path.file_name().unwrap().to_owned(),
-                fs::read(path).unwrap(),
-            )
-        })
-        .collect()
-}
 fn project(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     let project = root.join(name);
     fs::create_dir(&project).unwrap();
@@ -1976,12 +1302,6 @@ fn own_layout_markers_are_reobserved_on_selected_and_full_refresh() {
     .unwrap();
     fs::write(target.join("payload"), b"retained-user-payload").unwrap();
     let request = JunkSessionRequest::new(vec![root.clone()]);
-    #[cfg(target_os = "macos")]
-    let request = {
-        let mut request = request;
-        request.cache_dir = Some(base.join("cache"));
-        request
-    };
     let session = JunkSession::start(request).unwrap();
     let rows = current(&drain(&session, JunkSessionRevision(1)));
     assert_eq!(rows.len(), 1);
@@ -2002,7 +1322,7 @@ fn own_layout_markers_are_reobserved_on_selected_and_full_refresh() {
     ));
     assert!(current(&events).is_empty());
     assert!(events.iter().any(|event| matches!(event.kind, JunkSessionEventKind::Removed { key: removed } if removed == key)));
-    // A subsequent full scan must invalidate old cached candidate facts, not replay the old row.
+    // A subsequent full scan must not replay the old row.
     let revision = session.refresh_all().unwrap();
     let events = drain(&session, revision);
     assert!(matches!(
@@ -2392,14 +1712,6 @@ fn incomplete_refresh_does_not_remove_old_candidates_when_retained_boundaries_ar
     let root = fixture_root(&fixture);
     let target = project(&root, "project", b"retained");
     let mut request = JunkSessionRequest::new(vec![root.clone()]);
-    #[cfg(target_os = "macos")]
-    let cache_fixture = tempfile::tempdir().unwrap();
-    #[cfg(target_os = "macos")]
-    let cache = fixture_root(&cache_fixture).join("cache");
-    #[cfg(target_os = "macos")]
-    {
-        request.cache_dir = Some(cache.clone());
-    }
     request.limits.scan.max_classified_metadata_bytes = 128 * 1024;
     request.limits.scan.max_classified_root_metadata_bytes = 128 * 1024;
     request.limits.scan.max_retained_boundaries = 0;
@@ -2416,10 +1728,6 @@ fn incomplete_refresh_does_not_remove_old_candidates_when_retained_boundaries_ar
         }
     ));
     let key = *current(&initial).keys().next().unwrap();
-    #[cfg(target_os = "macos")]
-    let published_before = published_cache(&cache);
-    #[cfg(target_os = "macos")]
-    assert_eq!(published_before.len(), 1);
     fs::remove_file(target.parent().unwrap().join("Cargo.toml")).unwrap();
     // Pressure must be inside the selected subtree. Unrelated siblings are deliberately
     // omitted by local refresh and no longer consume its required classification metadata.
@@ -2443,8 +1751,6 @@ fn incomplete_refresh_does_not_remove_old_candidates_when_retained_boundaries_ar
             .any(|event| matches!(event.kind, JunkSessionEventKind::Removed { .. }))
     );
     assert_eq!(fs::read(target.join("payload")).unwrap(), b"retained");
-    #[cfg(target_os = "macos")]
-    assert_eq!(published_cache(&cache), published_before);
     for index in 0..256 {
         fs::remove_dir(target.join(format!("extra-{index}"))).unwrap();
     }
@@ -2578,7 +1884,7 @@ fn lossy_display_aliases_have_distinct_native_candidate_keys() {
 }
 
 #[test]
-fn cargo_parent_context_is_current_on_selected_and_cached_full_refresh() {
+fn cargo_parent_context_is_current_on_selected_and_full_refresh() {
     use crate::junk::manifest::ProjectContextStatus;
     let _serial = SESSION_TESTS
         .lock()
@@ -2599,10 +1905,6 @@ fn cargo_parent_context_is_current_on_selected_and_cached_full_refresh() {
     fs::write(&config, b"[build]\ntarget-dir='current'\n").unwrap();
     let mut request = JunkSessionRequest::new(vec![root.clone()]);
     request.include_platform_rules = false;
-    #[cfg(target_os = "macos")]
-    {
-        request.cache_dir = Some(base.join("cache"));
-    }
     let session = JunkSession::start(request).unwrap();
     let events = drain(&session, JunkSessionRevision(1));
     let rows = current(&events);
@@ -2730,10 +2032,6 @@ fn dart_content_is_current_on_selected_refresh_and_never_trash_authority() {
     fs::write(&file, body).unwrap();
     let mut request = JunkSessionRequest::new(vec![root]);
     request.include_platform_rules = false;
-    #[cfg(target_os = "macos")]
-    {
-        request.cache_dir = Some(base.join("cache"));
-    }
     let session = JunkSession::start(request).unwrap();
     let events = drain(&session, JunkSessionRevision(1));
     let rows = current(&events);
@@ -2800,10 +2098,6 @@ fn legacy_svelte_content_changes_are_reobserved_in_selected_and_full_revisions()
     fs::write(&ambient, SVELTEKIT_AMBIENT).unwrap();
     let mut request = JunkSessionRequest::new(vec![root]);
     request.include_platform_rules = false;
-    #[cfg(target_os = "macos")]
-    {
-        request.cache_dir = Some(base.join("cache"));
-    }
     let session = JunkSession::start(request).unwrap();
     let first = current(&drain(&session, JunkSessionRevision(1)));
     assert_eq!(first.len(), 1);
@@ -2862,11 +2156,6 @@ fn incomplete_tool_discovery_keeps_positive_rows_and_partial_terminal_state() {
         current: Rows::new(),
         presentations: PresentationIndex::default(),
         scan_roots: Vec::new(),
-        monitor: None,
-        watch_disabled: false,
-        watch_warning: None,
-        watch_roots: Vec::new(),
-        watch_checked: std::time::Instant::now(),
     };
     worker
         .run_with_discovery(&job, &mut writer, |_| {
@@ -3016,362 +2305,6 @@ fn changed_directory_scopes_find_new_candidates_and_remove_deleted_ones_without_
     );
 }
 
-fn settle_live_watch(session: &JunkSession, mut revision: u64) -> u64 {
-    // Account for asynchronous fixture-creation events by draining every real revision until
-    // delivery is quiet. No production filter discards these events or advances a post-scan cursor.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut completed = true;
-
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "fixture notifications did not settle"
-        );
-        match session.next_event_timeout(Duration::from_secs(1)).unwrap() {
-            None if completed => return revision,
-            Some(event) => {
-                revision = event.revision.get();
-                completed = matches!(event.kind, JunkSessionEventKind::Completed { .. });
-                assert!(
-                    !matches!(event.kind, JunkSessionEventKind::WatchWarning(_)),
-                    "{event:?}"
-                );
-            }
-            None => {}
-        }
-    }
-}
-
-#[test]
-fn native_watch_refreshes_live_changes_and_releases_listeners_on_session_close() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture_root(&fixture).join("observed");
-    fs::create_dir(&root).unwrap();
-    let a = project(&root, "a", b"original");
-    let b = project(&root, "b", b"unrelated");
-    let mut request = JunkSessionRequest::new(vec![root.clone()]);
-    request.watch = true;
-    request.limits.max_events = 1;
-    let session = JunkSession::start(request).unwrap();
-    let first = drain(&session, JunkSessionRevision(1));
-    assert!(
-        !first
-            .iter()
-            .any(|event| matches!(event.kind, JunkSessionEventKind::WatchWarning(_))),
-        "native listener unavailable: {first:?}"
-    );
-    let revision = settle_live_watch(&session, 1);
-    let expected = vec![0; 4097];
-    // Flush assertions need writable handles on Windows (FlushFileBuffers).
-    fs::write(a.join("payload"), &expected).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(a.join("payload"))
-        .unwrap()
-        .sync_all()
-        .unwrap();
-    let oracle_before: u128 = fs::read_dir(&a)
-        .unwrap()
-        .map(|e| u128::from(fs::symlink_metadata(e.unwrap().path()).unwrap().len()))
-        .sum();
-    let mut events = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut racing_write = false;
-    loop {
-        assert!(
-            Instant::now() < deadline,
-            "first watched revision did not finish"
-        );
-        if let Some(event) = session
-            .next_event_timeout(Duration::from_millis(100))
-            .unwrap()
-        {
-            assert_eq!(event.revision.get(), revision + 1);
-            if matches!(&event.kind, JunkSessionEventKind::Candidate { state: JunkSessionCandidateState::Base, row, .. } if row.observed_native_path().as_ref() == Some(&a))
-            {
-                // The aggregate has already been observed but this revision has not committed.
-                // A second write must remain pending, never hidden by a scan-end event drain.
-                fs::write(a.join("payload"), vec![0; 8193]).unwrap();
-                fs::OpenOptions::new()
-                    .write(true)
-                    .open(a.join("payload"))
-                    .unwrap()
-                    .sync_all()
-                    .unwrap();
-                racing_write = true;
-            }
-            let completed = matches!(event.kind, JunkSessionEventKind::Completed { .. });
-            events.push(event);
-            if completed {
-                break;
-            }
-        }
-    }
-    assert!(racing_write);
-    assert!(events.iter().any(|event| matches!(&event.kind, JunkSessionEventKind::Started { scope: JunkSessionScope::Directories(paths) } if paths.as_ref() == [a.clone()])));
-    assert!(!events.iter().any(|event| matches!(&event.kind, JunkSessionEventKind::Progress { path, .. } if path.starts_with(&b) && path != &b)));
-    let rows = current(&events);
-    let row = rows
-        .values()
-        .find(|row| row.observed_native_path().as_ref() == Some(&a))
-        .unwrap();
-    assert_eq!(
-        row.logical_bytes(),
-        &sweepx_platform::known_u128(oracle_before)
-    );
-    assert!(row.complete());
-    assert!(matches!(
-        events.last().unwrap().kind,
-        JunkSessionEventKind::Completed {
-            outcome: JunkSessionOutcome::Complete,
-            replaced: true,
-            ..
-        }
-    ));
-    let second = drain(&session, JunkSessionRevision(revision + 2));
-    let second_rows = current(&second);
-    let second_row = second_rows
-        .values()
-        .find(|row| row.observed_native_path().as_ref() == Some(&a))
-        .unwrap();
-    let oracle: u128 = fs::read_dir(&a)
-        .unwrap()
-        .map(|e| u128::from(fs::symlink_metadata(e.unwrap().path()).unwrap().len()))
-        .sum();
-    assert_eq!(
-        second_row.logical_bytes(),
-        &sweepx_platform::known_u128(oracle)
-    );
-    let old_key = *second_rows
-        .iter()
-        .find(|(_, row)| row.observed_native_path().as_ref() == Some(&a))
-        .unwrap()
-        .0;
-    let revision = settle_live_watch(&session, revision + 2);
-    fs::remove_dir_all(&a).unwrap();
-    // The contents go before their directory. A revision that starts in between still finds the
-    // directory, or loses it halfway and reports itself partial; the row then leaves in a later
-    // one. That one must be complete.
-    let mut revision = revision;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        assert!(Instant::now() < deadline, "the removed row never left");
-        revision += 1;
-        let removed = drain(&session, JunkSessionRevision(revision));
-        if removed.iter().any(
-            |event| matches!(event.kind, JunkSessionEventKind::Removed { key } if key == old_key),
-        ) {
-            assert!(matches!(
-                removed.last().unwrap().kind,
-                JunkSessionEventKind::Completed {
-                    outcome: JunkSessionOutcome::Complete,
-                    replaced: true,
-                    ..
-                }
-            ));
-            break;
-        }
-    }
-    let revision = settle_live_watch(&session, revision);
-    fs::create_dir(&a).unwrap();
-    fs::write(a.join("new"), b"new native payload").unwrap();
-    let added = drain(&session, JunkSessionRevision(revision + 1));
-    assert!(
-        current(&added)
-            .values()
-            .any(|row| row.observed_native_path().as_ref() == Some(&a))
-    );
-    let revision = settle_live_watch(&session, revision + 1);
-    let pause = session.suspend_auto_refresh().unwrap();
-    let moved = root.with_file_name(format!(
-        "{}-moved",
-        root.file_name().unwrap().to_string_lossy()
-    ));
-    fs::rename(&root, &moved).unwrap();
-    fs::create_dir(&root).unwrap();
-    let replacement = project(&root, "replacement", b"replacement root bytes");
-    drop(pause);
-    let replaced = drain(&session, JunkSessionRevision(revision + 1));
-    assert!(matches!(
-        replaced[0].kind,
-        JunkSessionEventKind::Started {
-            scope: JunkSessionScope::All
-        }
-    ));
-    assert!(
-        current(&replaced)
-            .values()
-            .any(|row| row.observed_native_path().as_ref() == Some(&replacement))
-    );
-    fs::remove_dir_all(moved).unwrap();
-    let revision = settle_live_watch(&session, revision + 1);
-    session.cancel();
-    fs::write(replacement.join("payload"), b"paused listener data").unwrap();
-    assert!(
-        session
-            .next_event_timeout(Duration::from_secs(1))
-            .unwrap()
-            .is_none()
-    );
-    let manual = session.refresh_all().unwrap();
-    assert_eq!(manual.get(), revision + 1);
-    let refreshed = drain(&session, manual);
-    assert!(matches!(
-        refreshed[0].kind,
-        JunkSessionEventKind::Started {
-            scope: JunkSessionScope::All
-        }
-    ));
-    session.close();
-    assert!(
-        session
-            .wait_for_worker_exit(Duration::from_secs(5))
-            .unwrap()
-    );
-    assert!(session.try_next_event().is_none());
-}
-
-#[test]
-#[ignore = "opt-in native warm revision benchmark; run with --release and SWEEPX_WATCH_BENCH_OUTPUT"]
-fn benchmark_changed_directory_revision_against_warm_full_revision() {
-    const PROJECTS: usize = 16;
-    const FILES: usize = 512;
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture_root(&fixture);
-    let mut targets = Vec::new();
-    for project_index in 0..PROJECTS {
-        let target = project(&root, &format!("project-{project_index:03}"), b"payload");
-        for file_index in 0..FILES {
-            fs::write(
-                target.join(format!("file-{file_index:04}")),
-                vec![0; file_index % 257 + 1],
-            )
-            .unwrap();
-        }
-        targets.push(target);
-    }
-    let oracle = || {
-        targets
-            .iter()
-            .map(|path| {
-                let bytes: u128 = fs::read_dir(path)
-                    .unwrap()
-                    .map(|e| {
-                        let metadata = fs::symlink_metadata(e.unwrap().path()).unwrap();
-                        assert!(metadata.is_file());
-                        u128::from(metadata.len())
-                    })
-                    .sum();
-                (path.clone(), sweepx_platform::known_u128(bytes))
-            })
-            .collect::<BTreeMap<_, _>>()
-    };
-    let mut worker = controlled_worker(&root);
-    let initial = controlled_revision(&mut worker, 1, None);
-    assert_eq!(current(&initial).len(), PROJECTS);
-    let counts = Arc::new(Mutex::new((0usize, 0usize)));
-    let callback_counts = Arc::clone(&counts);
-    let unrelated = targets[1..].to_vec();
-    worker.presentations.observe_path = Some(Box::new(move |path| {
-        let mut counts = callback_counts.lock().unwrap();
-        counts.0 += 1;
-        if unrelated
-            .iter()
-            .any(|target| path.starts_with(target) && path != target)
-        {
-            counts.1 += 1;
-        }
-    }));
-    let mut revision = 1u64;
-    let mut samples = Vec::new();
-    for round in 0..5 {
-        fs::write(targets[0].join("file-0000"), vec![0; 4096 + round]).unwrap();
-        let expected = oracle();
-        let order = if round % 2 == 0 {
-            [false, true]
-        } else {
-            [true, false]
-        };
-        let mut timings = serde_json::Map::new();
-        timings.insert("round".into(), serde_json::json!(round));
-        timings.insert(
-            "order".into(),
-            serde_json::json!(if order[0] { "local,full" } else { "full,local" }),
-        );
-        for local in order {
-            *counts.lock().unwrap() = (0, 0);
-            revision += 1;
-            let start = Instant::now();
-            let events = controlled_scope_revision(
-                &mut worker,
-                revision,
-                None,
-                local.then(|| vec![targets[0].clone()]),
-            );
-            let milliseconds = start.elapsed().as_secs_f64() * 1000.0;
-            assert!(matches!(
-                events.last().unwrap().kind,
-                JunkSessionEventKind::Completed {
-                    outcome: JunkSessionOutcome::Complete,
-                    replaced: true,
-                    ..
-                }
-            ));
-            let observed: BTreeMap<_, _> = worker
-                .current
-                .values()
-                .map(|row| {
-                    (
-                        row.observed_native_path().unwrap(),
-                        row.logical_bytes().clone(),
-                    )
-                })
-                .collect();
-            assert_eq!(
-                observed, expected,
-                "merged scope must equal independent ordinary metadata"
-            );
-            let (entries, unrelated_entries) = *counts.lock().unwrap();
-            if local {
-                assert_eq!(unrelated_entries, 0);
-            } else {
-                assert_eq!(unrelated_entries, (PROJECTS - 1) * (FILES + 1));
-            }
-            let label = if local { "local" } else { "full" };
-            timings.insert(
-                format!("{label}Milliseconds"),
-                serde_json::json!(milliseconds),
-            );
-            timings.insert(
-                format!("{label}ObservedEntries"),
-                serde_json::json!(entries),
-            );
-            timings.insert(
-                format!("{label}UnrelatedPayloadEntries"),
-                serde_json::json!(unrelated_entries),
-            );
-        }
-        samples.push(timings);
-    }
-    let result = serde_json::json!({
-        "schema": "sweepx.changed-directory-revision.benchmark/v1",
-        "workload": {"projects": PROJECTS, "artifactFiles": PROJECTS * (FILES + 1), "changedDirectories": 1},
-        "phase": "worker revision including rules, traversal, formats, Git, replacement and mailbox consumption",
-        "build": if cfg!(debug_assertions) { "debug" } else { "release" },
-        "cache": "retained session candidates; no persisted SweepX cache; OS cache uncontrolled",
-        "eventDeliveryAndDebounceIncluded": false,
-        "equivalence": "all merged candidate paths and logical bytes equal independent read_dir plus symlink_metadata on every pair",
-        "samples": samples,
-    });
-    if let Some(output) = std::env::var_os("SWEEPX_WATCH_BENCH_OUTPUT") {
-        fs::write(output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
-    }
-    println!("{result}");
-}
-
 #[test]
 fn deep_scope_keeps_project_roots_and_includes_fresh_platform_rules() {
     use crate::junk::platform::{PlatformJunkEvidence, load_platform_junk_rules};
@@ -3385,7 +2318,6 @@ fn deep_scope_keeps_project_roots_and_includes_fresh_platform_rules() {
     fs::write(cache.join("wheels/payload"), b"cached wheel bytes").unwrap();
     let mut worker = controlled_worker(&root);
     worker.request = JunkSessionRequest::deep(vec![root.clone()]);
-    worker.request.cache_dir = Some(base.join("history"));
     let run = |worker: &mut Worker, revision| {
         let rules: Vec<_> = load_platform_junk_rules()
             .unwrap()
@@ -3656,34 +2588,4 @@ fn optional_probe_failure_keeps_known_rows_and_one_complete_terminal() {
         }
     ));
     session.close();
-}
-
-#[test]
-fn manual_incremental_without_history_falls_back_to_full_native_observation() {
-    let _serial = SESSION_TESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture_root(&fixture);
-    let target = project(&root, "app", b"before");
-    let session = JunkSession::start(JunkSessionRequest::new(vec![root.clone()])).unwrap();
-    drain(&session, JunkSessionRevision(1));
-    fs::write(target.join("payload"), b"current native bytes").unwrap();
-    let revision = session.refresh_changed().unwrap();
-    let events = drain(&session, revision);
-    assert!(matches!(
-        events[0].kind,
-        JunkSessionEventKind::Started {
-            scope: JunkSessionScope::All
-        }
-    ));
-    let size = fs::read_dir(&target)
-        .unwrap()
-        .map(|e| fs::symlink_metadata(e.unwrap().path()).unwrap().len() as u128)
-        .sum();
-    assert_eq!(
-        current(&events).values().next().unwrap().logical_bytes(),
-        &sweepx_platform::known_u128(size)
-    );
-    shutdown(&session);
 }

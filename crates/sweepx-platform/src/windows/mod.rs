@@ -1539,58 +1539,7 @@ mod backend {
         Io(io::Error),
     }
 
-    fn open_notification_directory(
-        directory: &WindowsDirectoryHandle,
-    ) -> Result<Admitted<OwnedHandle>, RootOpenError> {
-        // An ID-only open has no namespace context for directory notifications. Reopen the
-        // retained named directory with an empty relative name instead: no display-path lookup,
-        // reparse traversal or new authority. Unlike ReOpenFile (which opens non-directories),
-        // NtCreateFile explicitly preserves the directory type. Omit synchronous I/O flags so
-        // ReadDirectoryChangesW can keep an overlapped request pending on this fresh file object.
-        let handle = WindowsPlatformScanner::nt_open_relative(
-            directory.handle.as_raw_handle() as HANDLE,
-            &[],
-            DirectoryOpenRole::AdmittedRoot.desired_access(),
-            FILE_DIRECTORY_FILE,
-            false,
-        )?;
-        let observed = WindowsPlatformScanner::reject_reparse_or_nondirectory(&handle)?;
-        if observed.file_id.VolumeSerialNumber != directory.identity.volume
-            || observed.file_id.FileId.Identifier != directory.identity.file_id
-        {
-            return Err(RootOpenError::Io(io::Error::other(
-                "notification root identity changed",
-            )));
-        }
-        Ok(handle)
-    }
-
     impl PlatformScanner for WindowsPlatformScanner {
-        fn monitor_directory(
-            &self,
-            directory: &Self::DirectoryHandle,
-            path: &Path,
-            root: bool,
-            monitor: &crate::change_monitor::ChangeMonitor,
-        ) {
-            if !root {
-                return;
-            }
-            // Reopen only the retained directory object, then revalidate its full volume/file
-            // identity before installing an asynchronous listener. No display path is authority;
-            // an unavailable listener preserves ordinary scans and refuses watch freshness.
-            let result = open_notification_directory(directory);
-            match result {
-                Ok(handle) => {
-                    if let Err(error) = monitor.register_windows(handle, path) {
-                        monitor.report_unavailable(error);
-                    }
-                }
-                Err(error) => {
-                    monitor.report_unavailable(format!("notification root unavailable: {error:?}"))
-                }
-            }
-        }
         type DirectoryHandle = WindowsDirectoryHandle;
 
         fn platform_name(&self) -> &'static str {
@@ -3018,49 +2967,6 @@ mod backend {
                 .admit_root(&requested, &CancellationToken::new())
                 .expect("replacement directory is independently admitted");
             assert_ne!(replacement.metadata.identity, expected);
-        }
-
-        #[test]
-        fn notifications_reopen_retained_named_directory_after_path_replacement() {
-            use crate::change_monitor::{ChangeMonitor, ChangeMonitorLimits};
-            use std::time::{Duration, Instant};
-
-            let container = TempDir::new("retained-notifications");
-            let original = container.0.join("root");
-            let renamed = container.0.join("renamed");
-            fs::create_dir_all(original.join("kept")).unwrap();
-            let scanner = scanner();
-            let admission = admitted_directory(&original);
-            fs::rename(&original, &renamed).unwrap();
-            fs::create_dir_all(original.join("replacement")).unwrap();
-
-            let monitor = ChangeMonitor::start(
-                std::slice::from_ref(&original),
-                ChangeMonitorLimits::default(),
-            )
-            .unwrap();
-            scanner.monitor_directory(&admission.directory, &original, true, &monitor);
-            assert!(monitor.is_available(), "native notification startup failed");
-
-            // Independent ordinary writes distinguish the retained object from its replacement.
-            fs::write(original.join("replacement").join("ignored"), b"new").unwrap();
-            fs::write(renamed.join("kept").join("observed"), b"retained").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let changes = loop {
-                if let Some(changes) = monitor.drain_ready() {
-                    break changes;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "native notification was not delivered"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            };
-            assert!(changes.unavailable.is_none(), "{changes:?}");
-            assert!(!changes.full_scan, "{changes:?}");
-            assert_eq!(changes.directories, vec![original.join("kept")]);
-            monitor.wait_for_exit();
-            assert!(!monitor.is_available());
         }
 
         #[test]

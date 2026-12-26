@@ -133,7 +133,6 @@ fn native_system_root_file_content_reopens_data_lineage_with_default_detail_poli
     Scanner::new(
         HostPlatformScanner::new(),
         ScannerOptions {
-            retain_file_index: false,
             retain_directory_index: false,
             ..ScannerOptions::default()
         },
@@ -142,7 +141,6 @@ fn native_system_root_file_content_reopens_data_lineage_with_default_detail_poli
         &[ScanRoot::new("/").unwrap()],
         &cancel,
         &Local,
-        None,
         &[root],
         &mut observer,
     )

@@ -487,84 +487,7 @@ pub struct CombinedJunkClassifier<'a> {
     pub evidence: &'a PlatformJunkEvidence,
 }
 
-impl CombinedJunkClassifier<'_> {
-    /// Binds whole-root candidate reuse to admitted project bytes, effective platform rules and
-    /// this invocation's discovery scope. Unknown layout coverage or missing rule evidence declines
-    /// reuse. Dynamic tool activity and Git interpretation must still be rebuilt separately.
-    ///
-    /// Rule order is significant for classification ties. Discovered roots are sets: hashing sorts
-    /// borrowed references by lossless path, so native enumeration order cannot change validity.
-    /// Serialization streams at most 1 MiB into fixed hash state. Sorting retains at most 1,024
-    /// references per rule; tool paths larger than 64 KiB decline reuse before native conversion.
-    pub fn classification_context_digest(&self) -> Option<[u8; 32]> {
-        if self.evidence.discovery_incomplete()
-            || self.evidence.tool_discovery_failure.is_some()
-            || !self.evidence.query_failures.is_empty()
-        {
-            // Optional tool failures do not invalidate current filesystem classification, but
-            // still cannot certify a complete discovery context for a legacy cache consumer.
-            return None;
-        }
-        let mut hash = super::context::ContextHash::new(&self.project.rule_bytes_digest);
-        for rule in self
-            .platform_rules
-            .iter()
-            .filter(|rule| rule_applies_to_host(rule))
-        {
-            hash.fact(rule)?;
-            match rule.match_kind.as_str() {
-                "verified_tool_root" => {
-                    let facts = self.evidence.for_rule(rule)?;
-                    if facts.cache_candidates.len() > 1024 {
-                        return None;
-                    }
-                    let mut paths = facts.cache_candidates.iter().collect::<Vec<_>>();
-                    paths.sort_unstable();
-                    hash.fact(paths.len())?;
-                    for path in paths {
-                        if path.as_os_str().len() > 64 * 1024 {
-                            return None;
-                        }
-                        // Path serialization must be lossless. Unsupported encodings decline cache
-                        // reuse instead of letting two different native paths share a digest.
-                        hash.fact(sweepx_model::NativeAbsolutePath::from_path(path).ok()?)?;
-                    }
-                    let mut roots = self
-                        .evidence
-                        .layout_roots
-                        .get(&rule.id)
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>();
-                    roots.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                    hash.fact(roots.len())?;
-                    for root in roots {
-                        hash.fact(root.context_fact())?;
-                    }
-                }
-                "verified_browser_cache"
-                | "verified_cache_root"
-                | "verified_known_root"
-                | "verified_tool_layout"
-                | "direct_children"
-                | "named_descendant" => {
-                    let facts = self.evidence.layout_roots.get(&rule.id)?;
-                    if facts.len() > 1024 {
-                        return None;
-                    }
-                    let mut roots = facts.iter().collect::<Vec<_>>();
-                    roots.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-                    hash.fact(roots.len())?;
-                    for root in roots {
-                        hash.fact(root.context_fact())?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Some(hash.finish())
-    }
-}
+impl CombinedJunkClassifier<'_> {}
 
 impl JunkClassifier for CombinedJunkClassifier<'_> {
     fn can_classify_without_parent_markers(&self, entry: &sweepx_model::ScannedEntry) -> bool {
@@ -1880,8 +1803,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_queries_do_not_invalidate_native_scope_or_certify_cache_reuse() {
-        let project = JunkService::built_in().unwrap();
+    fn optional_queries_do_not_invalidate_native_scope() {
         let mut evidence = PlatformJunkEvidence {
             tool_discovery_failure: Some(
                 tool_installations::ToolDiscoveryFailure::ProbeUnavailable,
@@ -1893,12 +1815,6 @@ mod tests {
             "probe_unavailable: unconfigured shim".into(),
         );
         assert!(!evidence.discovery_incomplete());
-        assert!(
-            project
-                .with_platform(&[], &evidence)
-                .classification_context_digest()
-                .is_none()
-        );
         evidence.layout_failure = Some(LayoutDiscoveryFailure::ObservationUnavailable);
         assert!(
             evidence.discovery_incomplete(),
@@ -1964,28 +1880,6 @@ mod tests {
             "macos.user-caches"
         };
         assert!(select_platform_rules(&[foreign.into()]).is_err());
-        let project = JunkService::built_in().unwrap();
-        let npm_rules = select_platform_rules(&["tool.npm-cache".into()]).unwrap();
-        let mut evidence = PlatformJunkEvidence::default();
-        for rule in rules.iter().chain(&npm_rules) {
-            evidence.by_rule.insert(
-                rule.id.clone(),
-                PlatformRuleEvidence {
-                    cache_candidates: Vec::new(),
-                    reported_root: None,
-                },
-            );
-        }
-        let first = project
-            .with_platform(&rules, &evidence)
-            .classification_context_digest()
-            .expect("complete empty discovery");
-        assert_ne!(
-            Some(first),
-            project
-                .with_platform(&npm_rules, &evidence)
-                .classification_context_digest(),
-        );
     }
 
     #[test]
@@ -2006,83 +1900,6 @@ mod tests {
             evidence: PlatformJunkEvidence::default(),
         };
         assert!(default_platform_junk_roots(&setup).is_empty());
-    }
-
-    #[test]
-    fn classification_context_tracks_rules_and_discovery_but_not_activity() {
-        let project = JunkService::built_in().unwrap();
-        let rule = load_platform_junk_rules()
-            .unwrap()
-            .into_iter()
-            .find(|rule| rule.root_kind == "pip_reported_cache")
-            .unwrap();
-        let fixture = tempfile::tempdir().unwrap();
-        let a = fixture.path().join("a");
-        let b = fixture.path().join("b");
-        let mut evidence = PlatformJunkEvidence::default();
-        evidence.by_rule.insert(
-            rule.id.clone(),
-            PlatformRuleEvidence {
-                cache_candidates: vec![a.clone(), b.clone()],
-                reported_root: Some(a.clone()),
-            },
-        );
-        let digest = |rules: &[PlatformJunkRule], evidence: &PlatformJunkEvidence| {
-            project
-                .with_platform(rules, evidence)
-                .classification_context_digest()
-        };
-        let rules = vec![rule];
-        let first = digest(&rules, &evidence).unwrap();
-        assert_ne!(
-            digest(&[], &evidence).unwrap(),
-            first,
-            "enabled rules matter"
-        );
-        let facts = evidence.by_rule.get_mut(&rules[0].id).unwrap();
-        facts.cache_candidates.reverse();
-        facts.reported_root = Some(b);
-        assert_eq!(
-            digest(&rules, &evidence),
-            Some(first),
-            "order and activity are not scope"
-        );
-        evidence
-            .by_rule
-            .get_mut(&rules[0].id)
-            .unwrap()
-            .cache_candidates
-            .pop();
-        assert_ne!(
-            digest(&rules, &evidence),
-            Some(first),
-            "scope changed outside the scan root"
-        );
-        let mut changed = rules.clone();
-        changed[0].risk = "R3".into();
-        assert_ne!(digest(&changed, &evidence), digest(&rules, &evidence));
-        assert_eq!(digest(&rules, &PlatformJunkEvidence::default()), None);
-        evidence.tool_discovery_failure =
-            Some(tool_installations::ToolDiscoveryFailure::ResourceLimit);
-        assert_eq!(
-            digest(&rules, &evidence),
-            None,
-            "truncated tool scope cannot reuse whole-root candidates"
-        );
-        evidence.tool_discovery_failure = None;
-        evidence.layout_failure = Some(LayoutDiscoveryFailure::ObservationUnavailable);
-        assert_eq!(digest(&rules, &evidence), None);
-        let edited = format!("{}\n", super::super::PROJECT_RULES_JSON);
-        let edited = JunkService::from_rule_bytes(edited.as_bytes()).unwrap();
-        assert_ne!(
-            project
-                .with_platform(&[], &PlatformJunkEvidence::default())
-                .classification_context_digest(),
-            edited
-                .with_platform(&[], &PlatformJunkEvidence::default())
-                .classification_context_digest(),
-            "actual loaded bytes are bound even when the parsed predicates are identical"
-        );
     }
 
     #[test]
@@ -2148,7 +1965,6 @@ mod tests {
                 &[sweepx_platform::ScanRoot::new(path).unwrap()],
                 &CancellationToken::new(),
                 &service.with_platform(&rules, &evidence),
-                None,
             )
             .unwrap();
             scanned
@@ -2198,7 +2014,6 @@ mod tests {
             crate::scan_junk(
                 &crate::ScanRequest { roots: vec![root] },
                 &project.with_platform(&rules, snapshot),
-                None,
             )
             .unwrap()
         };
@@ -2224,16 +2039,6 @@ mod tests {
             presentation_only.display_path = "/unrelated/display/string".into();
             assert!(evidence.matches_layout_root(&rules[0], &presentation_only));
         }
-        let old_entry = own_root.scan.summary.roots[0].clone();
-        let candidate = project
-            .interpret(
-                "platform:macos.homebrew-cache",
-                &old_entry,
-                &BTreeMap::new(),
-                &rules,
-                &evidence,
-            )
-            .unwrap();
         std::fs::rename(&cache, base.join("retained-old-cache")).unwrap();
         std::fs::create_dir_all(cache.join("downloads")).unwrap();
         use std::os::unix::fs::MetadataExt;
@@ -2252,25 +2057,7 @@ mod tests {
             CancellationToken::new(),
             |_| Some(base.clone()),
         );
-        assert_ne!(
-            project
-                .with_platform(&rules, &evidence)
-                .classification_context_digest(),
-            project
-                .with_platform(&rules, &current)
-                .classification_context_digest(),
-            "a same-path replacement changes the native discovery context"
-        );
         assert_eq!(scan(cache, &current).decisions.len(), 1);
-        assert!(
-            super::super::candidate::refresh_candidate_interpretation(
-                candidate,
-                project.project_rules(),
-                &rules,
-                &current
-            )
-            .is_none()
-        );
     }
 
     #[cfg(target_os = "macos")]
@@ -2363,7 +2150,6 @@ mod tests {
                 roots: vec![project_root, cache.clone()],
             },
             &project.with_platform(&rules, &evidence),
-            None,
         )
         .unwrap();
         let aggregates = scan
@@ -2658,13 +2444,6 @@ mod tests {
         );
         let setup = PlatformJunkSetup { rules, evidence };
         assert_eq!(default_platform_junk_roots(&setup), vec![cache]);
-        assert!(
-            JunkService::built_in()
-                .unwrap()
-                .with_platform(&setup.rules, &setup.evidence)
-                .classification_context_digest()
-                .is_none()
-        );
     }
 
     #[test]
@@ -2737,7 +2516,6 @@ mod tests {
                     roots: vec![cache.clone()],
                 },
                 &project.with_platform(&rules, evidence),
-                None,
             )
             .unwrap()
         };
@@ -2775,14 +2553,6 @@ mod tests {
             "interpretation never reopens the old displayed path"
         );
         let current = discover();
-        assert_ne!(
-            project
-                .with_platform(&rules, &evidence)
-                .classification_context_digest(),
-            project
-                .with_platform(&rules, &current)
-                .classification_context_digest()
-        );
         assert_eq!(scan(&current).decisions.len(), 1);
     }
 
@@ -2981,7 +2751,6 @@ mod tests {
                 roots: vec![cache.clone()],
             },
             &project.with_platform(&rules, &evidence),
-            None,
         )
         .unwrap();
         let aggregates = scan
@@ -2991,7 +2760,7 @@ mod tests {
             .iter()
             .map(|aggregate| (aggregate.directory_identity.as_str(), aggregate))
             .collect();
-        let mut candidate = project
+        let candidate = project
             .interpret(
                 "platform:macos.browser-state-diagnostics",
                 &scan.scan.summary.roots[0],
@@ -3008,18 +2777,6 @@ mod tests {
             candidate
                 .blockers
                 .contains(&"user_data_requires_explicit_selection".into())
-        );
-        candidate.execution_policy = super::super::candidate::JunkExecutionPolicy::NotChecked;
-        let restored = super::super::candidate::refresh_candidate_interpretation(
-            candidate,
-            &[],
-            &rules,
-            &evidence,
-        )
-        .unwrap();
-        assert_eq!(
-            restored.project_execution_blocker(),
-            Some("user_data_requires_explicit_selection")
         );
         assert_eq!(
             std::fs::read(cache.join("offline-draft")).unwrap(),

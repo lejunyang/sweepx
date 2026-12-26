@@ -54,7 +54,6 @@ fn classified_live_lengths_keep_markers_git_lineage_and_totals_without_file_inde
             &[ScanRoot::new(root.clone()).unwrap()],
             &CancellationToken::new(),
             &classifier,
-            None,
         )
         .unwrap();
     let (fast_platform, _, _) = fixture(true);
@@ -63,7 +62,6 @@ fn classified_live_lengths_keep_markers_git_lineage_and_totals_without_file_inde
     let fast = Scanner::new(
         fast_platform,
         ScannerOptions {
-            retain_file_index: false,
             ..fixture_scanner_options()
         },
     )
@@ -71,7 +69,6 @@ fn classified_live_lengths_keep_markers_git_lineage_and_totals_without_file_inde
         &[ScanRoot::new(root.clone()).unwrap()],
         &CancellationToken::new(),
         &classifier,
-        None,
     )
     .unwrap();
     assert_eq!(cold_calls.load(Ordering::SeqCst), 6);
@@ -88,10 +85,6 @@ fn classified_live_lengths_keep_markers_git_lineage_and_totals_without_file_inde
     assert_eq!(fast.decisions, cold.decisions);
     assert_eq!(fast.directory_markers, cold.directory_markers);
     assert_eq!(fast.coverages, cold.coverages);
-    assert_eq!(fast.covered_paths, cold.covered_paths);
-    assert_eq!(fast.observed_roots, cold.observed_roots);
-    assert!(fast.dir_listings.is_empty());
-    assert!(!cold.dir_listings.is_empty());
     let cold_aggregate = aggregate_for_path(&cold.summary, &target);
     let fast_aggregate = aggregate_for_path(&fast.summary, &target);
     assert_eq!(fast_aggregate.apparent_logical_bytes, known_u128(17));
@@ -151,7 +144,6 @@ fn ordinary_scans_and_full_file_observers_bypass_live_length_hook() {
                 negative: false,
                 local: true,
             },
-            None,
             &mut files,
         )
         .unwrap();
@@ -184,7 +176,6 @@ fn malformed_live_length_proposals_fall_back_to_bound_inspection() {
                 negative: false,
                 local: true,
             },
-            None,
         )
         .unwrap();
     assert_eq!(
@@ -204,17 +195,7 @@ fn malformed_live_length_proposals_fall_back_to_bound_inspection() {
 }
 
 #[test]
-fn current_file_observer_bypasses_length_only_reuse_and_sees_unretained_files() {
-    struct RefusedPlan;
-    impl SubtreeReuse for RefusedPlan {
-        fn plan_entries(
-            &self,
-            _dir: &Path,
-            _children: &[sweepx_platform::DirectoryEntryRecord],
-        ) -> Option<Vec<PlannedEntry>> {
-            panic!("file observer requires native observations, not a logical-length-only plan")
-        }
-    }
+fn a_file_observer_sees_files_that_are_not_retained() {
     #[derive(Default)]
     struct Files {
         entries: Vec<ScannedEntry>,
@@ -246,7 +227,6 @@ fn current_file_observer_bypasses_length_only_reuse_and_sees_unretained_files() 
                 negative: false,
                 local: true,
             },
-            Some(&RefusedPlan),
             &mut files,
         )
         .unwrap();
@@ -339,7 +319,7 @@ fn completed_branch_arrives_before_other_payloads_and_survives_cancellation() {
             ..fixture_scanner_options()
         },
     )
-    .scan_classified_with_observer(&roots, &cancel, &LocalBranches, None, &mut log)
+    .scan_classified_with_observer(&roots, &cancel, &LocalBranches, &mut log)
     .unwrap();
     assert!(cancel.is_cancelled());
     // Root-end fallback still reports admitted but unvisited candidates as incomplete after
@@ -375,23 +355,15 @@ fn local_final_results_match_root_end_classification_without_duplicate_callbacks
     let scanner = Scanner::new(NestedFanOutPlatform::new(8), fixture_scanner_options());
     let roots = [ScanRoot::new(scanner.platform.root.clone()).unwrap()];
     let ordinary = scanner
-        .scan_classified(&roots, &CancellationToken::new(), &ObservedBranches, None)
+        .scan_classified(&roots, &CancellationToken::new(), &ObservedBranches)
         .unwrap();
     let mut log = EarlyLog::default();
     let live = scanner
-        .scan_classified_with_observer(
-            &roots,
-            &CancellationToken::new(),
-            &LocalBranches,
-            None,
-            &mut log,
-        )
+        .scan_classified_with_observer(&roots, &CancellationToken::new(), &LocalBranches, &mut log)
         .unwrap();
     assert_eq!(live.decisions, ordinary.decisions);
     assert_eq!(live.coverages, ordinary.coverages);
     assert_eq!(live.directory_markers, ordinary.directory_markers);
-    assert_eq!(live.covered_paths, ordinary.covered_paths);
-    assert_eq!(live.dir_listings, ordinary.dir_listings);
     assert_eq!(live.summary.progress, ordinary.summary.progress);
     assert_eq!(live.summary.boundaries, ordinary.summary.boundaries);
     let by_id = |scan: &ClassifiedScan| {
@@ -515,7 +487,6 @@ fn late_parent_marker_prevents_premature_negative_decisions_and_preserves_positi
                 negative,
                 local: true,
             },
-            None,
             &mut log,
         )
         .unwrap();
@@ -557,7 +528,6 @@ fn true_parent_marker_absence_is_decided_only_after_parent_enumeration() {
             negative: true,
             local: true,
         },
-        None,
         &mut log,
     )
     .unwrap();
@@ -594,7 +564,6 @@ fn custom_evaluator_defaults_to_full_root_markers() {
             negative: false,
             local: false,
         },
-        None,
         &mut log,
     )
     .unwrap();
@@ -630,7 +599,6 @@ fn exhausted_marker_budget_never_grants_local_absence_classification() {
             negative: true,
             local: true,
         },
-        None,
         &mut log,
     )
     .unwrap();
@@ -668,7 +636,6 @@ fn scoped_walk_preserves_parent_markers_and_native_lineage_without_inspecting_si
             &[ScanRoot::new(root.clone()).unwrap()],
             &CancellationToken::new(),
             &classifier,
-            None,
             std::slice::from_ref(&target),
             &mut log,
         )
@@ -745,7 +712,6 @@ fn scoped_marker_directories_are_observed_shallowly_for_git_lineage() {
             negative: false,
             local: true,
         },
-        None,
         &[target],
         &mut log,
     )
@@ -786,7 +752,6 @@ fn scoped_negative_predicate_refuses_truncated_parent_markers() {
             negative: true,
             local: true,
         },
-        None,
         &[target],
         &mut log,
     )
@@ -812,7 +777,6 @@ fn unvisited_scoped_path_never_reports_complete_coverage() {
                 negative: false,
                 local: true,
             },
-            None,
             &[root.join("missing")],
             &mut EarlyLog::default(),
         )
@@ -835,7 +799,6 @@ fn scoped_walk_rejects_global_evaluators_and_outside_paths_before_observation() 
                     negative: false,
                     local: false
                 },
-                None,
                 &[target],
                 &mut EarlyLog::default()
             )
@@ -850,7 +813,6 @@ fn scoped_walk_rejects_global_evaluators_and_outside_paths_before_observation() 
                     negative: false,
                     local: true
                 },
-                None,
                 &[test_path("outside")],
                 &mut EarlyLog::default()
             )
@@ -879,7 +841,6 @@ fn scoped_omission_cannot_hide_malformed_backend_paths() {
                     negative: false,
                     local: true
                 },
-                None,
                 &[target],
                 &mut EarlyLog::default()
             )
@@ -949,7 +910,6 @@ fn compact_local_scan_releases_unrelated_directory_evidence_under_a_small_budget
             ScannerOptions {
                 max_workers: 1,
                 retain_directory_index,
-                retain_file_index: false,
                 resource_limits: ScanResourceLimits {
                     max_directory_batch_entries: 4,
                     max_classified_metadata_bytes: 2 * 1024 * 1024,
@@ -963,7 +923,6 @@ fn compact_local_scan_releases_unrelated_directory_evidence_under_a_small_budget
             &[ScanRoot::new(root.clone()).unwrap()],
             &CancellationToken::new(),
             &OneBranch,
-            None,
         )
         .map(|scan| (scan, root.clone()))
         .unwrap()
