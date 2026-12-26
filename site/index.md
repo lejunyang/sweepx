@@ -38,7 +38,7 @@ features:
 `junk --details ROOT` 可查看嵌套规则：Rust 增量缓存、依赖与测试产物、构建脚本输出、编译指纹、示例程序及常规 `--target` 构建分组；Python `.venv`/`venv` 和 Vite `.vite/deps` 另外核验当前、有界的格式签名。Rust 子项要求普通 `.cargo-lock`、原生 debug/release 父目录和常规 target 祖先链；目标分组还需编译器信息与 cache-tag 文件。不解析自定义 profile/build 路径。这些规则均只报告，恢复所需输入、夹杂的个人文件和进程活动仍未验证。TUI 显示中文/英文类别，并保留只读目录细分。JSON 增加 `entryId`、`parentCandidateEntryId`、`detailsIncluded`、`topLevelCandidateCount`、`sizeSummaryScope`；ID 只用于本次扫描的分组，不授权操作。子项字节已包含在上层目录中，汇总只计不重叠的上层候选；文件大小与占用空间都不证明实际可释放空间。`--details` 与清理选项冲突。
 
 
-`junk --tui` 可按 `Enter` 查看当前目录候选的只读细分，继续进入子目录及文件，分别查看大小与占用空间。`Space` 记录最多 32 个待核验路径，`p` 查看完整路径，`q` 返回候选；退出后打印最近一次细分清单。清单不授权删除，大小不建立垃圾分类，细分内 `d/Delete` 不执行回收。历史行先刷新；查看期间监听继续积累变更，自动刷新在返回后恢复。详情复用后台身份绑定扫描与原有边界、取消及额度。参见 [CLI/TUI 架构](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cli-tui-and-plugins.md)。
+`junk --tui` 可按 `Enter` 查看当前目录候选的只读细分，继续进入子目录及文件，分别查看大小与占用空间。`Space` 记录最多 32 个待核验路径，`p` 查看完整路径，`q` 返回候选；退出后打印最近一次细分清单。清单不授权删除，大小不建立垃圾分类，细分内 `d/Delete` 不执行回收。详情复用后台身份绑定扫描与原有边界、取消及额度。参见 [CLI/TUI 架构](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cli-tui-and-plugins.md)。
 
 | 能力 | 当前状态 |
 |---|---|
@@ -54,11 +54,7 @@ CLI 与 TUI 自动检测 `zh-CN` / `en-US`，也接受显式 `--locale` 覆盖�
 
 `junk --system` 的工具缓存根、浏览器/已知缓存位置发现与分类共享本次有界布局快照，版本展开和分片检查也计入共享预算，分类不再逐候选枚举或解析路径。权限、观察或资源不足时，`layoutDiscovery.complete` 为 false 并给出 `incompleteReason`，报告 partial、退出码 4；已确认的结果仍可显示，空列表不能证明没有垃圾。原生期限是调用间的合作检查，不能中断阻塞的操作系统访问。非交互清理/Trash 请求在发现前拒绝。
 
-整根候选缓存绑定当前启用规则及发现范围，变化时重新分类；文件长度缓存独立校验，避免旧的空候选结果挡住新启用规则应发现的内容。
-
-macOS 多根垃圾扫描的缓存发布共用一次归属分组，普通报告和垃圾 TUI 都已接入。辅助预算不足会提示并省略相应缓存更新，当前观察结果仍保留；缺少缓存事实的范围下次重新观察。嵌套根保持独立，历史预览不授权回收。
-
-垃圾候选缓存命中后也重建当前 Git 解释；根外 ignore 配置、index 或仓库边界变化不沿用旧置信度。Git 查询只增强已有项目规则候选，不单独发现垃圾或授权删除。
+Git 查询只增强已有项目规则候选，不单独发现垃圾或授权删除。
 
 ## 按你的问题阅读
 

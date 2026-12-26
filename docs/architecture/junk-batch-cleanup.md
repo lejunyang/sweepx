@@ -171,8 +171,6 @@ Reference: [FILE_DISPOSITION_INFORMATION_EX](https://learn.microsoft.com/en-us/w
 ## Scan reuse limits
 
 Search, selection and post-cleanup row reconciliation do not start scans. `r` targets selected
-locations; `f` uses usable change observations from the current session, with a fresh-scan fallback
-when coverage/history is unavailable. `R` requests a complete scan. Windows cross-run candidate
-history is a preview, not validated filesystem coverage, and does not skip current traversal.
+locations and `R` requests a complete scan. Earlier junk results are not stored between runs.
 The read-only browser reuses session-local directory sizes while preserving explicit refresh.
 This workflow adds no persistent filesystem cache, NTFS history validity claim or disk spilling.

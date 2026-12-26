@@ -14,6 +14,8 @@ Ordinary details explain purpose and next action. Machine fields remain availabl
 
 ## Incremental scope and coverage
 
+> 2026-12-26: the change notifications, `f` and the stored junk results described here were removed; every scan walks the directories again.
+
 The interactive browser retains bounded native change notifications but does not launch automatic refreshes. `f` explicitly consumes delivered changes and reobserves affected subtrees; missing/empty/gapped history, unavailable watchers or changed roots fall back to a complete scan. Events racing with a scan are retained for the next request. Scope expansion records a gap before further reuse. Physical System/Data aliases preserve the existing full-root fallback.
 
 This is session-local incremental refresh, not persistent whole-subtree replay. An empty FSEvents history cannot prove that recent writes reached the journal. On restart, disk history remains historical first paint and current native enumeration is required. Untouched local-refresh rows retain their previous observation; native execution revalidation is never skipped. Candidate classification and environmental facts are not persisted as current.
