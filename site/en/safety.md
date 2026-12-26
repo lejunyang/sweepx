@@ -4,10 +4,10 @@ title: Safety model
 
 # Safety model
 
-SweepX safety starts with explicit capability and type boundaries. Scanning remains read-only and the simulated execution surface remains sealed. Real mutation is limited to single-item Trash, Linux stale-temporary quarantine, and a Linux bounded file/directory Permanent preview. Future safety goals must not be written as guarantees that exist today.
+SweepX safety starts with explicit capability and type boundaries. Scanning is read-only and the simulated execution surface remains sealed. Files are changed only by cleaning on the screens, `junk --trash`, `rm`, and the quarantine of stale temporary objects on Linux. Future safety goals must not be written as guarantees that exist today.
 
 > [!CAUTION]
-> The Linux file/directory Permanent preview accepts only resolved absolute paths, regular files, and real directories. It requires an ordinary user, full-digest foreground-terminal challenge, a bounded closed manifest, per-action durable intent/outcome, and final parent/object/marker revalidation. Link, special-file, mount-crossing, over-limit, and cross-platform Permanent remain disabled. Trash failure never invokes Permanent, and Permanent is not secure erase.
+> `rm --permanent` deletes named files and folders for good on all three systems: it checks every path and lists the sizes, an ordinary user types `DELETE` in a terminal, and exactly the same object is then removed from the inside out without following links or crossing volumes. No option skips the question. A Trash failure never turns into permanent deletion, and permanent deletion is not secure erasure.
 
 ## Implemented read-only boundaries
 
@@ -53,13 +53,13 @@ P4a.2 adds a typed, validated capability-qualification record contract, not a mu
 |---|---|---|---|
 | `trash.local.file` | degraded on current host | degraded on current host | degraded on current host |
 | `trash.local.directory` | degraded on current host | degraded on current host | degraded on current host |
-| `permanent.local.file` | degraded preview | disabled | disabled |
-| `permanent.local.directory` | degraded preview | disabled | disabled |
+| `permanent.local.file` | degraded preview | degraded preview | degraded preview |
+| `permanent.local.directory` | degraded preview | degraded preview | degraded preview |
 | `permanent.local.link` | disabled | disabled | disabled |
 
 Validation rejects `fixture_conformance_only`, `fake`, `stale`, `incomplete`, `placeholder`, or `mismatched` evidence as mutation qualification. A single cell could qualify later only when the evidence class is `real_os_qualification`, validity is `current`, and the complete tuple exactly matches Core/version, policy and adapter digests, OS build, architecture, filesystem/version, volume, provider/backend, ordinary-user profile, and capability.
 
-This remains a fail-closed registry substrate, not a live registry service. Trash and Linux bounded file/directory Permanent are `degraded` previews, not qualified mutation records. There is no general approval UI today.
+This remains a fail-closed registry substrate, not a live registry service. Trash and file/directory Permanent are `degraded` previews, not qualified mutation records. There is no general approval UI today.
 
 ## Non-negotiable gates for future mutation
 
@@ -76,4 +76,4 @@ The following are future release gates, not present capability claims:
 
 ## Permanent boundary
 
-The current implementation covers only a locally confirmed, bounded Linux regular-file/real-directory tree. General Permanent plans, broker approval, `execute --dangerously-delete`, links, over-limit trees, and other platforms remain model and roadmap work. Directories use a closed manifest and nonrecursive postorder actions; newly appeared entries remain and stop or partially complete the operation. Any extension must bind an exact plan, cannot add targets or bypass protection, and cannot become a Trash fallback. Permanent is not secure erase.
+`rm --permanent` deletes named files and folders for good on all three systems: it checks every path and lists the sizes, an ordinary user types `DELETE` in a terminal, and exactly the same object is then removed from the inside out without following links or crossing volumes. No option skips the question. A Trash failure never turns into permanent deletion, and permanent deletion is not secure erasure. For direct deletion on the screens see the [CLI page](cli.md#rm). General Permanent plans, broker approval and `execute --dangerously-delete` remain model and roadmap work.

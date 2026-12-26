@@ -4,42 +4,81 @@ title: Introduction
 
 # Introduction
 
-SweepX is a safety-first Rust disk-analysis project. The current repository has a runnable development-grade scanner/TUI, an explicitly confirmed live-revalidated operating-system Trash preview, a recoverable Linux stale temporary-object quarantine preview, and a Linux bounded file/directory Permanent preview.
+SweepX shows what fills a disk and cleans up junk, large files and duplicates. It runs in a terminal on Windows, macOS and Linux, in Chinese and English.
 
 > [!WARNING]
-> Linux `sweepx delete "$(realpath -- PATH)"` can now permanently remove one regular file or bounded real directory tree, but an ordinary user must type the full plan digest at a foreground terminal. Directories use a closed manifest of at most 256 actions, with durable intent and revalidation before every `unlinkat`/`rmdir`. Links, special files, mount crossings, over-limit trees, cross-platform Permanent, and general plan execution remain absent; Trash failure never falls through to this path, and it is not secure erase.
+> This is a development version that has not been used on enough computers yet. Cleaning only moves things to the system Trash by default; read the confirmation before you go ahead.
 
-## Current status
+## Install
 
-- The Linux scanner performs a synchronous, read-only scan under user-selected absolute roots and reports `degraded`.
-- The macOS scanner now exposes a handle-bound synchronous, read-only live scan and still reports only `degraded`, not release qualification.
-- The Windows scanner now provides a handle-relative synchronous read-only live scan through `scan` / `scan --tui`. It remains development-grade/degraded, not release-qualified.
-- `sweepx scan --tui` opens its file-manager-style browser immediately after root admission. Direct children arrive first, then a single-flight background pass fills in recursive directory sizes within a 30-second deadline without retaining descendants as rows. `d`/`Delete` selects one item for Trash; confirmation happens after leaving the full-screen view, followed by live scan-identity revalidation.
-- Linux `sweepx delete` is a `degraded` bounded file/directory Permanent preview. It accepts only a resolved absolute path, refuses elevated processes, links/special files/mount crossings, protected paths, and `.sweepx-protect` ancestors or descendants, and requires a closed manifest, full-digest challenge, and per-action durable audit.
-- P3 implements immutable plans, simulation-only authorization, Unix audit/recovery, and a sealed deterministic simulated executor as library APIs. Even with degraded Linux completed-stream replay, the overall journal path is neither live, runtime-qualified, nor cross-platform, and there is still no trusted HumanApproval broker.
+The release page only has v0.0.1 from September, which does not have the screens described below, so install from source for now. You need [Rust](https://rustup.rs), which fetches 1.98.0 by itself, and on Windows also the C++ build tools of Visual Studio.
 
-Those are code- and test-backed development capabilities. The v0.0.1 development release and five platform archives are published, but SweepX still has no stable-product, production-support, or three-platform scan qualification claim.
+```bash
+git clone https://github.com/lejunyang/sweepx.git
+cd sweepx
+cargo install --locked --path crates/sweepx-cli
+```
 
-## Product position
+<details>
+<summary>Install v0.0.1</summary>
 
-SweepX sits between a general disk analyzer and an application-specific Cleaner:
+The scripts download the program for your system and verify its checksum.
 
-- The Scanner answers where visible space is while preserving permission errors, links, mount boundaries, and size uncertainty.
-- The Analyzer separates facts, inferences, heuristics, and unknowns instead of treating a directory name or age as proof of safe deletion.
-- A Cleaner carries domain knowledge in a versioned manifest and declarative rules. The current surface reports metadata and runs no script.
-- CLI, TUI, and future Agent workflows share one Core contract; no surface receives extra mutation authority.
+```bash
+curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/lejunyang/sweepx/main/install.sh | sh
+```
 
-## Why “development-grade” matters
+```powershell
+irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
+```
 
-`degraded`, `qualified`, `report_only`, `unsupported`, and `disabled` describe capability cells, not marketing tiers. For example:
+</details>
 
-- Linux scan exists but has not met every roadmap benchmark, fault-injection, and cross-platform release gate.
-- Explain and TUI work within their contract tests, but imported JSON cannot become live execution evidence.
-- Tests around a P3 fake executor prove nothing about a real filesystem adapter.
+## Use
 
-## Suggested reading order
+```bash
+sweepx                     # the whole system disk
+sweepx ~/Projects          # only one or more folders
+sweepx --large ~/Movies    # open the large files page first
+sweepx --duplicates        # open the duplicates page first
+```
 
-1. [CLI and read-only scanning](/en/cli) for the commands that exist today.
-2. [Safety model](/en/safety) for imported/report-only and mutation boundaries.
+There are four pages; switch with the number keys:
+
+| Key | Page | What it does |
+|---|---|---|
+| `1` | Browse | Shows the size of every folder, level by level, and cleans the selected item |
+| `2` | Junk | Finds caches of browsers, applications and developer tools, temporary files, and build output of projects |
+| `3` | Large files | Filters by size, type and time since the last change, and searches names |
+| `4` | Duplicates | Compares contents in the folders you choose and keeps at least one of each group |
+
+Everyday keys:
+
+| Key | Action |
+|---|---|
+| `↑` `↓` `Enter` `Esc` | Move, open, go back |
+| `Space` / `a` | Select one / all (junk, large files, duplicates) |
+| `d` | Clean: lists the contents, then asks |
+| `C` | Clean what is selected on the last three pages together |
+| `E` | Delete for good what was just moved to the Trash, to free the space at once |
+| `/` | Search names (junk, large files, duplicates) |
+| `r` | Scan again |
+| `q` | Quit |
+
+On NTFS volumes and macOS the folder sizes are kept, and opening again only recounts folders that changed. It needs no administrator rights and leaves nothing running in the background.
+
+## What cleaning touches
+
+- **The Trash by default**: when a move fails it stops and says why. It never deletes instead.
+- **Deleting for good asks separately**: caches that rebuild themselves can be deleted with `p` in the confirmation. On Windows so can other folders, after you also type `DELETE`.
+- **Never touched**: system folders, the home folder, the Trash and SweepX's own records.
+- **Project folders**: one that holds files tracked by Git, or another repository, cannot be cleaned as junk.
+- **Checked again right before**: a file or folder that was replaced after the scan is left alone until you scan again.
+- **Folders you want to keep**: an empty file named `.sweepx-protect` inside keeps a folder from being deleted for good. It can still be moved to the Trash.
+
+## Read on
+
+1. [CLI and TUI](/en/cli): all commands, keys and output formats.
+2. [Safety model](/en/safety): what is checked, and which limits remain.
 3. [Agent boundaries](/en/agents): what scripts and agents may and may not do for you.
-4. [Architecture](/en/architecture) and [Roadmap](/en/roadmap) for crate layers and the next gates.
+4. [Architecture](/en/architecture) and [Roadmap](/en/roadmap): how the crates are layered and what may come later.

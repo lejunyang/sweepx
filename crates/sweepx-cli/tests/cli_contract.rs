@@ -72,7 +72,7 @@ fn top_level_help_lists_everyday_commands_and_hidden_ones_still_run() {
         String::from_utf8(output.stdout).unwrap()
     };
     for text in [help(&["--help"]), help(&["--locale", "zh-CN", "--help"])] {
-        for command in ["scan", "junk", "trash"] {
+        for command in ["scan", "junk", "rm"] {
             assert!(text.contains(&format!("\n  {command} ")), "{command}");
         }
         for command in [
@@ -105,6 +105,8 @@ fn removed_commands_say_what_replaced_them() {
     // As older scripts call them: with their own options, subcommands and general options.
     for (arguments, replacement) in [
         (&["status", "--operation-id", "op"][..], "keeps no record"),
+        (&["--format", "json", "trash", "/tmp/a"], "sweepx rm"),
+        (&["delete", "/tmp/a"], "sweepx rm --permanent"),
         (&["cancel", "--operation-id", "op"], "Ctrl+C"),
         (&["explain", "--scan-json", "/a.json"], "sweepx junk"),
         (&["--format", "json", "cleaner", "list"], "sweepx junk"),
@@ -1014,7 +1016,7 @@ fn locale_override_beats_environment_for_human_output() {
 }
 
 #[test]
-fn trash_moves_ordinary_paths_without_confirmation_in_machine_invocations() {
+fn rm_moves_ordinary_paths_without_confirmation_in_machine_invocations() {
     let fixture = TempDir::new().unwrap();
     let path = fixture.path().join("keep.txt");
     fs::write(&path, b"keep").unwrap();
@@ -1024,18 +1026,18 @@ fn trash_moves_ordinary_paths_without_confirmation_in_machine_invocations() {
     // a confirmation prompt, and permanent deletion is still never a fallback.
     let mut cmd = cli_command();
     cmd.timeout(std::time::Duration::from_secs(15));
-    cmd.arg("--format").arg("json").arg("trash").arg(&path);
+    cmd.args(["--format", "json", "rm"]).arg(&path);
     let output = cmd.assert().code(0).get_output().clone();
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["status"], "ok");
-    assert_eq!(json["recoverable"], true);
-    assert_eq!(json["permanentFallback"], false);
+    assert_eq!(json["permanent"], false);
+    assert_eq!(json["items"][0]["status"], "trashed");
     assert!(!path.exists());
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn trash_refuses_non_utf8_paths_without_selecting_percent_encoded_siblings() {
+fn rm_refuses_non_utf8_paths_without_selecting_percent_encoded_siblings() {
     use std::os::unix::ffi::OsStrExt;
 
     let fixture = TempDir::new().unwrap();
@@ -1048,59 +1050,62 @@ fn trash_refuses_non_utf8_paths_without_selecting_percent_encoded_siblings() {
 
     let mut cmd = cli_command();
     cmd.timeout(std::time::Duration::from_secs(5));
-    cmd.args(["--format", "json", "trash"]).arg(&path);
+    cmd.args(["--format", "json", "rm"]).arg(&path);
     let output = cmd.assert().code(8).get_output().clone();
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(json["status"], "failed");
-    assert_eq!(json["permanentFallback"], false);
-    assert!(json["error"].as_str().unwrap().contains("lossless UTF-8"));
+    assert_eq!(json["status"], "refused");
+    assert!(
+        json["items"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("lossless UTF-8")
+    );
     assert_eq!(fs::read(&encoded).unwrap(), b"different object");
 }
 
 #[test]
-fn trash_rejects_relative_paths_without_changing_them() {
-    let mut cmd = cli_command();
-    cmd.arg("trash").arg("relative.txt");
-    cmd.assert().code(8);
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn permanent_delete_requires_a_foreground_terminal_before_creating_state() {
+fn rm_takes_relative_paths_and_changes_nothing_when_one_is_refused() {
     let fixture = TempDir::new().unwrap();
-    let path = fixture.path().join("keep.txt");
-    let state = fixture.path().join("state");
-    fs::write(&path, b"keep").unwrap();
-
-    let mut cmd = cli_command();
-    cmd.arg("--state-dir").arg(&state).arg("delete").arg(&path);
-    cmd.assert().code(8);
-
-    assert!(path.exists());
-    assert!(!state.exists());
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn noninteractive_permanent_delete_leaves_directory_and_link_inputs_unchanged() {
-    let fixture = TempDir::new().unwrap();
-    let root = fixture.path().canonicalize().unwrap();
-    let state = root.join("state");
-    let directory = root.join("directory");
-    fs::create_dir(&directory).unwrap();
-    let target = root.join("target");
-    fs::write(&target, b"keep").unwrap();
-    let link = root.join("link");
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-
-    for path in [&directory, &link] {
-        let mut cmd = cli_command();
-        cmd.arg("--state-dir").arg(&state).arg("delete").arg(path);
-        cmd.assert().code(8);
-        assert!(path.exists());
+    for name in ["first", "second"] {
+        fs::write(fixture.path().join(name), b"payload").unwrap();
     }
-    assert!(target.exists());
-    assert!(!state.exists());
+    let rm = |arguments: &[&str]| {
+        cli_command()
+            .timeout(std::time::Duration::from_secs(15))
+            .current_dir(fixture.path())
+            .args(["--locale", "en-US", "rm"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let refused = rm(&["first", "missing", "second"]);
+    assert_eq!(refused.status.code(), Some(8));
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(message.contains("Nothing was changed"), "{message}");
+    assert!(message.contains("missing") && message.contains("no such file"));
+    assert!(fixture.path().join("first").exists() && fixture.path().join("second").exists());
+
+    let moved = rm(&["first", "./second", "first"]);
+    assert!(moved.status.success(), "{moved:?}");
+    assert!(String::from_utf8(moved.stdout).unwrap().contains("2 items"));
+    assert!(!fixture.path().join("first").exists() && !fixture.path().join("second").exists());
+}
+
+#[test]
+fn rm_never_deletes_for_good_without_a_terminal() {
+    let fixture = TempDir::new().unwrap();
+    let path = fixture.path().join("keep");
+    fs::write(&path, b"keep").unwrap();
+    for format in ["human", "json"] {
+        cli_command()
+            .timeout(std::time::Duration::from_secs(15))
+            .args(["--format", format, "rm", "--permanent"])
+            .arg(&path)
+            .write_stdin("DELETE\n")
+            .assert()
+            .code(8);
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+    }
 }
 
 #[cfg(target_os = "linux")]

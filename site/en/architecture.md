@@ -4,7 +4,7 @@ title: Architecture
 
 # Architecture
 
-SweepX centers shared protocols and safety types while separating runnable scan/preview paths, the narrow Linux bounded file/directory Permanent path, and the general mutation model that still exists only as library simulation.
+SweepX centers shared protocols and safety types while separating runnable scan/preview paths, the real deletion paths behind cleaning and `rm`, and the general mutation model that still exists only as library simulation.
 
 ## Current data flow
 
@@ -47,7 +47,7 @@ macOS detail scans use `inspect_bound_child_with_mount_identity` to observe each
 
 The private Linux cache mount module captures invocation-local identity through retained-FD `statx(AT_EMPTY_PATH)` and obtains accounting fields and mount evidence from one file observation. Missing required bits refuse the cache without a device-only fallback. IDs are used while handles retain the mount; no persistent token, crate or scanner is added. Absolute root acquisition can traverse explicitly selected mounted volumes, while relative operations stay within that root’s mount. Native Linux and bind-mount tests still await execution.
 
-Linux `delete` reuses `sweepx-audit` exact authorization, claim, intent, outcome, and fencing, but does not make the general P3 executor native. The CLI constructs and persists one closed R4 plan of at most 256 actions. A file uses one exact-basename `unlinkat`; a directory runs manifest-bound `unlinkat`/nonrecursive `rmdir` actions in postorder. That adapter does not exist in non-Linux builds.
+`rm` and cleaning on the screens share the same path checks and Trash interface, and permanent deletion goes through `sweepx-platform::removal`: it compares the identity of the opened object, reaches everything below through open directories, removes links without following them and never crosses volumes. None of them uses the P3 plan and execution libraries.
 
 Core's `GitEvidenceSession` supplies current Git evidence to both reports and junk sessions. Each candidate uses one bounded `rev-parse` call to observe the worktree and `.git` locations, followed by separate native identity, filesystem/mount and change-fingerprint checks. Scope is not cached across candidates; environment redirection is still removed and external configuration changes require fresh answers. Unix paths containing newlines keep two independently framed queries. Other combined output must contain exactly two complete absolute paths; truncation, extra records or query failure cannot establish scope. Current tracked/ignore queries, resource deadlines and project execution guards remain independent.
 
@@ -99,7 +99,7 @@ The P3 library layering deliberately leaves nowhere to plug in native mutation:
 - the adapter trait is sealed and its only implementation is deterministic and fake.
 - audit persistence is currently Unix-only.
 
-The P3 executor itself supports state-machine and crash-semantics tests without deleting a target. Real Linux file/directory `delete` is a separate constrained CLI path; it exposes no native adapter trait or unbounded/cross-target batch execution.
+The P3 executor only tests state machines and crash semantics. It never deletes a target, and no command uses it.
 
 ## Future architecture direction
 
@@ -113,7 +113,7 @@ scan -> explain -> immutable plan -> explicit authorization -> live revalidation
 Beyond the first two steps and read-only views, the public surface now has only the Linux bounded file/directory local closed-plan/challenge/per-action-intent/unlink/outcome path. General native platform actions, an approval broker, and plan/execute CLI wiring remain unimplemented.
 
 
-Project-rule JSON `executionPolicy` accepts only `report_only` or `require_ownership_and_activity`; omission defaults to the latter and cannot inherit legacy deletion access. Generic `dist/build/out/.next/.turbo` and Dart/SvelteKit rules explicitly allow reporting only. Rust/Node/Python/Maven still lack independent exclusive-ownership and inactivity proof, so all current project candidates are refused by `junk --trash`, the TUI and background workers. Names, risk tiers, complete coverage, recognized formats or Git `ignored/high` cannot substitute for that proof. Reports add a locale-stable `executionPolicy`: project values are `report_only` or `require_project_ownership_and_activity`. Restored cache facts start as `not_checked`, then rebuild interpretation from current rules; old access is never persisted. Platform rows use `native_revalidation_required` and still need every existing native-identity, coverage and platform-boundary check; the label supplies no execution authority. Explicit standalone `trash PATH` operations retain their existing checks.
+Project-rule JSON `executionPolicy` accepts only `report_only` or `require_ownership_and_activity`; omission defaults to the latter and cannot inherit legacy deletion access. Generic `dist/build/out/.next/.turbo` and Dart/SvelteKit rules explicitly allow reporting only. Rust/Node/Python/Maven still lack independent exclusive-ownership and inactivity proof, so all current project candidates are refused by `junk --trash`, the TUI and background workers. Names, risk tiers, complete coverage, recognized formats or Git `ignored/high` cannot substitute for that proof. Reports add a locale-stable `executionPolicy`: project values are `report_only` or `require_project_ownership_and_activity`. Platform rows use `native_revalidation_required` and still need every existing native-identity, coverage and platform-boundary check; the label supplies no execution authority. Explicit standalone `rm PATH` operations retain their existing checks.
 
 SvelteKit 1.0.0/2.0.0 format regressions include raw output from actual SDK sync runs, frozen dependency locks and per-file byte receipts, separately from authored structural fixtures. Normal tests consume them offline. Genuine generated directories containing personal files still refuse Trash, and macOS cache round trips reobserve current formats. Broader versions/configurations remain open; actual Dart SDK recordings for the selected versions have since been added below. These recordings prove neither ownership, inactivity nor the installed version on a scanned machine.
 

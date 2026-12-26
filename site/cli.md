@@ -4,9 +4,9 @@ title: CLI 与安全清理预览
 
 # CLI 与安全清理预览
 
-`sweepx` 是唯一的可执行入口。不带子命令直接运行，会打开包含浏览和各类清理的[统一界面](#统一界面)；命令行里常用的是 `scan`、`junk`、`trash` 和 Linux 的 `delete`。`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。
+`sweepx` 是唯一的可执行入口。不带子命令直接运行，会打开包含浏览和各类清理的[统一界面](#统一界面)；命令行里常用的是 `scan`、`junk` 和 `rm`。`scan --tui` 在根目录准入后立即进入交互浏览，并在后台渐进扫描。
 
-`sweepx --help` 只列常用的 `scan`、`junk`、`trash`、`delete`。`npx-cache`、`pnpm-store`、`osdk-cache`、`browser-model`、`browser-extension` 和 `site-storage` 不在列表里，但照常可用，`sweepx 命令 --help` 查看各自的参数。帮助跟随界面语言。
+`sweepx --help` 只列常用的 `scan`、`junk`、`rm`。`npx-cache`、`pnpm-store`、`osdk-cache`、`browser-model`、`browser-extension` 和 `site-storage` 不在列表里，但照常可用，`sweepx 命令 --help` 查看各自的参数。帮助跟随界面语言。
 
 早期版本的几个诊断命令已经去掉，运行时会提示用什么代替：
 
@@ -18,11 +18,13 @@ title: CLI 与安全清理预览
 | `cleaner` | `sweepx junk` |
 | `cache` | 不需要了，它检查的那份缓存已经去掉 |
 | `capabilities` | `sweepx --help` |
+| `trash 路径` | `sweepx rm 路径` |
+| `delete 路径` | `sweepx rm --permanent 路径` |
 
 `scan --no-state` 仍然接受，但不再有作用。
 
 > [!CAUTION]
-> `trash` 仍是默认的可恢复动作，失败不会 fallback。Linux `delete` 是独立的有界文件/目录 R4 Permanent preview：要求解析后的绝对路径、前台终端完整摘要挑战、封闭 manifest、逐项 durable intent/outcome 与提交前身份重验。link、超限/跨平台 Permanent，以及通用 `plan`、`approve`、`execute` 仍未实现。
+> [`rm`](#rm) 默认移到回收站，移动失败时不会改成永久删除。`--permanent` 才永久删除，每次都要有人在终端里确认。
 
 ## 构建与全局参数
 
@@ -62,7 +64,7 @@ macOS 上以 `/` 为根的普通扫描、大文件、重复内容和垃圾分析
 
 ### P4a.2 资格记录不是新命令
 
-协议现在能用 typed/validated 记录表达一个精确 capability/平台 tuple 及其 evidence。mutation 不使用宽泛的 delete 标记，而是分成 `trash.local.file`、`trash.local.directory`、`permanent.local.file`、`permanent.local.directory` 和 `permanent.local.link`。当前主机的两个 Trash cell 与 Linux file/directory Permanent 为 `degraded` preview；link 和其他平台 Permanent 仍为 `disabled`。
+协议现在能用 typed/validated 记录表达一个精确 capability/平台 tuple 及其 evidence。mutation 不使用宽泛的 delete 标记，而是分成 `trash.local.file`、`trash.local.directory`、`permanent.local.file`、`permanent.local.directory` 和 `permanent.local.link`。
 
 这些记录仍是失败关闭的 qualification registry substrate；`degraded` preview 不等于 `qualified`。`fixture_conformance_only`、`fake`、`stale`、`incomplete`、`placeholder` 或 `mismatched` evidence 永远不能使 mutation 合格。未来只有 current `real_os_qualification` evidence 完整匹配精确 tuple 时，对应单元才可能被标为 `qualified`。当前没有通用 `plan`/approval UI；Permanent adapter 仅覆盖 Linux 有界普通文件/真实目录树。
 
@@ -180,7 +182,7 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 irm https://raw.githubusercontent.com/lejunyang/sweepx/main/install.ps1 | iex
 ```
 
-目前有发布基础设施不代表已经发布稳定版本；安装前应核对 GitHub Release。
+目前只发布过 v0.0.1，它没有[统一界面](#统一界面)，也没有 `rm`。要用本页写的内容，请按[介绍](/guide/introduction#安装)从源码安装。
 
 普通 push/PR 会运行 Rust、schema、站点、安装器和 native CLI CI；GitHub Pages 在 `main` 更新时独立部署。只有 HEAD commit message 含字面量 `[publish]` 时，二进制与 crates.io 发布任务才运行。GitHub Release 和 Pages 不需要额外 token；crates.io 通过 Trusted Publishing 发布，任务在受保护的 `crates-io` environment 中运行。
 
@@ -242,6 +244,10 @@ Windows 普通清理及深扫会在同一轮遍历中记录 Temp 的全部普通
 宽目录中延后处理的批次沿用首次枚举时的额度，不会重复计费。达到目录累计条数或字节上限时，扫描保留已观察结果并报告 `resource_limit` 和不完整覆盖。
 
 `Enter` 展开分类、来源及嵌套候选，`Esc/Backspace` 返回；`Space` 选择组或候选，`a` 选择当前层，`u` 清空选中（提示仅在有选择时显示）。普通列表和搜索结果使用相同选择与整批确认，原生目录每批最多 4,096 项；其他入口保留各自限制，不静默截断。父项与子项不会同时进入清理计划；从已选父目录取消某个子项时，仅保留其他已识别、符合条件的子候选，未分类的剩余文件不会生成清理目标。`d/Delete` 先展示路径清单和逻辑大小，`↑↓/PgUp/PgDn` 滚动，`Enter` 确认移入回收站；刷新或候选更新使旧预览失效。执行仍逐项复验原生身份。项目所有权/活动未核验及仅报告限制保持不变。
+
+`junk --details ROOT` 可查看嵌套规则：Rust 增量缓存、依赖与测试产物、构建脚本输出、编译指纹、示例程序及常规 `--target` 构建分组；Python `.venv`/`venv` 和 Vite `.vite/deps` 另外核验当前、有界的格式签名。Rust 子项要求普通 `.cargo-lock`、原生 debug/release 父目录和常规 target 祖先链；目标分组还需编译器信息与 cache-tag 文件。不解析自定义 profile/build 路径。这些规则均只报告，恢复所需输入、夹杂的个人文件和进程活动仍未验证。TUI 显示中文/英文类别，并保留只读目录细分。JSON 增加 `entryId`、`parentCandidateEntryId`、`detailsIncluded`、`topLevelCandidateCount`、`sizeSummaryScope`；ID 只用于本次扫描的分组，不授权操作。子项字节已包含在上层目录中，汇总只计不重叠的上层候选；文件大小与占用空间都不证明实际可释放空间。`--details` 与清理选项冲突。
+
+`junk --tui` 可按 `Enter` 查看当前目录候选的只读细分，继续进入子目录及文件，分别查看大小与占用空间。`Space` 记录最多 32 个待核验路径，`p` 查看完整路径，`q` 返回候选；退出后打印最近一次细分清单。清单不授权删除，大小不建立垃圾分类，细分内 `d/Delete` 不执行回收。详情复用后台身份绑定扫描与原有边界、取消及额度。参见 [CLI/TUI 架构](https://github.com/lejunyang/sweepx/blob/main/docs/architecture/cli-tui-and-plugins.md)。
 
 `i` 打开只读文件详情，叶项目也可按 `Enter` 打开；扫描中和本轮部分结果仍可查看。`q` 返回列表。选择需要重新检查的可清理项时，会先单独检查，通过后自动选中；不支持直接清理或检查失败时显示原因。`e` 按原因查看未检查或已跳过的位置，包括权限、npm/应用位置发现、目录容量和特殊文件；每类保留最多 3 个位置/错误示例，符号链接的正常跳过不会淹没错误。完成状态区分“有未检查项”和“有跳过项”。无 TUI 的 human 输出默认汇总到分类与来源，`--details` 展示路径、规则和依据；JSON 增加的 `npmDiscovery.detail` 保留首个发现错误的位置与原因。
 
@@ -383,27 +389,33 @@ resolver 报告的那个。2026-09-05 实测：位于文档默认位置的 pnpm 
 而当前格式 `http-v2` 为 0 MB —— 99.9% 的字节位于一个不再被写入的格式中，而所在根目录本身是在用的。
 ## 文件管理器式 TUI 与回收站预览
 
-`trash /absolute/path` 直接回收普通文件/真实目录；重要目录要求交互终端确认，保护根拒绝。macOS 使用 Foundation 的原生系统回收接口，不再等待 Finder AppleScript。其路径转换需要无损 UTF-8，其他编码拒绝；部分系统没有“放回原处”菜单，可从回收站拖出恢复。提交前继续重验身份，失败或结果不明不会降级为永久删除。原生系统调用仍是同步调用，取消不能证明文件尚未移动。
+命令行里用 [`rm`](#rm) 移动文件和目录。macOS 使用 Foundation 的原生系统回收接口，不再等待 Finder AppleScript。其路径转换需要无损 UTF-8，其他编码拒绝；部分系统没有“放回原处”菜单，可从回收站拖出恢复。提交前继续重验身份，失败或结果不明不会降级为永久删除。原生系统调用仍是同步调用，取消不能证明文件尚未移动。
 
 ```bash
 cargo run -p sweepx-cli -- --locale zh-CN \
   scan --tui /absolute/path/to/root [/another/absolute/root]
-cargo run -p sweepx-cli -- trash /absolute/path/to/item
 ```
 
 TUI 直接消费本次 live scan 的 typed 结果，不要求中间 JSON。单根会自动进入；多根先展示虚拟根。`Enter` / `Right` / `l` 进入目录，`Esc` / `Backspace` / `Left` / `h` 返回，方向键或 `j`/`k` 移动，`d` / `Delete` 选择移到系统回收站，`q` 或 `Ctrl-C` 退出。回收站动作会先退出全屏，再要求确认并重验扫描身份；symlink 和 reparse point 不可操作。
 
 `--tui` 要求 stdin/stdout 都是终端，并且不能与 `--format json|ndjson` 组合。TUI 只做 root admission 就进入界面，单根自动进入；当前层先展示，直接子目录的递归大小在后台扫描时约每 120 ms 以明确的下限值（`>=`）增量回填并重排，最终结果再收敛为 exact 或 incomplete，后代不作为列表行长期保存。递归详情逐个完成子树，避免宽目录同时持有所有兄弟句柄；进度在各子树之间统一合并，最后一次增量可提前，完整结果仍保留全部行。进度通道容量为 1，慢终端只会丢弃已过时的中间快照，不会反压扫描。目录浏览最多使用两个独立后台任务，递归与直接列表各保留一个请求、独立取消；30 秒是各自的无进展 deadline，有有效扫描增量时续期；导航或退出不会等待非协作 worker，最后一次进度回调中的取消也会阻止完整结果发布。
 
-## Linux 有界文件/目录永久删除预览
+## 移动和删除文件：`rm` {#rm}
 
 ```bash
-cargo run -p sweepx-cli -- delete "$(realpath -- /path/to/file-or-directory)"
+sweepx rm 旧文件.zip build            # 移到回收站
+sweepx rm --permanent build           # 永久删除，会先问
 ```
 
-`delete` 是 Linux-only、R4、不可恢复的 development preview。它接受当前用户拥有的普通文件，或最多 256 个动作、深度 64、累计路径数据 1 MiB 的真实目录树；普通文件 hard-link count 必须为 1。路径必须是 `realpath -- PATH` 得到的解析后绝对路径，不能包含 `.` / `..` 或经过 symlink。link、special file、跨 mount、root/capability-bearing 进程、系统/home/state/Trash/cwd/executable 保护范围及任一祖先/后代中的 `.sweepx-protect` 都会失败关闭。命令只接受 human 输出且 stdin/stdout 必须处于前台终端。
+- 可以一次写几个路径，也可以写相对路径。写在 `--` 后面的名字可以用 `-` 开头。
+- 先检查全部路径，再动手。只要有一个不行，就说明原因，什么都不改。
+- 移到回收站默认不问。里面有“文档”“下载”这类常用目录时，会在终端里问一次。
+- `--permanent` 列出每一项的大小和文件数，输入 `DELETE` 才删除，不能恢复。没有跳过确认的选项，脚本和 `--format json` 里不能用。常用目录不能永久删除。
+- 系统目录、用户主目录、回收站、sweepx 自己的记录、当前所在的目录，以及链接和特殊文件，两种方式都拒绝。用 root 运行也拒绝。
+- 永久删除还会拒绝属于别人的、里面挂载了另一块盘的，以及自己、上级或里面有 `.sweepx-protect` 文件的目录。确认之后对象被换掉时不会删除。遇到链接只删链接本身。
+- 永久删除不是安全擦除。中途出错时会停下，说明已删掉多少。
 
-执行前会展示完整 canonical digest，并要求逐字输入 `PERMANENT 1 <ACTION_COUNT> <FULL_DIGEST>`。计划先写入当前用户私有的 `state/permanent-delete-audit/`；目录会将每个后代绑定为独立 action，按后序逐项执行。每项都先写 durable intent，再重验保护链、parent/object identity、类型、local filesystem、mount、owner、hard-link count 与 metadata fingerprint，最后只调用一次 parent-relative `unlinkat` 或 nonrecursive `rmdir`，并写入独立 outcome。新增/替换对象不会被顺手删除；若已有动作成功，结果明确报告 partial。Linux 没有“仅当 basename 仍指向已打开 inode 时才 unlink”的通用原子接口，因此最终 identity check 与 `unlinkat` 之间仍有明确的同 UID pathname race；本功能保持 preview 状态。该命令没有无界递归、`--yes`、`--force`、`--permanently` 或 `--dangerously-delete` 旁路；它也永远不会被 `trash` 失败触发。Permanent 表示绕过回收站，不是 secure erase。
+退出码：`0` 完成或已取消，`4` 只完成了一部分，`8` 没有改动。`--format json` 输出 `sweepx.rm.result/v1`，`items` 里每个路径一条，`status` 是 `trashed`、`deleted`、`refused` 或 `failed`。
 
 扫描加速和跨平台垃圾规则的来源、可借鉴点、GPL 边界以及 Linux 策略见 [MangoDisk 采用决策](https://github.com/lejunyang/sweepx/blob/main/docs/research/mangodisk-adoption.md)。
 
@@ -461,7 +473,7 @@ sweepx execute ...
 sweepx execute ... --dangerously-delete
 ```
 
-P3 中有对应概念的 library model 与 fake execution tests，但仍没有通用 plan/approve/execute CLI。Linux 有界文件/目录 `delete` 是独立 preview，不使用这组通用命令。
+P3 中有对应概念的 library model 与 fake execution tests，但仍没有通用 plan/approve/execute CLI。`rm` 不使用这组通用命令。
 
 ## `npx-cache`
 
@@ -616,7 +628,7 @@ npm 分为 `tool.npm-cache`（下载缓存）、`tool.npm-logs`（日志）、`t
 进度日志也有保留上限；仅截断进度不会把完整扫描变成 partial。错误计数、取消和真实资源不足独立保留，现场会话继续收到可靠错误与终态。
 
 
-项目规则的 JSON `executionPolicy` 只接受 `report_only` 或 `require_ownership_and_activity`；省略时采用后者，不继承旧的删除准入。通用 `dist/build/out/.next/.turbo` 及 Dart/SvelteKit 明确仅报告，Rust/Node/Python/Maven 则仍缺独占所有权和无活动的独立证明，因此当前所有项目候选均不能通过 `junk --trash` 回收。在 `junk --tui` 里可以由你选中整个目录，确认后移入回收站；含 Git 已跟踪文件、嵌套仓库或 Git 检查未完成的目录仍不能选。确认页逐项列出大小。名称、风险等级、完整覆盖、格式识别或 Git `ignored/high` 均不能替代这些证明。报告新增稳定 `executionPolicy` 字段，项目值为 `report_only` 或 `require_project_ownership_and_activity`。浏览器离线/应用状态使用 `require_user_data_selection`，并以 `user_data_requires_explicit_selection` 阻止普通垃圾批量回收及垃圾 TUI 删除；目录自身和递归汇总的覆盖也必须同时完整。需独立明确选择来源或路径。其他平台候选的 `native_revalidation_required` 仍须通过既有原生身份、覆盖与平台边界检查，并不自行提供执行权限。独立 `trash PATH` 的明确路径操作仍遵守其原有检查。
+项目规则的 JSON `executionPolicy` 只接受 `report_only` 或 `require_ownership_and_activity`；省略时采用后者，不继承旧的删除准入。通用 `dist/build/out/.next/.turbo` 及 Dart/SvelteKit 明确仅报告，Rust/Node/Python/Maven 则仍缺独占所有权和无活动的独立证明，因此当前所有项目候选均不能通过 `junk --trash` 回收。在 `junk --tui` 里可以由你选中整个目录，确认后移入回收站；含 Git 已跟踪文件、嵌套仓库或 Git 检查未完成的目录仍不能选。确认页逐项列出大小。名称、风险等级、完整覆盖、格式识别或 Git `ignored/high` 均不能替代这些证明。报告新增稳定 `executionPolicy` 字段，项目值为 `report_only` 或 `require_project_ownership_and_activity`。浏览器离线/应用状态使用 `require_user_data_selection`，并以 `user_data_requires_explicit_selection` 阻止普通垃圾批量回收及垃圾 TUI 删除；目录自身和递归汇总的覆盖也必须同时完整。需独立明确选择来源或路径。其他平台候选的 `native_revalidation_required` 仍须通过既有原生身份、覆盖与平台边界检查，并不自行提供执行权限。独立 `rm PATH` 的明确路径操作仍遵守其原有检查。
 
 Dart 2.18.0/3.6.0 的真实生成样本覆盖单项目和共享 workspace；中文/空格成员路径的百分号 UTF-8 签名现可识别。无效或不支持的 URI 形式仍报告 unknown，配置中的 URI 不会被打开；recognized 也不能让共享根或混入个人文件的项目候选获得回收资格。
 
@@ -652,7 +664,7 @@ SweepX 已内置扩展和本地通信组件，安装入口见 [`browser-extensio
 
 直接删除只作用于确认过的那个对象：打开后核对身份，逐层在已打开的目录内删除，链接只删链接本身，不进入其他卷；遇到 `.sweepx-protect` 或删不掉的内容就停下，写明已删多少、停在哪里。结束时显示磁盘实际多出多少；系统快照还留着旧内容，或别的程序同时在写时，会比删掉的少。
 
-Windows NTFS 上，其他目录的确认页也可按 `p` 切换直接删除，再输入 `DELETE` 并按 `Enter` 确认整批。该模式绕过回收站，取消不恢复已删除内容；界面报告已移除的文件/目录数量，不宣称实际释放字节。原生相对句柄删除固定当前身份，不跟随链接或跨卷；扫描根 Temp 容器拒绝。应用商店应用的 `LocalCache` 可能混有应用数据，只显示大小，不能清理；通用名称的项目输出仅在 Git 确认已忽略时才能直接删除。此模式独立于默认回收、自动清理及 Linux `delete` 命令，不是失败降级。
+Windows NTFS 上，其他目录的确认页也可按 `p` 切换直接删除，再输入 `DELETE` 并按 `Enter` 确认整批。该模式绕过回收站，取消不恢复已删除内容；界面报告已移除的文件/目录数量，不宣称实际释放字节。原生相对句柄删除固定当前身份，不跟随链接或跨卷；扫描根 Temp 容器拒绝。应用商店应用的 `LocalCache` 可能混有应用数据，只显示大小，不能清理；通用名称的项目输出仅在 Git 确认已忽略时才能直接删除。此模式独立于默认回收和自动清理，不是失败降级。
 
 垃圾扫描先检查已知目录，同时在后台补充 npm/pnpm/pip 等工具的位置；新位置会在同次扫描中补查。进入 npx 或 pnpm 清理项后，可在当前界面查看包、版本和项目引用，选择后按 `d` 预览、`Enter` 确认放入回收站，`Esc` 取消。返回时只更新相关目录。
 
