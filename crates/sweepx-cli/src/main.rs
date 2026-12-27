@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use sweepx_core::junk::linux_temp;
-#[cfg(target_os = "linux")]
-mod permanent_delete_command;
 #[cfg(target_os = "macos")]
 mod tcc_access;
 #[cfg(target_os = "linux")]
@@ -29,6 +27,7 @@ mod managed_cache;
 mod managed_cache_tui;
 mod npx_command;
 mod pnpm_project;
+mod rm_command;
 mod site_storage_command;
 #[cfg(windows)]
 mod temp_inventory_tui;
@@ -387,25 +386,19 @@ enum Commands {
         #[arg(long, conflicts_with = "trash_origin")]
         browse: bool,
     },
-    /// Move one file or directory to the operating system Trash/Recycle Bin.
+    /// Move files and folders to the Trash, or delete them for good with --permanent.
     ///
-    /// Ordinary paths move directly; important directories require terminal confirmation.
-    /// macOS uses native Foundation Trash and requires lossless UTF-8 paths. Some systems
-    /// restore by dragging items out of Trash instead of Put Back. Never permanently deletes.
-    Trash {
-        #[arg(required = true, value_name = "ABSOLUTE_PATH")]
-        path: OsString,
-    },
-    /// Permanently delete one bounded local file or directory tree on Linux.
-    ///
-    /// This irreversible development preview requires human output, a foreground terminal, an
-    /// exact digest-derived challenge, durable per-action audit, and immediate identity
-    /// revalidation. Directories use a bounded closed manifest and nonrecursive postorder actions.
-    /// It is never used as a fallback from `trash`.
-    #[cfg(target_os = "linux")]
-    Delete {
-        #[arg(required = true, value_name = "ABSOLUTE_FILE_OR_DIRECTORY")]
-        path: OsString,
+    /// Every path is checked first; if one is refused, nothing is changed. Moving to the Trash
+    /// asks only when a folder such as Documents is included. --permanent lists what would go and
+    /// asks once in a terminal, on every system; it cannot be undone.
+    /// System folders, the home folder, the Trash and links are always refused.
+    Rm {
+        /// Delete for good instead of moving to the Trash; asks for confirmation in a terminal.
+        #[arg(long)]
+        permanent: bool,
+        /// Files and folders, absolute or from the current folder.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<OsString>,
     },
 }
 
@@ -823,35 +816,16 @@ fn main() -> ProcessExitCode {
                 export_delete_plan.as_deref(),
             );
         }
-        Commands::Trash { path } => {
-            return trash_command::run_cli_trash(
-                &path,
+        Commands::Rm { permanent, paths } => {
+            return rm_command::run(&rm_command::Request {
+                paths: &paths,
+                permanent,
                 format,
-                context.locale(),
-                std::io::stdin().is_terminal(),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        Commands::Delete { path } => {
-            let state_dir = match state_dir_from_explicit_or_default(cli.state_dir.as_deref()) {
-                Ok(Some(path)) => path,
-                Ok(None) => {
-                    eprintln!("no state directory is available for the permanent-delete audit");
-                    return ProcessExitCode::from(8);
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    return ProcessExitCode::from(8);
-                }
-            };
-            return permanent_delete_command::run_cli_permanent_delete(
-                &path,
-                format,
-                context.locale(),
-                &state_dir,
-                std::io::stdin().is_terminal(),
-                std::io::stdout().is_terminal(),
-            );
+                locale: context.locale(),
+                unit: size_unit,
+                state_dir: cli.state_dir.as_deref(),
+                terminal: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            });
         }
     };
 
@@ -2319,21 +2293,19 @@ mod tests {
 
     #[test]
     fn cli_parser_accepts_allowed_commands_only() {
-        #[cfg(target_os = "linux")]
-        {
-            let parsed = Cli::try_parse_from(["sweepx", "delete", "/tmp/file"]).unwrap();
-            assert!(matches!(parsed.command, Some(Commands::Delete { .. })));
-            assert!(
-                Cli::try_parse_from(["sweepx", "delete", "--permanently", "/tmp/file",]).is_err()
-            );
+        for (arguments, forever) in [
+            (&["sweepx", "rm", "a", "b"][..], false),
+            (&["sweepx", "rm", "--permanent", "a", "b"], true),
+        ] {
+            let parsed = Cli::try_parse_from(arguments).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Commands::Rm { permanent, paths }) if permanent == forever && paths == ["a", "b"]
+            ));
         }
-        // Elsewhere the word is an ordinary one, refused later unless a folder has that name.
-        #[cfg(not(target_os = "linux"))]
-        {
-            let parsed = Cli::try_parse_from(["sweepx", "delete"]).unwrap();
-            assert!(parsed.command.is_none() && parsed.folders == ["delete"]);
-            assert!(Cli::try_parse_from(["sweepx", "delete", "--permanently"]).is_err());
-        }
+        assert!(Cli::try_parse_from(["sweepx", "rm"]).is_err());
+        // Nothing may skip the question.
+        assert!(Cli::try_parse_from(["sweepx", "rm", "--permanent", "--yes", "a"]).is_err());
         assert!(matches!(
             Cli::try_parse_from(["sweepx", "scan", "--tui", "/tmp"]),
             Ok(Cli {

@@ -3,6 +3,8 @@
 > 2026-12-26：诊断命令 `cleaner`、`explain`、`status`、`cancel`、`cache`、`capabilities` 和它们读取的扫描记录（SQLite journal、operation snapshot、preview cache）已经去掉，`scan` 只打印结果。本文写到它们的地方是当时的设计或历史记录，不是现在的行为；现在的命令见 [site/cli.md](../../site/cli.md)。
 >
 > 2026-12-26：垃圾页的历史结果（`junk-cache`）、打开期间的变更监听、`f` 局部更新和 scanner 的子树复用接口也已去掉，每次扫描都重新遍历。原因是实测历史结果只早约 0.4 秒出现且不能勾选，局部更新和整轮刷新一样久。再次打开时的加速现在只来自浏览页保存的目录大小，见[扫描与缓存设计](scanner-and-cache.md)。
+>
+> 2026-12-26：`trash` 和只在 Linux 上可用的 `delete` 合成了 `rm`：默认移到回收站，`--permanent` 在三个系统上永久删除，在终端里输入 `DELETE` 确认。本文写到的摘要口令、256 个动作的上限和 `permanent-delete-audit` 记录都已去掉。用法见 [site/cli.md](../../site/cli.md#rm)。
 
 状态：v1 设计稿。设计截点：2026-08-26。
 

@@ -4,7 +4,7 @@ title: 架构
 
 # 架构
 
-SweepX 以共享的协议与安全类型为中心，把可运行的扫描/预览路径、Linux 有界文件/目录 Permanent 窄路径和仍在 library 层的通用模拟 mutation model 分开。
+SweepX 以共享的协议与安全类型为中心，把可运行的扫描/预览路径、清理和 `rm` 的真实删除路径和仍在 library 层的通用模拟 mutation model 分开。
 
 ## 当前数据流
 
@@ -47,7 +47,7 @@ macOS 详情扫描通过 `inspect_bound_child_with_mount_identity` 补充文件/
 
 Linux cache 的私有 mount 模块通过 retained FD 的 `statx(AT_EMPTY_PATH)` 捕获本次挂载身份，文件计费一次 `statx` 返回所需字段及挂载证据。必需 bit 缺失拒绝缓存，没有基于设备号的降级；ID 仅在句柄保留期间使用，不新增持久 token、crate 或扫描器。绝对 root 获取可穿过明确路径上的挂载盘，root 内的相对操作严格限制到该 mount。原生与 bind mount 测试尚待 Linux 运行。
 
-Linux `delete` 复用 `sweepx-audit` 的 exact authorization、claim、intent、outcome 与 fence，但不宣称通用 P3 executor 已 native 化。CLI 自己构造并持久化一个最多 256 action 的封闭 R4 plan；普通文件执行一次 exact-basename `unlinkat`，目录按 manifest 后序逐项执行 `unlinkat`/nonrecursive `rmdir`。该 adapter 在非 Linux 构建中不存在。
+`rm` 和界面里的清理共用同一套路径检查和回收站接口，永久删除共用 `sweepx-platform::removal`：对着已打开的对象核对身份，经由打开的目录逐层进入，链接只删本身，不跨盘。它们不使用 P3 的计划与执行 library。
 
 Git 增强由 core 的 `GitEvidenceSession` 共用于普通报告和垃圾会话。每个候选通过一次有界 `rev-parse` 同时观察工作区和 `.git` 位置，再分别进行原生身份、filesystem/mount 和变化指纹核对；范围不跨候选缓存，环境重定向仍移除，外部配置变化不能沿用旧范围。Unix 路径含换行时保留两个独立查询，避免输出分隔符歧义；其他联合输出必须有且仅有两个完整绝对路径，截断、额外记录或查询失败不提供范围依据。当前 tracked/ignore 查询、资源期限与项目回收约束继续独立生效。
 
@@ -99,7 +99,7 @@ P3 的库分层有意让 native mutation 无处接入：
 - adapter trait sealed，唯一实现是 deterministic fake adapter。
 - audit persistence 当前仅支持 Unix。
 
-这套 P3 executor 本身只测试状态机与崩溃语义，不会删除目标。真实 Linux 文件/目录 `delete` 是独立的受限 CLI 路径；它没有开放 native adapter trait 或无界/跨目标批量执行。
+这套 P3 executor 只测试状态机与崩溃语义，不会删除目标，也没有命令使用它。
 
 ## 未来架构方向
 
@@ -113,7 +113,7 @@ scan -> explain -> immutable plan -> explicit authorization -> live revalidation
 当前公共表面除前两步和只读视图外，只增加了 Linux 有界文件/目录的本地 closed-plan/challenge/per-action-intent/unlink/outcome 窄路径；通用 native platform action、approval broker 与 plan/execute CLI wiring 仍未实现。
 
 
-项目规则的 JSON `executionPolicy` 只接受 `report_only` 或 `require_ownership_and_activity`；省略时采用后者，不继承旧的删除准入。通用 `dist/build/out/.next/.turbo` 及 Dart/SvelteKit 明确仅报告，Rust/Node/Python/Maven 则仍缺独占所有权和无活动的独立证明，因此当前所有项目候选均不能通过 `junk --trash`、TUI 或后台 worker 回收。名称、风险等级、完整覆盖、格式识别或 Git `ignored/high` 均不能替代这些证明。报告新增稳定 `executionPolicy` 字段，项目值为 `report_only` 或 `require_project_ownership_and_activity`；缓存恢复先为 `not_checked`，按本次规则重建，不保存旧准入。平台候选的 `native_revalidation_required` 仍须通过既有原生身份、覆盖与平台边界检查，并不自行提供执行权限。独立 `trash PATH` 的明确路径操作仍遵守其原有检查。
+项目规则的 JSON `executionPolicy` 只接受 `report_only` 或 `require_ownership_and_activity`；省略时采用后者，不继承旧的删除准入。通用 `dist/build/out/.next/.turbo` 及 Dart/SvelteKit 明确仅报告，Rust/Node/Python/Maven 则仍缺独占所有权和无活动的独立证明，因此当前所有项目候选均不能通过 `junk --trash`、TUI 或后台 worker 回收。名称、风险等级、完整覆盖、格式识别或 Git `ignored/high` 均不能替代这些证明。报告新增稳定 `executionPolicy` 字段，项目值为 `report_only` 或 `require_project_ownership_and_activity`。平台候选的 `native_revalidation_required` 仍须通过既有原生身份、覆盖与平台边界检查，并不自行提供执行权限。独立 `rm PATH` 的明确路径操作仍遵守其原有检查。
 
 SvelteKit 1.0.0/2.0.0 的格式回归包含实际 SDK sync 生成的原始文件、冻结依赖锁与逐文件字节校验记录，独立于手写结构夹具；普通测试离线消费。真实生成目录混入用户文件时仍拒绝回收，macOS 缓存后重新观察当前格式。更广版本/配置仍待采集；Dart 指定版本的实际 SDK 样本已补齐，见下段。这些记录不证明归属、无活动或被扫描机器的工具版本。
 

@@ -1,4 +1,3 @@
-use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -17,37 +16,6 @@ mod protected;
 pub(crate) mod reviewed;
 #[cfg(windows)]
 mod windows_recycle;
-
-pub(crate) fn run_cli_trash(
-    raw_path: &OsStr,
-    format: OutputFormat,
-    locale: Locale,
-    stdin_is_terminal: bool,
-) -> ProcessExitCode {
-    let path = PathBuf::from(raw_path);
-    let candidate = match TrashCandidate::capture(path, None) {
-        Ok(candidate) => candidate,
-        Err(error) => return print_result(format, locale, None, Err(error)),
-    };
-    // Ordinary targets move straight to the recoverable Trash. Only important/common directories
-    // require an interactive confirmation, and there is no confirmation available outside a human
-    // terminal, so such a path is refused to a non-interactive or scripted caller instead.
-    if candidate.requires_confirmation() {
-        if format != OutputFormat::Human || !stdin_is_terminal {
-            return print_result(
-                format,
-                locale,
-                Some(candidate.path()),
-                Err(TrashError::ConfirmationRequired),
-            );
-        }
-        if !confirm(candidate.path(), locale) {
-            return print_cancelled(format, locale, candidate.path());
-        }
-    }
-    let path = candidate.path().to_path_buf();
-    print_result(format, locale, Some(&path), candidate.submit())
-}
 
 pub(crate) fn run_tui_trash(entry: &ScannedEntry, locale: Locale) -> ProcessExitCode {
     let candidate = match TrashCandidate::from_scanned_entry(entry) {
@@ -457,7 +425,7 @@ fn print_bulk_result(
         Locale::ZhCn => {
             println!("已移到回收站：{moved} 项，{moved_bytes}。清空回收站后才会腾出空间。");
             if guarded > 0 {
-                println!("未自动删除重要目录：{guarded} 个（如需删除请单独使用 trash 命令）。");
+                println!("没有移动你的常用目录：{guarded} 个（要移动请单独运行 sweepx rm）。");
             }
             for (path, error) in failures {
                 eprintln!("未移动 {}：{error}", path);
@@ -469,7 +437,7 @@ fn print_bulk_result(
             );
             if guarded > 0 {
                 println!(
-                    "Important directories not auto-removed: {guarded} (use the trash command on one explicitly)."
+                    "Folders you use daily were left alone: {guarded} (run sweepx rm on one to move it)."
                 );
             }
             for (path, error) in failures {
@@ -614,6 +582,35 @@ impl TrashCandidate {
         })?;
         moved::remember(&origin, place, identity, bytes);
         Ok(())
+    }
+
+    /// Removes exactly this object for good, which `identity` was read from earlier. The caller
+    /// has asked for it in so many words. Returns the space the volume gained, if known.
+    pub(crate) fn remove(
+        self,
+        identity: &sweepx_platform::EntryIdentity,
+        cancel: &sweepx_core::CancellationToken,
+    ) -> Result<Option<u64>, TrashError> {
+        let path = self.path.clone();
+        let holder = path.parent().ok_or(TrashError::InvalidPath)?;
+        let before = sweepx_platform::removal::free_space(holder).ok();
+        self.submit_with(|path| {
+            progress::phase("deleting");
+            let removed = std::cell::Cell::new(0);
+            sweepx_platform::removal::remove(path, identity, cancel, |count| {
+                removed.set(count);
+                progress::deleted_objects(count);
+            })
+            .map(|_| ())
+            .map_err(|error| TrashError::Removal {
+                removed: removed.get(),
+                detail: with_programs_using(path, error.to_string()),
+            })
+        })?;
+        let after = sweepx_platform::removal::free_space(holder).ok();
+        Ok(before
+            .zip(after)
+            .map(|(before, after)| after.saturating_sub(before)))
     }
 
     // Keep final native checks and outcome reconciliation around the single OS adapter seam.

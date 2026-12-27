@@ -163,28 +163,9 @@ fn remove_reviewed(
 ) -> Result<RemovedSpace, String> {
     let mut space = RemovedSpace::default();
     trash_reviewed_with(row, cancel, |candidate| {
-        let path = candidate.path().to_owned();
-        let stopped = |removed: u64, error: std::io::Error| TrashError::Removal {
-            removed,
-            detail: with_programs_using(&path, error.to_string()),
-        };
-        let identity = sweepx_platform::removal::identify(&path).map_err(TrashError::Inspect)?;
-        let holder = path.parent().ok_or(TrashError::InvalidPath)?;
-        let before = sweepx_platform::removal::free_space(holder).ok();
-        candidate.submit_with(|path| {
-            super::progress::phase("deleting");
-            let removed = std::cell::Cell::new(0);
-            sweepx_platform::removal::remove(path, &identity, cancel, |count| {
-                removed.set(count);
-                super::progress::deleted_objects(count);
-            })
-            .map(|_| ())
-            .map_err(|error| stopped(removed.get(), error))
-        })?;
-        let after = sweepx_platform::removal::free_space(holder).ok();
-        space.freed = before
-            .zip(after)
-            .map(|(before, after)| after.saturating_sub(before));
+        let identity =
+            sweepx_platform::removal::identify(candidate.path()).map_err(TrashError::Inspect)?;
+        space.freed = candidate.remove(&identity, cancel)?;
         Ok(())
     })?;
     Ok(space)

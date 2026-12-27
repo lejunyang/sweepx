@@ -1,6 +1,8 @@
 # SweepX implementation, verification, and release roadmap
 
 > 2026-12-26: the diagnostic commands `cleaner`, `explain`, `status`, `cancel`, `cache` and `capabilities`, and the scan records they read (SQLite journal, operation snapshots, preview cache), were removed; `scan` only prints its result. Where this document describes them it records the design or the history, not current behavior. Current commands: [site/en/cli.md](../site/en/cli.md).
+>
+> 2026-12-26: `trash` and the Linux-only `delete` became `rm`: it moves to the Trash, and `--permanent` deletes named files for good on all three systems after `DELETE` is typed in a terminal. See [site/en/cli.md](../site/en/cli.md#rm).
 
 Status: implementation and release roadmap, 2026-08-29. SweepX now has a runnable development-grade read-only Rust CLI/TUI surface and cross-platform distribution automation. General cleanup remains unauthorized; the only file-state changes are explicitly confirmed development Trash and Linux stale-temporary-object quarantine previews. SweepX does not request elevation, run a package-manager cleanup, or change a browser or enterprise policy. Destructive tests described below remain future release work and must use disposable synthetic fixtures or explicitly provisioned test machines, never user data.
 

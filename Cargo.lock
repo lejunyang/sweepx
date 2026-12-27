@@ -1236,7 +1236,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "sweepx-audit",
  "sweepx-cache",
  "sweepx-canonical",
  "sweepx-core",
